@@ -5,12 +5,13 @@ Usage: qemu.py [group ...]    (default: every group)
 """
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import time
 
-from common import ROOT, check, finish
+from common import ANSI, ROOT, check, finish
 from vm import VM, free_port, initrd_with, user_nic
 
 WORK = tempfile.mkdtemp(prefix='moorust-qemu-')
@@ -130,7 +131,87 @@ def storage():
         vm.kill()
 
 
-GROUPS = {'basic': basic, 'storage': storage}
+OVMF = '/usr/share/OVMF/OVMF_CODE_4M.fd'
+
+
+def monitor(path, *commands):
+    with socket.socket(socket.AF_UNIX) as s:
+        s.connect(path)
+        for c in commands:
+            s.sendall((c + '\n').encode())
+            time.sleep(0.15)
+
+
+def serial_entry(vm):
+    """Pick the second GRUB entry (shell on the serial port)."""
+    seen = vm.term.read(90, until=r'serial console', idle=0.2)
+    if 'serial console' not in ANSI.sub('', seen):
+        return False
+    vm.keys('\x1b[B', 0.5)
+    vm.keys('\r', 0.5)
+    return vm.wait_boot()
+
+
+def iso():
+    """The ISO on emulated PC hardware: BIOS and UEFI, USB, NVMe, SATA, Intel NICs, screen."""
+    image = os.environ.get('ISO', ROOT + '/build/moorust-lts.iso')
+    if not os.path.exists(image):
+        print('  skip  no %s (run scripts/make-iso.sh)' % os.path.basename(image))
+        return
+    disk = WORK + '/iso-persist.img'
+    subprocess.run([ROOT + '/scripts/make-disk.sh', disk, '64M'], check=True, capture_output=True)
+    drive = ['-drive', 'if=none,id=data,file=%s,format=raw' % disk]
+    nic = ['-netdev', 'user,id=n0', '-device', 'e1000e,netdev=n0']
+
+    # BIOS CD-ROM, default menu entry: shell on the screen, typed on the keyboard.
+    mon = WORK + '/monitor'
+    vm = VM(boot=['-cdrom', image, '-vga', 'std', '-monitor', 'unix:%s,server,nowait' % mon],
+            nics=nic)
+    try:
+        time.sleep(float(os.environ.get('SCREEN_WAIT', '40')))
+        keys = {' ': 'spc', '>': 'shift-dot', '/': 'slash', '-': 'minus', '$': 'shift-4',
+                '\n': 'ret', '(': 'shift-9', ')': 'shift-0', 'S': 'shift-s', '1': '1'}
+        line = 'echo screen-ok $(readlink /proc/self/fd/0) > /dev/ttyS0\n'
+        monitor(mon, *['sendkey ' + keys.get(c, c) for c in line])
+        out = ANSI.sub('', vm.term.read(20, until=r'screen-ok \S+', idle=1.0))
+        check('BIOS: keyboard and shell work on the screen', 'screen-ok /dev/tty1' in out, out)
+        if os.environ.get('SCREENSHOT'):
+            monitor(mon, *['sendkey ' + keys.get(c, c) for c in 'mc /etc\n'])
+            time.sleep(3)
+            monitor(mon, 'screendump ' + os.environ['SCREENSHOT'])
+            time.sleep(2)
+    finally:
+        vm.kill()
+
+    hardware = [
+        ('BIOS CD, SATA disk, e1000e', ['-cdrom', image],
+         ['-device', 'ahci,id=ahci', '-device', 'ide-hd,drive=data,bus=ahci.0'], nic),
+    ]
+    if os.path.exists(OVMF):
+        stick = ['-drive', 'if=pflash,format=raw,readonly=on,file=' + OVMF,
+                 '-device', 'qemu-xhci', '-drive', 'if=none,id=stick,format=raw,readonly=on,file=' + image,
+                 '-device', 'usb-storage,drive=stick,bootindex=0']
+        hardware.append(('UEFI USB stick, NVMe disk, igb', stick,
+                         ['-device', 'nvme,serial=moo,drive=data'],
+                         ['-netdev', 'user,id=n0', '-device', 'igb,netdev=n0']))
+    for number, (name, boot, extra, nics) in enumerate(hardware):
+        vm = VM(boot=boot, extra=drive + extra, nics=nics)
+        try:
+            if not check(name + ': boots', serial_entry(vm), vm.term.screen()):
+                continue
+            out = vm.run('ifconfig eth0')
+            check(name + ': network', 'inet 10.0.2.15' in out, out)
+            if number:
+                check(name + ': data written earlier is there', vm.run('cat /root/from-sata') == 'halo')
+            else:
+                vm.run('echo halo > /root/from-sata')
+            check(name + ': persistent disk', 'overlay /root ' in vm.run('cat /proc/mounts'))
+            check(name + ': poweroff', vm.poweroff())
+        finally:
+            vm.kill()
+
+
+GROUPS = {'basic': basic, 'storage': storage, 'iso': iso}
 
 if __name__ == '__main__':
     try:

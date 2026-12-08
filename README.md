@@ -36,6 +36,18 @@ GitHub Actions runs the same script on every push (`.github/workflows/ci.yml`).
 
 ---
 
+## Booting on real hardware
+
+```bash
+KERNEL_FLAVOR=lts ./scripts/fetch-kernel.sh   # kernel with PC network and disk drivers
+KERNEL_FLAVOR=lts ./scripts/make-iso.sh       # build/moorust-lts.iso (BIOS + UEFI)
+sudo dd if=build/moorust-lts.iso of=/dev/sdX bs=4M oflag=sync   # this ERASES /dev/sdX
+```
+
+Needs `grub-pc-bin`, `grub-efi-amd64-bin`, `xorriso` and `mtools` on the build host. Secure Boot must be off. Only `eth0` is configured by DHCP at boot; use `netctl set-dhcp ethN` for another port. The ISO is tested in QEMU (BIOS and UEFI, USB, NVMe, SATA, Intel NICs), not yet on physical hardware. Network cards that need firmware files may not work.
+
+---
+
 ## Persistent storage
 
 Without a disk everything lives in RAM. Give MooRust an ext4 filesystem labelled `MOOPERSIST` and changes under `/etc` and `/root` (network settings, SSH keys and password, host key, your files) survive reboots.

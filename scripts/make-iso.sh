@@ -35,6 +35,11 @@ set timeout=3
 set default=0
 insmod all_video
 set gfxpayload=keep
+# Show the menu on the serial port too, if there is one.
+if serial --unit=0 --speed=115200; then
+    terminal_input console serial
+    terminal_output console serial
+fi
 
 menuentry "MooRust OS (screen and keyboard)" {
     linux /boot/bzImage console=ttyS0,115200 console=tty0 quiet moorust.wait=5

@@ -3,6 +3,7 @@
 use std::fs;
 use std::io;
 
+use crate::syntax::{self, Lang};
 use crate::term::{
     self, char_width, is_tty_stdin, term_size, truncate_pad, truncate_width, write_out,
     AltScreenGuard, Key, RawModeGuard,
@@ -34,6 +35,7 @@ const HELP: &str = "\
  Ctrl+Left / Ctrl+Right               Previous / next word
 
  M-#        Toggle line numbers       M-I        Toggle auto-indent
+ M-S        Toggle soft wrapping      M-Y        Toggle syntax colours
  M-X        Toggle the shortcut lines
 
  Press any key to return.";
@@ -80,6 +82,10 @@ struct Editor {
     case_sensitive: bool,
     backward: bool,
     numbers: bool,
+    softwrap: bool,
+    /// Wrapped row of line `top` shown first.
+    top_row: usize,
+    colour: bool,
     help_bar: bool,
     autoindent: bool,
     crlf: bool,
@@ -163,6 +169,9 @@ impl Editor {
             case_sensitive: false,
             backward: false,
             numbers: false,
+            softwrap: false,
+            top_row: 0,
+            colour: true,
             help_bar: true,
             autoindent: false,
             crlf: false,
@@ -497,10 +506,59 @@ impl Editor {
         rows.saturating_sub(if self.help_bar { 5 } else { 3 }).max(1)
     }
 
-    fn render_line(&self, y: usize, left: usize, width: usize, region: Option<(Pos, Pos)>) -> String {
+    fn text_width(&self) -> usize {
+        term_size().0.saturating_sub(self.gutter()).max(1)
+    }
+
+    fn lang(&self) -> Lang {
+        // Highlighting rescans from the top, so very large files stay plain.
+        if !self.colour || self.lines.len() > 20_000 {
+            return Lang::None;
+        }
+        let first: String = self.lines[0].iter().take(80).collect();
+        syntax::detect(self.name.as_deref().unwrap_or(""), &first)
+    }
+
+    /// Wrapped rows needed by a line (always at least one).
+    fn rows_of(&self, y: usize, width: usize) -> usize {
+        column(&self.lines[y], self.lines[y].len()) / width + 1
+    }
+
+    /// Move one screen row while soft wrapping.
+    fn visual_move(&mut self, down: bool) {
+        let width = self.text_width();
+        let row = column(&self.lines[self.cy], self.cx) / width;
+        let want = self.want % width;
+        let (y, row) = if down {
+            if row + 1 < self.rows_of(self.cy, width) {
+                (self.cy, row + 1)
+            } else if self.cy + 1 < self.lines.len() {
+                (self.cy + 1, 0)
+            } else {
+                return;
+            }
+        } else if row > 0 {
+            (self.cy, row - 1)
+        } else if self.cy > 0 {
+            (self.cy - 1, self.rows_of(self.cy - 1, width) - 1)
+        } else {
+            return;
+        };
+        self.cy = y;
+        self.cx = index_at(&self.lines[y], row * width + want);
+    }
+
+    fn render_line(
+        &self,
+        y: usize,
+        left: usize,
+        width: usize,
+        region: Option<(Pos, Pos)>,
+        classes: &[u8],
+    ) -> String {
         let mut out = String::new();
         let mut col = 0;
-        let mut inverted = false;
+        let mut style = (false, syntax::PLAIN);
         for (x, &c) in self.lines[y].iter().enumerate() {
             let w = cell_width(c, col);
             let selected = region.is_some_and(|(a, b)| (y, x) >= a && (y, x) < b);
@@ -508,9 +566,14 @@ impl Editor {
                 break;
             }
             if col + w > left {
-                if selected != inverted {
-                    out.push_str(if selected { REV } else { RESET });
-                    inverted = selected;
+                let class = classes.get(x).copied().unwrap_or(syntax::PLAIN);
+                if (selected, class) != style {
+                    out.push_str(RESET);
+                    out.push_str(syntax::color(class));
+                    if selected {
+                        out.push_str(REV);
+                    }
+                    style = (selected, class);
                 }
                 let visible = (col + w).min(left + width) - col.max(left);
                 match c {
@@ -525,7 +588,7 @@ impl Editor {
             }
             col += w;
         }
-        if inverted {
+        if style != (false, syntax::PLAIN) {
             out.push_str(RESET);
         }
         out
@@ -539,18 +602,45 @@ impl Editor {
         let width = cols.saturating_sub(gutter).max(1);
         self.cy = self.cy.min(self.lines.len() - 1);
         self.cx = self.cx.min(self.lines[self.cy].len());
-        if self.cy < self.top {
-            self.top = self.cy;
-        }
-        if self.cy >= self.top + height {
-            self.top = self.cy + 1 - height;
-        }
         let col = column(&self.lines[self.cy], self.cx);
-        if col < self.left {
-            self.left = col.saturating_sub(width / 2);
-        }
-        if col >= self.left + width {
-            self.left = col + 1 - width / 2;
+        let cursor_row;
+        if self.softwrap {
+            self.left = 0;
+            let row = col / width;
+            if (self.cy, row) < (self.top, self.top_row) {
+                (self.top, self.top_row) = (self.cy, row);
+            }
+            self.top_row = self.top_row.min(self.rows_of(self.top, width) - 1);
+            // Screen rows between the first visible row and the cursor.
+            let mut distance = (self.top..self.cy)
+                .map(|y| self.rows_of(y, width))
+                .sum::<usize>()
+                + row
+                - self.top_row;
+            while distance >= height {
+                self.top_row += 1;
+                if self.top_row >= self.rows_of(self.top, width) {
+                    self.top += 1;
+                    self.top_row = 0;
+                }
+                distance -= 1;
+            }
+            cursor_row = distance;
+        } else {
+            self.top_row = 0;
+            if self.cy < self.top {
+                self.top = self.cy;
+            }
+            if self.cy >= self.top + height {
+                self.top = self.cy + 1 - height;
+            }
+            if col < self.left {
+                self.left = col.saturating_sub(width / 2);
+            }
+            if col >= self.left + width {
+                self.left = col + 1 - width / 2;
+            }
+            cursor_row = self.cy - self.top;
         }
 
         let mut f = String::from("\x1b[?25l\x1b[H");
@@ -566,23 +656,53 @@ impl Editor {
         f.push_str("\r\n\x1b[2K\r\n");
 
         let region = self.region();
-        for r in 0..height {
+        let lang = self.lang();
+        let mut in_block = false;
+        if lang != Lang::None {
+            for line in &self.lines[..self.top] {
+                syntax::highlight(lang, line, &mut in_block);
+            }
+        }
+        let (mut y, mut row) = (self.top, self.top_row);
+        let mut classes = Vec::new();
+        let mut done = usize::MAX;
+        for _ in 0..height {
             f.push_str("\x1b[2K");
-            let y = self.top + r;
             if y < self.lines.len() {
-                if gutter > 0 {
-                    f.push_str(&format!("\x1b[90m{:>w$}\x1b[0m ", y + 1, w = gutter - 1));
+                if done != y {
+                    classes = syntax::highlight(lang, &self.lines[y], &mut in_block);
+                    done = y;
                 }
-                // Only the cursor line scrolls sideways, as in nano.
-                let left = if y == self.cy { self.left } else { 0 };
-                f.push_str(&self.render_line(y, left, width, region));
+                if gutter > 0 {
+                    let number = if row == 0 { (y + 1).to_string() } else { String::new() };
+                    f.push_str(&format!("\x1b[90m{:>w$}\x1b[0m ", number, w = gutter - 1));
+                }
+                // Without wrapping only the cursor line scrolls sideways, as in nano.
+                let left = if self.softwrap {
+                    row * width
+                } else if y == self.cy {
+                    self.left
+                } else {
+                    0
+                };
+                f.push_str(&self.render_line(y, left, width, region, &classes));
+                row += 1;
+                if !self.softwrap || row >= self.rows_of(y, width) {
+                    y += 1;
+                    row = 0;
+                }
             }
             f.push_str("\r\n");
         }
 
         // Row `rows - 2` (or the last one without help): status or prompt.
         f.push_str("\x1b[2K");
-        let mut cursor = (self.cy - self.top + 3, gutter + col.saturating_sub(self.left) + 1);
+        let x = if self.softwrap {
+            col % width
+        } else {
+            col.saturating_sub(self.left)
+        };
+        let mut cursor = (cursor_row + 3, gutter + x + 1);
         let status_row = if self.help_bar { rows - 2 } else { rows };
         if let Some((label, input)) = prompt {
             let label = truncate_width(label, cols.saturating_sub(12));
@@ -600,7 +720,7 @@ impl Editor {
 
         if self.help_bar {
             let per = keys.len().div_ceil(2);
-            let cell = (cols / per.max(1)).max(10);
+            let cell = (cols / per.max(1)).max(15);
             for row in 0..2 {
                 f.push_str("\r\n\x1b[2K");
                 let mut used = 0;
@@ -931,6 +1051,8 @@ impl Editor {
             Key::Alt('u') => self.history(false),
             Key::Alt('e') => self.history(true),
 
+            Key::Up | Key::Ctrl('p') if self.softwrap => self.visual_move(false),
+            Key::Down | Key::Ctrl('n') if self.softwrap => self.visual_move(true),
             Key::Up | Key::Ctrl('p') => self.cy = self.cy.saturating_sub(1),
             Key::Down | Key::Ctrl('n') => self.cy = (self.cy + 1).min(self.lines.len() - 1),
             Key::PageUp | Key::Ctrl('y') => self.cy = self.cy.saturating_sub(page),
@@ -970,6 +1092,8 @@ impl Editor {
             Key::Char(c) => self.insert_char(c),
 
             Key::Alt('#' | 'n') => self.numbers = !self.numbers,
+            Key::Alt('s' | '$') => self.softwrap = !self.softwrap,
+            Key::Alt('y') => self.colour = !self.colour,
             Key::Alt('x') => self.help_bar = !self.help_bar,
             Key::Alt('i') => {
                 self.autoindent = !self.autoindent;
@@ -991,7 +1115,9 @@ impl Editor {
             self.mark = None;
         }
         self.cy = self.cy.min(self.lines.len() - 1);
-        if vertical {
+        if vertical && self.softwrap && matches!(key, Key::Up | Key::Down | Key::Ctrl('p' | 'n')) {
+            // `visual_move` already chose the column; keep the wanted one.
+        } else if vertical {
             self.cx = index_at(&self.lines[self.cy], self.want);
         } else {
             self.cx = self.cx.min(self.lines[self.cy].len());
@@ -1021,7 +1147,7 @@ fn run(mut ed: Editor, line: Option<(i64, usize)>) -> i32 {
     }
 }
 
-/// `nano [-l] [-i] [+LINE[,COL]] [FILE]`
+/// `nano [-l] [-i] [-S] [+LINE[,COL]] [FILE]`
 pub fn run_nano_args(args: &[&str]) -> i32 {
     let mut ed = Editor::new();
     let (mut file, mut line) = (None, None);
@@ -1033,9 +1159,11 @@ pub fn run_nano_args(args: &[&str]) -> i32 {
             ed.numbers = true;
         } else if a == "-i" || a == "--autoindent" {
             ed.autoindent = true;
+        } else if a == "-S" || a == "--softwrap" {
+            ed.softwrap = true;
         } else if a.starts_with('-') && a.len() > 1 {
             eprintln!("nano: unknown option '{}'", a);
-            eprintln!("usage: nano [-l] [-i] [+LINE[,COL]] [FILE]");
+            eprintln!("usage: nano [-l] [-i] [-S] [+LINE[,COL]] [FILE]");
             return 1;
         } else {
             file = Some(a);

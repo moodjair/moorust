@@ -66,12 +66,15 @@ const HELP: &str = "\
  F3  /      search for a process            n  find next
  F4  \\      filter by text (empty clears)
  F5  t      tree view
+ F2         setup (what is shown)          F6  < >  sort column
+ Space      tag a process                  U  untag all
+            (F9 then signals every tagged process)
  F6  < >    choose the sort column          I  invert order
      P M T N    sort by CPU, memory, time, PID
  F7  ]      raise priority (nice -1)        F8  [  lower priority (nice +1)
  F9  k      send a signal to the selected process
      K      show/hide kernel threads        u  show one user only
-     Space  refresh now
+     r      refresh now
  F10 q      quit
 
  Press any key to return.";
@@ -265,6 +268,12 @@ fn tree_order(v: Vec<Proc>) -> Vec<Proc> {
     out
 }
 
+/// Program name and arguments without the directory part.
+fn short_command(cmd: &str) -> String {
+    let (program, rest) = cmd.split_at(cmd.find(' ').unwrap_or(cmd.len()));
+    format!("{}{}", program.rsplit('/').next().unwrap_or(program), rest)
+}
+
 fn cpu_time(ticks: u64) -> String {
     format!(
         "{}:{:02}.{:02}",
@@ -389,8 +398,9 @@ enum Mode {
     Filter(LineInput),
     User(LineInput),
     SortMenu(usize),
-    /// Signal menu with the target fixed at the moment it was opened.
-    Kill(usize, i32),
+    /// Signal menu with the targets fixed at the moment it was opened.
+    Kill(usize, Vec<i32>),
+    Setup(usize),
     Help,
 }
 
@@ -404,6 +414,9 @@ struct Ui {
     user: String,
     selected: i32,
     scroll: usize,
+    tagged: HashSet<i32>,
+    per_core: bool,
+    full_command: bool,
     message: String,
     mode: Mode,
 }
@@ -423,12 +436,28 @@ impl Ui {
                 ..*p
             })
             .collect();
+        if !self.full_command {
+            for p in &mut v {
+                if !p.kernel {
+                    p.cmd = short_command(&p.cmd);
+                }
+            }
+        }
         sort_procs(&mut v, self.sort, self.invert);
         if self.tree {
             tree_order(v)
         } else {
             v
         }
+    }
+
+    fn settings(&self) -> [(&'static str, bool); 4] {
+        [
+            ("Tree view", self.tree),
+            ("Kernel threads", self.kernel),
+            ("Per-core CPU meters", self.per_core),
+            ("Full command path", self.full_command),
+        ]
     }
 
     fn find(&mut self, list: &[Proc], after_current: bool) {
@@ -456,7 +485,11 @@ impl Ui {
 
         // Per-core meters (capped), then memory and swap; summary text on the right.
         let cores = busy.len().saturating_sub(1);
-        let shown = cores.min((rows / 3).max(1));
+        let shown = if self.per_core {
+            cores.min((rows / 3).max(1))
+        } else {
+            0
+        };
         for i in 0..shown {
             head.push(meter(
                 &format!("{:>3}", i),
@@ -465,7 +498,7 @@ impl Ui {
                 half,
             ));
         }
-        if cores > shown {
+        if cores > shown || shown == 0 {
             head.push(meter(
                 "Avg",
                 busy[0] / 100.0,
@@ -536,6 +569,8 @@ impl Ui {
                 let line = truncate_pad(&row(p, get("MemTotal") * 1024), cols);
                 if self.scroll + r == index {
                     f.push_str(&format!("\x1b[30;46m{}{}", line, RESET));
+                } else if self.tagged.contains(&p.pid) {
+                    f.push_str(&format!("\x1b[1;33m{}{}", line, RESET));
                 } else {
                     f.push_str(&line);
                 }
@@ -560,10 +595,24 @@ impl Ui {
                     REV, RESET, name
                 ));
             }
-            Mode::Kill(at, pid) => {
+            Mode::Kill(at, pids) => {
+                let who = match pids.as_slice() {
+                    [pid] => format!("PID {}", pid),
+                    _ => format!("{} tagged processes", pids.len()),
+                };
                 f.push_str(&format!(
-                    "{}Send to PID {}:{} ◀ {} ▶   Enter send  Esc cancel",
-                    REV, pid, RESET, SIGNALS[*at].1
+                    "{}Send to {}:{} ◀ {} ▶   Enter send  Esc cancel",
+                    REV, who, RESET, SIGNALS[*at].1
+                ));
+            }
+            Mode::Setup(at) => {
+                let (name, on) = self.settings()[*at];
+                f.push_str(&format!(
+                    "{}Setup:{} ◀ {} [{}] ▶   Enter toggle  Esc done",
+                    REV,
+                    RESET,
+                    name,
+                    if on { "x" } else { " " }
                 ));
             }
             _ if !self.message.is_empty() => {
@@ -572,6 +621,7 @@ impl Ui {
             _ => {
                 let keys = [
                     ("F1", "Help"),
+                    ("F2", "Setup"),
                     ("F3", "Search"),
                     ("F4", "Filter"),
                     ("F5", "Tree"),
@@ -633,22 +683,46 @@ impl Ui {
                 }
                 return true;
             }
-            Mode::Kill(at, pid) => {
+            Mode::Kill(at, pids) => {
                 let n = SIGNALS.len();
                 match key {
-                    Key::Left | Key::Up => self.mode = Mode::Kill((at + n - 1) % n, pid),
-                    Key::Right | Key::Down => self.mode = Mode::Kill((at + 1) % n, pid),
+                    Key::Left | Key::Up => self.mode = Mode::Kill((at + n - 1) % n, pids),
+                    Key::Right | Key::Down => self.mode = Mode::Kill((at + 1) % n, pids),
                     Key::Enter => {
-                        // SAFETY: kill has no memory-safety preconditions; pid > 1 was checked.
-                        let r = unsafe { libc::kill(pid, SIGNALS[at].0) };
-                        self.message = if r == 0 {
-                            format!("Sent {} to PID {}", SIGNALS[at].1, pid)
-                        } else {
-                            format!("kill {}: {}", pid, std::io::Error::last_os_error())
+                        let mut failed = None;
+                        for &pid in &pids {
+                            // SAFETY: kill has no memory-safety preconditions; pid > 1 was checked.
+                            if unsafe { libc::kill(pid, SIGNALS[at].0) } != 0 {
+                                failed = Some((pid, std::io::Error::last_os_error()));
+                            }
+                        }
+                        self.message = match failed {
+                            Some((pid, e)) => format!("kill {}: {}", pid, e),
+                            None => format!("Sent {} to {} process(es)", SIGNALS[at].1, pids.len()),
                         };
+                        self.tagged.clear();
                     }
                     Key::Esc => {}
-                    _ => self.mode = Mode::Kill(at, pid),
+                    _ => self.mode = Mode::Kill(at, pids),
+                }
+                return true;
+            }
+            Mode::Setup(at) => {
+                let n = self.settings().len();
+                match key {
+                    Key::Left | Key::Up => self.mode = Mode::Setup((at + n - 1) % n),
+                    Key::Right | Key::Down => self.mode = Mode::Setup((at + 1) % n),
+                    Key::Enter | Key::Char(' ') => {
+                        match at {
+                            0 => self.tree = !self.tree,
+                            1 => self.kernel = !self.kernel,
+                            2 => self.per_core = !self.per_core,
+                            _ => self.full_command = !self.full_command,
+                        }
+                        self.mode = Mode::Setup(at);
+                    }
+                    Key::Esc | Key::F(2 | 10) => {}
+                    _ => self.mode = Mode::Setup(at),
                 }
                 return true;
             }
@@ -724,10 +798,33 @@ impl Ui {
             Key::Char('u') => self.mode = Mode::User(LineInput::new(&self.user)),
             Key::F(7) | Key::Char(']') => self.renice(list, -1),
             Key::F(8) | Key::Char('[') => self.renice(list, 1),
-            Key::F(9) | Key::Char('k') => match list.get(at) {
-                Some(p) if p.pid > 1 => self.mode = Mode::Kill(0, p.pid),
-                _ => self.message = "Refusing to signal PID 1 (/init)".into(),
-            },
+            Key::F(2) | Key::Char('S') => self.mode = Mode::Setup(0),
+            Key::Char(' ') => {
+                if !self.tagged.remove(&self.selected) {
+                    self.tagged.insert(self.selected);
+                }
+                if let Some(p) = list.get(at + 1) {
+                    self.selected = p.pid;
+                }
+            }
+            Key::Char('U') => self.tagged.clear(),
+            Key::F(9) | Key::Char('k') => {
+                // Tagged processes that are still listed, otherwise the selected one.
+                let mut pids: Vec<i32> = list
+                    .iter()
+                    .map(|p| p.pid)
+                    .filter(|p| self.tagged.contains(p))
+                    .collect();
+                if pids.is_empty() {
+                    pids.extend(list.get(at).map(|p| p.pid));
+                }
+                pids.retain(|&p| p > 1);
+                if pids.is_empty() {
+                    self.message = "Refusing to signal PID 1 (/init)".into();
+                } else {
+                    self.mode = Mode::Kill(0, pids);
+                }
+            }
             _ => {}
         }
         true
@@ -754,6 +851,9 @@ fn interactive(delay: Duration) -> i32 {
         user: String::new(),
         selected: 0,
         scroll: 0,
+        tagged: HashSet::new(),
+        per_core: true,
+        full_command: true,
         message: String::new(),
         mode: Mode::Normal,
     };
@@ -770,7 +870,7 @@ fn interactive(delay: Duration) -> i32 {
             return 0;
         }
         match key {
-            Some(Key::Char(' ')) if matches!(ui.mode, Mode::Normal) => {
+            Some(Key::Char('r')) if matches!(ui.mode, Mode::Normal) => {
                 all = sampler.sample();
                 taken = Instant::now();
             }

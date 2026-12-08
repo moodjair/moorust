@@ -6,9 +6,11 @@ mod nano;
 mod pager;
 mod regex;
 mod shell;
+mod syntax;
 mod term;
 mod top;
 mod ui;
+mod viewer;
 
 use std::env;
 use std::fs;

@@ -15,27 +15,46 @@ use std::process;
 
 use rtnetlink::{new_connection, Handle};
 
+const PING_USAGE: &str =
+    "usage: ping [-q] [-c count] [-i seconds] [-W timeout] [-w deadline] [-s size] [-t ttl] host";
+
 fn run_ping_cli(args: &[String]) -> Result<(), String> {
     let mut host = None;
-    let mut count = 4usize;
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == "-c" {
-            let val = args
-                .get(i + 1)
-                .ok_or_else(|| "ping: -c requires count".to_string())?;
-            count = val
-                .parse::<usize>()
-                .map_err(|_| format!("ping: invalid count '{}'", val))?
-                .max(1);
-            i += 2;
-        } else {
-            host = Some(args[i].as_str());
-            i += 1;
+    let mut o = diag::PingOpts::default();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let Some(flag) = a.strip_prefix('-').filter(|f| !f.is_empty()) else {
+            host = Some(a.as_str());
+            continue;
+        };
+        if flag == "q" {
+            o.quiet = true;
+            continue;
+        }
+        let (name, attached) = flag.split_at(1);
+        if !"ciWwst".contains(name) {
+            return Err(format!("unknown option {}\n{}", a, PING_USAGE));
+        }
+        let value = match attached {
+            "" => it.next().map(String::as_str),
+            v => Some(v),
+        };
+        let number = value
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|n| (0.0..=1e9).contains(n))
+            .ok_or_else(|| format!("-{} needs a number", name))?;
+        let seconds = std::time::Duration::from_secs_f64(number);
+        match name {
+            "c" if number >= 1.0 => o.count = Some(number as u64),
+            "i" => o.interval = seconds.max(std::time::Duration::from_millis(10)),
+            "W" if number > 0.0 => o.timeout = seconds,
+            "w" => o.deadline = Some(seconds),
+            "s" if number <= 65000.0 => o.size = number as usize,
+            "t" if (1.0..=255.0).contains(&number) => o.ttl = Some(number as u32),
+            _ => return Err(format!("-{} value out of range", name)),
         }
     }
-    let host = host.ok_or_else(|| "usage: ping [-c count] <host>".to_string())?;
-    diag::cmd_ping(host, count)
+    diag::cmd_ping(host.ok_or_else(|| PING_USAGE.to_string())?, &o)
 }
 
 const HELP: &str = "\
@@ -51,7 +70,7 @@ MooRust network tools (run as `netctl <cmd>` or directly by name)
              netctl save | apply              store live config / re-apply the file
              ifup <if> | ifdown <if>
              dhclient [-r] [if]               (netctl dhcp [renew|release] [if])
-  diagnose   ping [-c N] host    traceroute [-n] [-m N] host    nslookup name
+  diagnose   ping [-c N] [-i S] host   traceroute [-n] [-m N] host    nslookup name
              wget [-q] [-O file] url    http url    telnet host [port]    nc ...
 
 Note: the root filesystem lives in RAM, so /etc/network.conf is lost on reboot.

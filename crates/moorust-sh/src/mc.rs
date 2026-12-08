@@ -25,6 +25,76 @@ const BAR: &str = "\x1b[0;30;46m";
 const DIALOG: &str = "\x1b[0;30;47m";
 const DANGER: &str = "\x1b[1;37;41m";
 
+#[derive(Clone, Copy)]
+enum Action {
+    Sort(Sort),
+    Reverse,
+    Reread,
+    Key(Key),
+    Select(bool),
+    Invert,
+    Chmod,
+    Symlink,
+    Hidden,
+    Separator,
+}
+
+type MenuItem = (&'static str, &'static str, Action);
+
+const SEPARATOR: MenuItem = ("", "", Action::Separator);
+
+const PANEL_MENU: &[MenuItem] = &[
+    ("Sort by name", "", Action::Sort(Sort::Name)),
+    ("Sort by extension", "", Action::Sort(Sort::Extension)),
+    ("Sort by size", "", Action::Sort(Sort::Size)),
+    ("Sort by modify time", "", Action::Sort(Sort::Time)),
+    ("Reverse order", "", Action::Reverse),
+    SEPARATOR,
+    ("Reread", "^R", Action::Reread),
+];
+
+/// Title, screen column and entries of each drop-down.
+const MENUS: [(&str, usize, &[MenuItem]); 5] = [
+    ("Left", 2, PANEL_MENU),
+    (
+        "File",
+        11,
+        &[
+            ("View", "F3", Action::Key(Key::F(3))),
+            ("Edit", "F4", Action::Key(Key::F(4))),
+            ("Copy", "F5", Action::Key(Key::F(5))),
+            ("Rename/Move", "F6", Action::Key(Key::F(6))),
+            ("Mkdir", "F7", Action::Key(Key::F(7))),
+            ("Delete", "F8", Action::Key(Key::F(8))),
+            ("Chmod", "^X c", Action::Chmod),
+            ("Symlink", "^X s", Action::Symlink),
+            SEPARATOR,
+            ("Select group", "+", Action::Select(true)),
+            ("Unselect group", "-", Action::Select(false)),
+            ("Invert selection", "*", Action::Invert),
+            SEPARATOR,
+            ("Quit", "F10", Action::Key(Key::F(10))),
+        ],
+    ),
+    (
+        "Command",
+        20,
+        &[
+            ("User menu", "F2", Action::Key(Key::F(2))),
+            ("Swap panels", "^U", Action::Key(Key::Ctrl('u'))),
+            ("Same directory", "M-i", Action::Key(Key::Alt('i'))),
+            ("Switch panels on/off", "^O", Action::Key(Key::Ctrl('o'))),
+            ("Help", "F1", Action::Key(Key::F(1))),
+        ],
+    ),
+    (
+        "Options",
+        32,
+        &[("Show hidden files", "M-.", Action::Hidden)],
+    ),
+    ("Right", 44, PANEL_MENU),
+];
+
 const HELP: &str = "\
  MooRust Commander
 
@@ -665,9 +735,8 @@ impl Mc {
             if status != 0 {
                 self.error(format!("Cannot edit {} (binary or unreadable)", path));
             }
-        } else {
-            crate::pager::run_pager(&["--", &path]);
-            write_out("\x1b[?1049h\x1b[2J");
+        } else if let Err(e) = crate::viewer::view(&path) {
+            self.error(format!("{}: {}", path, e));
         }
         self.reload();
     }
@@ -865,72 +934,79 @@ impl Mc {
         }
     }
 
-    fn sort_menu(&mut self, panel: usize) {
-        let items = [
-            "Sort by name",
-            "Sort by extension",
-            "Sort by size",
-            "Sort by modify time",
-            "Reverse order",
-        ];
-        let Some(i) = self.menu("Sort order", &items) else {
-            return;
+    /// The menu bar with its drop-down lists. `at` is the menu opened first.
+    fn pulldown(&mut self, mut at: usize) {
+        let mut item = 0;
+        let action = loop {
+            let (title, column, entries) = &MENUS[at];
+            let mut f = self.screen();
+            let width = entries.iter().map(|e| e.0.len() + e.1.len() + 3).max().unwrap_or(10);
+            let left = (*column).min(term_size().0.saturating_sub(width + 4));
+            f.push_str(&format!("\x1b[1;{}H\x1b[0;37;40m {} {}", column, title, BAR));
+            f.push_str(&format!("\x1b[2;{}H┌{}┐", left, "─".repeat(width)));
+            for (i, (label, key, _)) in entries.iter().enumerate() {
+                f.push_str(&format!("\x1b[{};{}H", 3 + i, left));
+                if label.is_empty() {
+                    f.push_str(&format!("├{}┤", "─".repeat(width)));
+                } else {
+                    let text = format!(" {:<w$}{} ", label, key, w = width - 2 - key.len());
+                    let style = if i == item { "\x1b[0;37;40m" } else { BAR };
+                    f.push_str(&format!("│{}{}{}│", style, text, BAR));
+                }
+            }
+            f.push_str(&format!(
+                "\x1b[{};{}H└{}┘{}\x1b[?25l",
+                3 + entries.len(),
+                left,
+                "─".repeat(width),
+                RESET
+            ));
+            write_out(&f);
+
+            let n = entries.len();
+            let step = |mut i: usize, down: bool| loop {
+                i = (i + if down { 1 } else { n - 1 }) % n;
+                if !entries[i].0.is_empty() {
+                    return i;
+                }
+            };
+            match term::wait_key() {
+                Key::Up => item = step(item, false),
+                Key::Down => item = step(item, true),
+                Key::Left => (at, item) = ((at + MENUS.len() - 1) % MENUS.len(), 0),
+                Key::Right | Key::Tab => (at, item) = ((at + 1) % MENUS.len(), 0),
+                Key::Enter => break entries[item].2,
+                Key::Esc | Key::Ctrl('c') | Key::F(9) | Key::F(10) => return,
+                _ => {
+                    if term::eof() {
+                        return;
+                    }
+                }
+            }
         };
-        let p = &mut self.panels[panel];
-        match i {
-            0 => p.sort = Sort::Name,
-            1 => p.sort = Sort::Extension,
-            2 => p.sort = Sort::Size,
-            3 => p.sort = Sort::Time,
-            _ => p.reverse = !p.reverse,
+        let panel = if at == 0 { 0 } else if at == MENUS.len() - 1 { 1 } else { self.active };
+        match action {
+            Action::Sort(sort) => self.set_sort(panel, sort),
+            Action::Reverse => {
+                self.panels[panel].reverse ^= true;
+                self.panels[panel].reload(self.hidden);
+            }
+            Action::Reread => self.reload(),
+            Action::Key(key) => {
+                self.key(key);
+            }
+            Action::Select(tag) => self.tag_pattern(tag),
+            Action::Invert => self.invert_tags(),
+            Action::Chmod => self.chmod(),
+            Action::Symlink => self.symlink(),
+            Action::Hidden => self.toggle_hidden(),
+            Action::Separator => {}
         }
-        p.reload(self.hidden);
     }
 
-    fn pulldown(&mut self) {
-        let items = [
-            "Left: sort order...",
-            "Right: sort order...",
-            "File: view                F3",
-            "File: edit                F4",
-            "File: copy                F5",
-            "File: rename/move         F6",
-            "File: chmod             ^X c",
-            "File: symlink           ^X s",
-            "File: make directory      F7",
-            "File: delete              F8",
-            "File: select group         +",
-            "File: unselect group       -",
-            "File: invert selection     *",
-            "Command: swap panels      ^U",
-            "Command: reread           ^R",
-            "Command: shell output     ^O",
-            "Options: show hidden     M-.",
-            "Help                      F1",
-            "Quit                     F10",
-        ];
-        match self.menu("Menu", &items) {
-            Some(0) => self.sort_menu(0),
-            Some(1) => self.sort_menu(1),
-            Some(2) => self.view_or_edit(false),
-            Some(3) => self.view_or_edit(true),
-            Some(4) => self.transfer(false),
-            Some(5) => self.transfer(true),
-            Some(6) => self.chmod(),
-            Some(7) => self.symlink(),
-            Some(8) => self.mkdir(),
-            Some(9) => self.delete(),
-            Some(10) => self.tag_pattern(true),
-            Some(11) => self.tag_pattern(false),
-            Some(12) => self.invert_tags(),
-            Some(13) => self.swap(),
-            Some(14) => self.reload(),
-            Some(15) => self.shell_screen(),
-            Some(16) => self.toggle_hidden(),
-            Some(17) => self.show_help(),
-            Some(18) => self.quit = true,
-            _ => {}
-        }
+    fn set_sort(&mut self, panel: usize, sort: Sort) {
+        self.panels[panel].sort = sort;
+        self.panels[panel].reload(self.hidden);
     }
 
     fn swap(&mut self) {
@@ -1066,8 +1142,11 @@ impl Mc {
             Key::F(6) => self.transfer(true),
             Key::F(7) => self.mkdir(),
             Key::F(8) => self.delete(),
-            Key::F(9) => self.pulldown(),
-            Key::F(10) => return false,
+            Key::F(9) => self.pulldown(if self.active == 0 { 0 } else { MENUS.len() - 1 }),
+            Key::F(10) => {
+                self.quit = true;
+                return false;
+            }
 
             Key::Tab => self.active = 1 - self.active,
             Key::Up => self.panel().selected = self.panel().selected.saturating_sub(1),

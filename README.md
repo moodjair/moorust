@@ -29,12 +29,12 @@ Core commands (`ls`, `cp`, `find`, `grep`, `sed`, `sort`, `ps`, `kill`, `mount`,
 
 | Program | Main keys |
 |---|---|
-| `nano [-l] [+LINE] file` | `^O` save, `^X` exit, `^W` search, `^\` replace, `^K`/`^U` cut/paste, `M-U`/`M-E` undo/redo, `^G` help |
-| `mc [dir [dir2]]` | `F3`-`F8` view/edit/copy/move/mkdir/delete, `F9` menu, `Insert` tag, `F1` help (`Esc` + digit replaces F-keys) |
-| `top` / `htop` | `/` search, `\` filter, `t` tree, `<` sort, `k` signal, `h` help; `top -b -n 1` for scripts |
+| `nano [-l] [-S] [+LINE] file` | syntax colours (`M-Y`), soft wrap (`M-S`), `^O` save, `^X` exit, `^W` search, `^\` replace, `^K`/`^U` cut/paste, `M-U`/`M-E` undo/redo, `^G` help |
+| `mc [dir [dir2]]` | `F3`-`F8` view/edit/copy/move/mkdir/delete, `F9` pull-down menus, viewer with hex mode (`F3`, then `F4`), `Insert` tag, `F1` help (`Esc` + digit replaces F-keys) |
+| `top` / `htop` | `/` search, `\` filter, `t` tree, `<` sort, `Space` tag, `F2` setup, `k` signal, `h` help; `top -b -n 1` for scripts |
 | `less file` | `/` search, `q` quit |
 
-Not implemented yet: syntax highlighting and soft wrap in `nano`, mouse support, and the `mc` archive/FTP virtual filesystems.
+Not implemented yet: `.nanorc` and custom syntax rules, mouse support, and the `mc` archive/FTP virtual filesystems.
 
 ---
 

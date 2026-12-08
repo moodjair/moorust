@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::fs;
 use std::io::{Read, Write};
 use std::mem::MaybeUninit;
@@ -183,31 +184,75 @@ fn icmp_checksum(data: &[u8]) -> u16 {
     !(sum as u16)
 }
 
-pub fn cmd_ping(host: &str, count: usize) -> Result<(), String> {
+pub struct PingOpts {
+    /// `None` keeps going until Ctrl+C.
+    pub count: Option<u64>,
+    pub interval: Duration,
+    pub timeout: Duration,
+    pub size: usize,
+    pub ttl: Option<u32>,
+    pub quiet: bool,
+    pub deadline: Option<Duration>,
+}
+
+impl Default for PingOpts {
+    fn default() -> Self {
+        PingOpts {
+            count: None,
+            interval: Duration::from_secs(1),
+            timeout: Duration::from_secs(2),
+            size: 56,
+            ttl: None,
+            quiet: false,
+            deadline: None,
+        }
+    }
+}
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn stop(_: libc::c_int) {
+    STOP.store(true, Ordering::SeqCst);
+}
+
+pub fn cmd_ping(host: &str, o: &PingOpts) -> Result<(), String> {
     let target_ip = resolve_host_v4(host)?;
     let sock = Socket::new(Domain::IPV4, Type::RAW, Some(Protocol::ICMPV4))
         .map_err(|e| format!("icmp raw socket: {}", e))?;
-    sock.set_read_timeout(Some(Duration::from_secs(2)))
-        .map_err(|e| format!("set_read_timeout: {}", e))?;
+    if let Some(ttl) = o.ttl {
+        sock.set_ttl_v4(ttl)
+            .map_err(|e| format!("set ttl {}: {}", ttl, e))?;
+    }
 
     let ident = (std::process::id() & 0xFFFF) as u16;
     let dst = SocketAddrV4::new(target_ip, 0).into();
+    // SAFETY: the handler only stores to an atomic.
+    unsafe { libc::signal(libc::SIGINT, stop as extern "C" fn(libc::c_int) as libc::sighandler_t) };
 
-    println!("PING {} ({}): 56 data bytes", host, target_ip);
+    println!(
+        "PING {} ({}) {}({}) bytes of data.",
+        host,
+        target_ip,
+        o.size,
+        o.size + 28
+    );
 
-    let mut transmitted = 0usize;
-    let mut received = 0usize;
-    let mut rtts_ms: Vec<f64> = Vec::new();
+    let begin = Instant::now();
+    let expired = || o.deadline.is_some_and(|d| begin.elapsed() >= d);
+    let mut transmitted = 0u64;
+    let mut rtts: Vec<f64> = Vec::new();
+    let mut rx_buf = vec![MaybeUninit::<u8>::uninit(); 65535];
+    let mut pkt = vec![0u8; 8 + o.size];
+    for (i, b) in pkt[8..].iter_mut().enumerate() {
+        *b = (0x20 + (i % 64)) as u8;
+    }
 
-    for seq in 1..=(count as u16) {
-        let mut pkt = vec![0u8; 64]; // 8-byte ICMP header + 56-byte payload
+    while !STOP.load(Ordering::SeqCst) && !expired() && o.count != Some(transmitted) {
+        let seq = (transmitted + 1) as u16;
         pkt[0] = 8; // ICMP Echo Request
-        pkt[1] = 0;
+        pkt[2..4].fill(0);
         pkt[4..6].copy_from_slice(&ident.to_be_bytes());
         pkt[6..8].copy_from_slice(&seq.to_be_bytes());
-        for (i, b) in pkt[8..].iter_mut().enumerate() {
-            *b = (0x20 + (i % 64)) as u8;
-        }
         let csum = icmp_checksum(&pkt);
         pkt[2..4].copy_from_slice(&csum.to_be_bytes());
 
@@ -216,76 +261,89 @@ pub fn cmd_ping(host: &str, count: usize) -> Result<(), String> {
             .map_err(|e| format!("send_to {}: {}", target_ip, e))?;
         transmitted += 1;
 
-        let deadline = Instant::now() + Duration::from_secs(2);
         let mut got_reply = false;
-        let mut rx_buf = [MaybeUninit::<u8>::uninit(); 256];
-
-        while Instant::now() < deadline {
-            match sock.recv_from(&mut rx_buf) {
-                Ok((n, addr)) => {
-                    let rtt = start.elapsed().as_secs_f64() * 1000.0;
-                    // Safety: socket2::Socket::recv_from initializes the first `n` bytes.
-                    let raw = unsafe {
-                        std::slice::from_raw_parts(rx_buf.as_ptr() as *const u8, n)
-                    };
-                    if raw.len() < 28 {
-                        continue;
-                    }
-                    let ihl = ((raw[0] & 0x0F) as usize) * 4;
-                    if raw.len() < ihl + 8 {
-                        continue;
-                    }
-                    let ttl = raw[8];
-                    let icmp = &raw[ihl..];
-                    let icmp_type = icmp[0];
-                    let rx_id = u16::from_be_bytes([icmp[4], icmp[5]]);
-                    let rx_seq = u16::from_be_bytes([icmp[6], icmp[7]]);
-
-                    if icmp_type == 0 && rx_id == ident && rx_seq == seq {
-                        let from_ip = addr
-                            .as_socket_ipv4()
-                            .map(|s| *s.ip())
-                            .unwrap_or(target_ip);
-                        println!(
-                            "{} bytes from {}: icmp_seq={} ttl={} time={:.2} ms",
-                            raw.len() - ihl,
-                            from_ip,
-                            seq,
-                            ttl,
-                            rtt
-                        );
-                        received += 1;
-                        rtts_ms.push(rtt);
-                        got_reply = true;
-                        break;
-                    }
+        while !STOP.load(Ordering::SeqCst) {
+            let left = o.timeout.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            sock.set_read_timeout(Some(left))
+                .map_err(|e| format!("set_read_timeout: {}", e))?;
+            let Ok((n, addr)) = sock.recv_from(&mut rx_buf) else {
+                break;
+            };
+            let rtt = start.elapsed().as_secs_f64() * 1000.0;
+            // SAFETY: recv_from initialised the first `n` bytes.
+            let raw = unsafe { std::slice::from_raw_parts(rx_buf.as_ptr() as *const u8, n) };
+            if raw.len() < 28 {
+                continue;
+            }
+            let ihl = ((raw[0] & 0x0F) as usize) * 4;
+            if raw.len() < ihl + 8 {
+                continue;
+            }
+            let icmp = &raw[ihl..];
+            let rx_id = u16::from_be_bytes([icmp[4], icmp[5]]);
+            let rx_seq = u16::from_be_bytes([icmp[6], icmp[7]]);
+            let from = addr
+                .as_socket_ipv4()
+                .map(|s| *s.ip())
+                .unwrap_or(target_ip);
+            // A router reporting that the TTL ran out on the way.
+            if icmp[0] == 11 {
+                if !o.quiet {
+                    println!("From {} icmp_seq={} Time to live exceeded", from, seq);
                 }
-                Err(_) => break,
+                got_reply = true;
+                break;
+            }
+            if icmp[0] == 0 && rx_id == ident && rx_seq == seq {
+                if !o.quiet {
+                    println!(
+                        "{} bytes from {}: icmp_seq={} ttl={} time={:.2} ms",
+                        raw.len() - ihl,
+                        from,
+                        seq,
+                        raw[8],
+                        rtt
+                    );
+                }
+                rtts.push(rtt);
+                got_reply = true;
+                break;
             }
         }
-
-        if !got_reply {
+        if !got_reply && !o.quiet && !STOP.load(Ordering::SeqCst) {
             println!("Request timeout for icmp_seq {}", seq);
         }
 
-        if (seq as usize) < count {
-            thread::sleep(Duration::from_millis(400));
+        // Sleep in slices so that Ctrl+C is noticed at once.
+        while o.count != Some(transmitted)
+            && start.elapsed() < o.interval
+            && !STOP.load(Ordering::SeqCst)
+            && !expired()
+        {
+            let left = o.interval.saturating_sub(start.elapsed());
+            thread::sleep(left.min(Duration::from_millis(50)));
         }
     }
 
-    let loss = if transmitted > 0 {
-        ((transmitted - received) * 100) / transmitted
-    } else {
-        0
-    };
+    let received = rtts.len() as u64;
+    let loss = ((transmitted - received) * 100)
+        .checked_div(transmitted)
+        .unwrap_or(0);
     println!(
-        "--- {} ping statistics ---\n{} packets transmitted, {} packets received, {}% packet loss",
-        host, transmitted, received, loss
+        "\n--- {} ping statistics ---\n{} packets transmitted, {} received, {}% packet loss, time {}ms",
+        host,
+        transmitted,
+        received,
+        loss,
+        begin.elapsed().as_millis()
     );
-    if !rtts_ms.is_empty() {
-        let min = rtts_ms.iter().copied().fold(f64::INFINITY, f64::min);
-        let max = rtts_ms.iter().copied().fold(0.0, f64::max);
-        let avg = rtts_ms.iter().sum::<f64>() / (rtts_ms.len() as f64);
+    if !rtts.is_empty() {
+        let min = rtts.iter().copied().fold(f64::INFINITY, f64::min);
+        let max = rtts.iter().copied().fold(0.0, f64::max);
+        let avg = rtts.iter().sum::<f64>() / (rtts.len() as f64);
         println!("rtt min/avg/max = {:.2}/{:.2}/{:.2} ms", min, avg, max);
     }
     if received == 0 {

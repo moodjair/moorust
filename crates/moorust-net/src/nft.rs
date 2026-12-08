@@ -1,6 +1,7 @@
 //! The few nftables objects the router needs, sent straight over netlink.
 
 use std::io;
+use std::net::Ipv4Addr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 const NFNL_SUBSYS_NFTABLES: u16 = 10;
@@ -17,6 +18,7 @@ const F_APPEND: u16 = 0x800;
 
 const FAMILY_INET: u8 = 1;
 const FAMILY_IPV4: u8 = 2;
+const HOOK_PREROUTING: u32 = 0;
 const HOOK_INPUT: u32 = 1;
 const HOOK_FORWARD: u32 = 2;
 const HOOK_POSTROUTING: u32 = 4;
@@ -26,6 +28,44 @@ const ACCEPT: u32 = 1;
 const META_IIFNAME: u32 = 6;
 const META_OIFNAME: u32 = 7;
 const META_L4PROTO: u32 = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Proto {
+    Tcp,
+    Udp,
+}
+
+impl Proto {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Proto::Tcp => "tcp",
+            Proto::Udp => "udp",
+        }
+    }
+
+    pub fn number(self) -> u8 {
+        match self {
+            Proto::Tcp => 6,
+            Proto::Udp => 17,
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "tcp" => Ok(Proto::Tcp),
+            "udp" => Ok(Proto::Udp),
+            _ => Err(format!("protocol must be tcp or udp, got '{}'", s)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortForward {
+    pub proto: Proto,
+    pub wan_port: u16,
+    pub lan_ip: Ipv4Addr,
+    pub lan_port: u16,
+}
 
 const NAT_TABLE: &str = "moorust_nat";
 const FILTER_TABLE: &str = "moorust_filter";
@@ -92,6 +132,36 @@ fn destination_port(port: u16) -> [Vec<u8>; 2] {
         vec![number(1, 1), number(2, 2), number(3, 2), number(4, 2)],
     );
     [load, compare(true, &port.to_be_bytes())]
+}
+
+fn destination_ip(ip: Ipv4Addr) -> [Vec<u8>; 2] {
+    // Network header (base=1), IPv4 daddr is at offset 16, length 4.
+    let load = expr(
+        "payload",
+        vec![number(1, 1), number(2, 1), number(3, 16), number(4, 4)],
+    );
+    [load, compare(true, &ip.octets())]
+}
+
+fn dnat_to(ip: Ipv4Addr, port: u16) -> [Vec<u8>; 3] {
+    let load_ip = expr(
+        "immediate",
+        vec![number(1, 1), nested(2, &[attr(1, &ip.octets())])],
+    );
+    let load_port = expr(
+        "immediate",
+        vec![number(1, 2), nested(2, &[attr(1, &port.to_be_bytes())])],
+    );
+    let nat = expr(
+        "nat",
+        vec![
+            number(1, 1), // NFT_NAT_DNAT
+            number(2, FAMILY_IPV4 as u32),
+            number(3, 1), // NFTA_NAT_REG_ADDR_MIN = NFT_REG_1
+            number(5, 2), // NFTA_NAT_REG_PROTO_MIN = NFT_REG_2
+        ],
+    );
+    [load_ip, load_port, nat]
 }
 
 /// Matches connections already established, or related to one.
@@ -265,10 +335,30 @@ fn rule(parts: &[&[Vec<u8>]]) -> Vec<Vec<u8>> {
     parts.concat()
 }
 
-/// Masquerade out of `wan`, forward LAN to WAN, and refuse new connections from WAN.
-pub fn apply_router(wan: &str, lan: &str, ssh_from_wan: bool) -> io::Result<()> {
+/// Masquerade out of `wan`, forward LAN to WAN, apply DNAT port forwards, and refuse new WAN input.
+pub fn apply_router(
+    wan: &str,
+    lan: &str,
+    ssh_from_wan: bool,
+    forwards: &[PortForward],
+) -> io::Result<()> {
     Batch::send(|b| {
         b.table(FAMILY_IPV4, NAT_TABLE);
+        b.chain(FAMILY_IPV4, NAT_TABLE, "prerouting", "nat", HOOK_PREROUTING, -100, ACCEPT);
+        for pf in forwards {
+            b.rule(
+                FAMILY_IPV4,
+                NAT_TABLE,
+                "prerouting",
+                rule(&[
+                    &interface(META_IIFNAME, wan, true),
+                    &protocol(pf.proto.number()),
+                    &destination_port(pf.wan_port),
+                    &dnat_to(pf.lan_ip, pf.lan_port),
+                ]),
+            );
+        }
+
         b.chain(FAMILY_IPV4, NAT_TABLE, "postrouting", "nat", HOOK_POSTROUTING, 100, ACCEPT);
         let masquerade = vec![expr("masq", Vec::new())];
         b.rule(
@@ -315,6 +405,21 @@ pub fn apply_router(wan: &str, lan: &str, ssh_from_wan: bool) -> io::Result<()> 
                 &accept,
             ]),
         );
+        for pf in forwards {
+            b.rule(
+                f,
+                t,
+                "forward",
+                rule(&[
+                    &interface(META_IIFNAME, wan, true),
+                    &interface(META_OIFNAME, lan, true),
+                    &destination_ip(pf.lan_ip),
+                    &protocol(pf.proto.number()),
+                    &destination_port(pf.lan_port),
+                    &accept,
+                ]),
+            );
+        }
     })
 }
 

@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::metrics;
 use crate::ntp;
 use crate::service::{self, Restart, Service, LOG_DIR, RUN_DIR};
 
@@ -240,6 +241,7 @@ pub fn run() -> Result<(), String> {
         unsafe { libc::signal(s, quit as extern "C" fn(libc::c_int) as libc::sighandler_t) };
     }
     thread::spawn(ntp::keep_synchronised);
+    thread::spawn(metrics::serve);
 
     let mut entries: HashMap<String, Entry> = HashMap::new();
     while !QUIT.load(Ordering::SeqCst) {

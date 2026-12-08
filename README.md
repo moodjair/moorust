@@ -95,7 +95,8 @@ router stop                             # and: router start
 
 - New connections from the WAN side are refused, **including SSH**. Add `--ssh-from-wan` only if you need it. Running `router setup` through a WAN-side SSH session cuts that session.
 - Settings are in `/etc/router.conf`; with a persistent disk the router starts by itself at boot.
-- IPv4 only. Not yet: port forwarding, static DHCP leases, DNS cache, IPv6, VLAN, PPPoE.
+- IPv4 only. Not yet: IPv6, VLAN, PPPoE.
+- Port forwarding (`router forward add tcp 8080 192.168.10.50:80`), static DHCP leases (`router lease add <mac> <ip>`), in-memory DNS caching, and a Prometheus metrics endpoint (`:9100/metrics` and `/health` via `svcd`, or `svc metrics`) are built in.
 
 ---
 

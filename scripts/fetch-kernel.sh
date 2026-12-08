@@ -21,7 +21,7 @@ WANTED="virtio_pci virtio_net virtio_blk virtio_scsi
     veth tcp_bbr sch_fq
     ahci nvme sd_mod sr_mod usb_storage uas xhci_pci ehci_pci usbhid hid_generic
     ext4 overlay
-    nf_tables nft_ct nft_masq nft_chain_nat
+    nf_tables nft_ct nft_nat nft_masq nft_chain_nat
     simpledrm bochs virtio_gpu"
 
 WORK="$(mktemp -d)"

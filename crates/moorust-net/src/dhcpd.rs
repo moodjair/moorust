@@ -23,9 +23,33 @@ pub struct Settings {
     pub first: Ipv4Addr,
     pub last: Ipv4Addr,
     pub lease: Duration,
+    pub static_leases: HashMap<Mac, Ipv4Addr>,
 }
 
-type Mac = [u8; 6];
+pub type Mac = [u8; 6];
+
+pub fn parse_mac(s: &str) -> Result<Mac, String> {
+    let parts: Vec<&str> = s.split(':').collect();
+    if parts.len() != 6 {
+        return Err(format!("invalid MAC address '{}' (expected aa:bb:cc:dd:ee:ff)", s));
+    }
+    let mut mac = [0u8; 6];
+    for (i, p) in parts.iter().enumerate() {
+        if p.len() != 2 {
+            return Err(format!("invalid MAC address '{}'", s));
+        }
+        mac[i] = u8::from_str_radix(p, 16)
+            .map_err(|_| format!("invalid MAC address '{}'", s))?;
+    }
+    Ok(mac)
+}
+
+pub fn format_mac(mac: &Mac) -> String {
+    format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+    )
+}
 
 pub struct Server {
     settings: Settings,
@@ -84,14 +108,26 @@ impl Server {
     }
 
     fn usable(&self, ip: Ipv4Addr, mac: &Mac) -> bool {
+        if ip == self.settings.server || ip.is_unspecified() {
+            return false;
+        }
+        if let Some(&reserved) = self.settings.static_leases.get(mac) {
+            return ip == reserved
+                && !self.leases.iter().any(|(m, l)| m != mac && l.0 == ip);
+        }
+        if self.settings.static_leases.values().any(|&sip| sip == ip) {
+            return false;
+        }
         ip >= self.settings.first
             && ip <= self.settings.last
-            && ip != self.settings.server
             && !self.leases.iter().any(|(m, l)| m != mac && l.0 == ip)
     }
 
-    /// The client's current address, else the one it asked for, else the first free one.
+    /// Static lease if configured, else client's current address, else wanted, else first free.
     fn choose(&self, mac: &Mac, wanted: Option<Ipv4Addr>) -> Option<Ipv4Addr> {
+        if let Some(&reserved) = self.settings.static_leases.get(mac) {
+            return self.usable(reserved, mac).then_some(reserved);
+        }
         let held = self.leases.get(mac).map(|l| l.0);
         held.into_iter()
             .chain(wanted)
@@ -223,6 +259,7 @@ mod tests {
             first: Ipv4Addr::new(192, 168, 10, 100),
             last: Ipv4Addr::new(192, 168, 10, 101),
             lease: Duration::from_secs(600),
+            static_leases: HashMap::new(),
         })
     }
 
@@ -261,5 +298,28 @@ mod tests {
         assert_eq!(answer(&mut s, request(RELEASE, 1, None)), None);
         assert_eq!(answer(&mut s, request(DISCOVER, 3, None)), Some((OFFER, ip(100))));
         assert!(s.handle(&[0u8; 10]).is_none());
+    }
+
+    #[test]
+    fn static_leases_override_and_reserve() {
+        let mut static_leases = HashMap::new();
+        static_leases.insert([2, 0, 0, 0, 0, 9], Ipv4Addr::new(192, 168, 10, 50));
+        static_leases.insert([2, 0, 0, 0, 0, 8], Ipv4Addr::new(192, 168, 10, 100));
+        let mut s = Server::new(Settings {
+            server: Ipv4Addr::new(192, 168, 10, 1),
+            mask: Ipv4Addr::new(255, 255, 255, 0),
+            first: Ipv4Addr::new(192, 168, 10, 100),
+            last: Ipv4Addr::new(192, 168, 10, 101),
+            lease: Duration::from_secs(600),
+            static_leases,
+        });
+        let ip = |last| Ipv4Addr::new(192, 168, 10, last);
+        // Client 9 gets its static IP outside the dynamic range.
+        assert_eq!(answer(&mut s, request(DISCOVER, 9, None)), Some((OFFER, ip(50))));
+        assert_eq!(answer(&mut s, request(REQUEST, 9, Some([192, 168, 10, 50]))), Some((ACK, ip(50))));
+        // Client 1 skips .100 (reserved for MAC 8) and gets .101.
+        assert_eq!(answer(&mut s, request(DISCOVER, 1, None)), Some((OFFER, ip(101))));
+        // Client 9 asking for .101 gets NAK.
+        assert_eq!(answer(&mut s, request(REQUEST, 9, Some([192, 168, 10, 101]))).map(|a| a.0), Some(NAK));
     }
 }

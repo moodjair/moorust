@@ -1,5 +1,6 @@
 //! Multi-call binary: `service` (control), `svcd` (supervisor) and `ntp` (time sync).
 
+mod metrics;
 mod ntp;
 mod service;
 mod supervisor;
@@ -25,6 +26,10 @@ fn main() {
     let result = match tool.as_str() {
         "svcd" => supervisor::run(),
         "ntp" => ntp::command(&args),
+        "metrics" => {
+            print!("{}", metrics::render_prometheus());
+            Ok(())
+        }
         _ => service::command(&args),
     };
     if let Err(e) = result {

@@ -5,8 +5,9 @@ cd "$(dirname "$0")/.."
 command -v cargo >/dev/null 2>&1 || . "$HOME/.cargo/env"
 
 cargo test --workspace --target x86_64-unknown-linux-musl
-./scripts/build-initramfs.sh
+# The kernel comes first: the image bundles its modules.
 [ -f build/bzImage ] || ./scripts/fetch-kernel.sh
+./scripts/build-initramfs.sh
 python3 tests/host.py
 python3 tests/qemu.py basic storage router
 if command -v grub-mkrescue >/dev/null 2>&1; then

@@ -18,4 +18,8 @@ jobs:
       - name: Allow KVM when the runner has it
         run: sudo chmod 666 /dev/kvm || true
       - name: Test
-        run: ./tests/run.sh
+        shell: bash
+        run: ./tests/run.sh 2>&1 | tee run.log
+      - name: Show failures as annotations
+        if: failure()
+        run: grep -E 'FAIL|^error|Error|failure\(s\)' run.log | head -n 10 | sed 's/^/::error::/' || true

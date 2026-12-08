@@ -1,0 +1,11 @@
+#!/usr/bin/env sh
+# Everything CI runs: unit tests, image build, host terminal tests, QEMU boot tests.
+set -eu
+cd "$(dirname "$0")/.."
+command -v cargo >/dev/null 2>&1 || . "$HOME/.cargo/env"
+
+cargo test --workspace --target x86_64-unknown-linux-musl
+./scripts/build-initramfs.sh
+[ -f build/bzImage ] || ./scripts/fetch-kernel.sh
+python3 tests/host.py
+python3 tests/qemu.py

@@ -25,6 +25,17 @@ Core commands (`ls`, `cp`, `find`, `grep`, `sed`, `sort`, `ps`, `kill`, `mount`,
 
 ---
 
+## Tests
+
+```bash
+./tests/run.sh               # unit tests, build, host terminal tests, QEMU boot tests
+python3 tests/qemu.py basic  # one QEMU group only
+```
+
+GitHub Actions runs the same script on every push (`.github/workflows/ci.yml`).
+
+---
+
 ## Extra tools
 
 Other static Rust tools can be baked into the image without changing the source:

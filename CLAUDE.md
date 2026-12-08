@@ -15,11 +15,16 @@ Refer to:
 - **Static musl target:** Always compile target binaries for `x86_64-unknown-linux-musl`.
 - **Syscalls & Netlink over subprocesses:** Prefer `rustix`/`nix` and `rtnetlink` over `std::process::Command` to external tools.
 - **PID 1 discipline:** `/init` must handle `SIGCHLD` zombie reaping and must not return from `main()` without calling `reboot(2)`.
+- **Auto-push after verification:** Once changes compile cleanly and pass QEMU verification, commit and `git push` directly to `origin main` on GitHub.
 
 ## Current Status
-Phase 3+ Complete (v0.3.0: Shell, Netlink + DHCPv4 Client, `ping`/`dns`/`http`, and Pure-Rust Pubkey `sshd`). Ready for Phase 4.
-- Workspace crates: `moorust-init` (`/init`), `moorust-sh` (`/bin/sh`), `moorust-net` (`/bin/netctl` + symlinks `/bin/ping`, `/bin/dns`, `/bin/nslookup`, `/bin/http`), `moorust-sshd` (`/bin/sshd`).
-- All 4 binaries are static-pie musl executables packed into `build/initramfs.cpio.gz` (1.9M).
+v0.4.0 Complete (Full CLI & TUI Suite + DHCPv4 + Pure-Rust `sshd` & `ssh` Client). Ready for Phase 4.
+- Workspace crates:
+  - `moorust-init` (`/init`)
+  - `moorust-sh` (`/bin/sh` with history & Tab-complete + core CLI + multi-call TUI symlinks `/bin/nano`, `/bin/edit`, `/bin/mc`, `/bin/top`, `/bin/htop`)
+  - `moorust-net` (`/bin/netctl` + symlinks `/bin/ping`, `/bin/dns`, `/bin/nslookup`, `/bin/http`, `/bin/telnet`, `/bin/nc`)
+  - `moorust-sshd` (`/bin/sshd` + symlinks `/bin/ssh`, `/bin/ssh-keygen`)
+- All 4 binaries are static-pie musl executables packed into `build/initramfs.cpio.gz` (2.1M).
 - `scripts/build-initramfs.sh` automatically bundles `$HOME/.ssh/*.pub` into `/etc/ssh/authorized_keys` for passwordless `ssh -p <SSH_PORT> root@127.0.0.1` (password fallback: `moorust`).
 
 ## Commands

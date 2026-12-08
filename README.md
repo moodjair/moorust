@@ -2,7 +2,7 @@
 
 Minimalist `x86_64` Linux operating system / network appliance with a **100% pure-Rust userspace** built from scratch.
 
-> **Current Status:** v0.3.0 (DHCPv4 Client + Pubkey `sshd` + `ping`/`dns`/`http` Diagnostics) — `moorust-init`, `moorust-sh`, `moorust-net`, and `moorust-sshd` all compile to static `musl` binaries (`1.9M` `initramfs.cpio.gz`) and have been verified end-to-end in QEMU including DHCP lease acquisition, passwordless public-key `ssh`, internet `ping`, DNS lookup, and HTTP GET. See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full technical design and [AGENTS.md](./AGENTS.md) / [CLAUDE.md](./CLAUDE.md) for AI assistant handoff instructions.
+> **Current Status:** v0.4.0 (Full CLI & TUI Admin Suite + DHCPv4 + Pubkey `sshd` & `ssh` Client) — `moorust-init`, `moorust-sh` (interactive shell + `nano`, `mc`, `top`), `moorust-net` (`netctl`, `ping`, `dns`, `http`, `telnet`, `nc`), and `moorust-sshd` (`sshd`, `ssh`, `ssh-keygen`) all compile to static `musl` binaries (`2.1M` `initramfs.cpio.gz`) and are verified end-to-end in QEMU. See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full technical design and [AGENTS.md](./AGENTS.md) / [CLAUDE.md](./CLAUDE.md) for AI assistant handoff instructions.
 
 ---
 
@@ -66,8 +66,8 @@ moorust/
 
 - [x] **Phase 0: Design & Documentation** — Define architecture, invariants, and AI handoff docs.
 - [x] **Phase 1: Toolchain & Minimal Boot** — Installed `rustup` + `x86_64-unknown-linux-musl`, built static `moorust-init` (`/init`), fetched `bzImage` (`linux-virt`), and verified boot + clean `poweroff` in `qemu-system-x86_64`.
-- [x] **Phase 2: Interactive Shell & Diagnostics** — Built `crates/moorust-sh` (`/bin/sh` with `ps`, `free`, `uptime`, `ls`, `cat`, `mounts`, `uname`, `-c` exec, external binary dispatch) and PID 1 service supervision in `crates/moorust-init`.
-- [x] **Phase 3: Pure-Rust Networking, DHCPv4 Client, Diagnostics & SSHD** — Built `crates/moorust-net` (`/bin/netctl` via `rtnetlink` + RFC 2131 DHCPv4 client writing `/etc/resolv.conf` + multi-call `/bin/ping`, `/bin/dns`, `/bin/http`) and `crates/moorust-sshd` (`/bin/sshd` via pure-Rust `nordisk-russh` on `:22` with `/etc/ssh/authorized_keys` pubkey auth, password fallback, PTY + `exec` support).
+- [x] **Phase 2: Interactive Shell, Core CLI & TUI Apps** — Built `crates/moorust-sh` (`/bin/sh` with arrow-key history, `Tab` completion, `ls -la`, `mkdir`, `rm`, `cp`, `mv`, `touch`, `grep`, `df`, `dmesg`, `ps`, `free`, `uptime`) plus multi-call TUI apps `/bin/nano` (editor), `/bin/mc` (dual-pane file manager), and `/bin/top` (live CPU/RAM/NIC/process monitor).
+- [x] **Phase 3: Pure-Rust Networking, DHCPv4, Diagnostics & SSH Server/Client** — Built `crates/moorust-net` (`/bin/netctl` via `rtnetlink` + DHCPv4 client + multi-call `/bin/ping`, `/bin/dns`, `/bin/http`, `/bin/telnet`, `/bin/nc`) and `crates/moorust-sshd` (`/bin/sshd` + multi-call outbound `/bin/ssh` client & `/bin/ssh-keygen` via pure-Rust `nordisk-russh`).
 - [ ] **Phase 4: Router & Appliance Services** — Netfilter/nftables NAT via Netlink, DHCPv4 server (LAN), and local DNS forwarder.
 - [ ] **Phase 5: Bare-Metal Deployment** — Packaging `bzImage` + `initramfs.cpio.gz` into a bootable ISO/USB image with Limine or GRUB for real `x86_64` hardware.
 

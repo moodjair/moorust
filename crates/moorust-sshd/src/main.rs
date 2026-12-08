@@ -1,4 +1,7 @@
+mod ssh_client;
+
 use std::collections::HashMap;
+use std::env;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -362,6 +365,20 @@ impl russh::server::Handler for SshHandler {
 
 #[tokio::main]
 async fn main() {
+    let raw_args: Vec<String> = env::args().collect();
+    let prog = raw_args
+        .first()
+        .and_then(|p| Path::new(p).file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("sshd");
+    let args: Vec<String> = raw_args.iter().skip(1).cloned().collect();
+
+    match prog {
+        "ssh" => std::process::exit(ssh_client::run_ssh_client(&args).await),
+        "ssh-keygen" => std::process::exit(ssh_client::run_ssh_keygen(&args)),
+        _ => {}
+    }
+
     let host_key = load_or_generate_host_key();
     let config = Arc::new(russh::server::Config {
         inactivity_timeout: Some(std::time::Duration::from_secs(3600)),

@@ -5,7 +5,7 @@ This file provides shared context and rules for **any AI coding agent** (Claude 
 ## Project Identity
 - **Name:** MooRust OS
 - **Goal:** Build a minimalist `x86_64` Linux OS / router appliance where **100% of userspace is written in pure Rust** from scratch.
-- **Current Phase:** Phase 3+ Complete (v0.3.0: Shell + Netlink + DHCPv4 Client + `ping`/`dns`/`http` + Pure-Rust Pubkey `sshd` verified via `ssh`). Ready for Phase 4 (nftables NAT, LAN DHCP server, DNS forwarder, or multi-call binary optimization).
+- **Current Phase:** v0.4.0 Complete (Interactive Shell with History/Tab-complete, Core CLI, TUI `nano`/`mc`/`top`, Netlink + DHCPv4 + `ping`/`dns`/`http`/`telnet`/`nc`, and Pure-Rust `sshd` + `ssh` client + `ssh-keygen`, total `2.1M` `initramfs.cpio.gz`). Ready for Phase 4 (nftables NAT, LAN DHCP server, DNS forwarder).
 
 ## Non-Negotiable Invariants
 1. **Pure Rust Userspace Only:** Never add BusyBox, GNU Coreutils, glibc, `iproute2`, `iptables`, or shell scripts inside `initramfs`. All target-side binaries must be Rust crates compiled for `x86_64-unknown-linux-musl`.
@@ -33,6 +33,7 @@ When asked to continue:
 2. Add Netfilter/nftables NAT/masquerade support in `crates/moorust-net` (pure-Rust Netlink `nfnetlink`).
 3. Add LAN DHCPv4 server and lightweight UDP/TCP DNS forwarder for dual-NIC router mode (`eth0` WAN, `eth1` LAN).
 
-## Verification Standard
-- After any Rust code change, verify compilation with `cargo build --release --target x86_64-unknown-linux-musl` and confirm static linking with `file` or `ldd` (expect `statically linked`).
+## Verification & Git Standard
+- After any Rust code change, verify compilation with `cargo build --release --target x86_64-unknown-linux-musl` and confirm static linking with `file` or `ldd` (expect `statically linked` / `static-pie linked`).
 - After any `initramfs` or `init` change, boot-test in `qemu-system-x86_64` and verify no kernel panic occurs.
+- Once verified and working, always commit clean source changes and `git push` to `origin main` (`https://github.com/moodjair/moorust.git`).

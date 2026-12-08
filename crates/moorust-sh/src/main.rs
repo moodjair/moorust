@@ -1,82 +1,18 @@
+mod cmds;
+mod line_edit;
+mod mc;
+mod nano;
+mod term;
+mod top;
+
 use std::env;
-use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
 use std::path::Path;
 use std::process::{self, Command};
 
 use rustix::system::{reboot, uname, RebootCommand};
 
-fn cmd_ls(path: &str) {
-    let target = if path.is_empty() { "." } else { path };
-    match fs::read_dir(target) {
-        Ok(entries) => {
-            let mut names: Vec<String> = entries
-                .filter_map(|e| e.ok())
-                .map(|e| {
-                    let name = e.file_name().to_string_lossy().into_owned();
-                    if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                        format!("{}/", name)
-                    } else {
-                        name
-                    }
-                })
-                .collect();
-            names.sort();
-            for name in names {
-                println!("{}", name);
-            }
-        }
-        Err(err) => eprintln!("ls: {}: {}", target, err),
-    }
-}
-
-fn cmd_cat(path: &str) {
-    if path.is_empty() {
-        eprintln!("usage: cat <file>");
-        return;
-    }
-    match fs::read_to_string(Path::new(path)) {
-        Ok(contents) => print!("{}", contents),
-        Err(err) => eprintln!("cat: {}: {}", path, err),
-    }
-}
-
-fn cmd_ps() {
-    let Ok(entries) = fs::read_dir("/proc") else {
-        eprintln!("ps: /proc not mounted");
-        return;
-    };
-    let mut pids: Vec<u32> = entries
-        .filter_map(|e| e.ok())
-        .filter_map(|e| e.file_name().to_string_lossy().parse::<u32>().ok())
-        .collect();
-    pids.sort_unstable();
-
-    println!("{:>6}  {}", "PID", "COMM");
-    for pid in pids {
-        let comm = fs::read_to_string(format!("/proc/{}/comm", pid))
-            .unwrap_or_else(|_| "?".to_string());
-        println!("{:>6}  {}", pid, comm.trim());
-    }
-}
-
-fn cmd_free() {
-    match fs::read_to_string("/proc/meminfo") {
-        Ok(s) => {
-            for line in s.lines().take(5) {
-                println!("{}", line);
-            }
-        }
-        Err(e) => eprintln!("free: {}", e),
-    }
-}
-
-fn cmd_uptime() {
-    match fs::read_to_string("/proc/uptime") {
-        Ok(s) => println!("uptime: {}s", s.split_whitespace().next().unwrap_or("?")),
-        Err(e) => eprintln!("uptime: {}", e),
-    }
-}
+use line_edit::{read_command_line, ReadOutcome};
 
 fn run_external(cmd: &str, args: &[&str]) -> i32 {
     let candidate = if cmd.contains('/') {
@@ -109,14 +45,20 @@ fn eval_line(line: &str) -> Option<i32> {
 
     match cmd {
         "help" => {
-            println!("MooRust Shell (pure Rust) built-ins:");
-            println!("  help, uname, ps, free, uptime, mounts, ls [dir], cat <file>");
-            println!("  pwd, cd <dir>, echo [...], exit, reboot, poweroff");
-            println!("Network tools:");
-            println!("  ping [-c N] <host>   ICMP echo test");
-            println!("  dns <domain>         DNS IPv4 lookup (/etc/resolv.conf)");
-            println!("  http <url>           Plain HTTP GET connectivity check");
-            println!("  netctl <dhcp|addr|route|up|add>");
+            println!("MooRust OS v0.4.0 — Pure-Rust CLI & TUI Suite");
+            println!("Core CLI:");
+            println!("  ls [-la] [dir]   cat <file>       mkdir [-p] <dir>  touch <file>");
+            println!("  cp [-r] <s> <d>  mv <src> <dst>   rm [-rf] <path>   grep [-in] <pat> <f>");
+            println!("  df, mounts       ps, free, uptime dmesg [-n N]      uname, pwd, cd, clear");
+            println!("TUI Apps:");
+            println!("  nano [file]      Full-screen text editor (^S save, ^X exit)");
+            println!("  mc [dir]         Dual-pane file manager (Tab switch, F3 view, F4 edit)");
+            println!("  top / htop       Live CPU, RAM, network & process monitor");
+            println!("Networking:");
+            println!("  ping [-c N] <h>  dns <domain>     http <url>        netctl <dhcp|addr|route>");
+            println!("  telnet <h> [p]   nc [-z] <h> <p>  ssh [-p P] [user@]host [cmd]");
+            println!("Session / Power:");
+            println!("  exit, reboot, poweroff");
             None
         }
         "uname" => {
@@ -131,32 +73,76 @@ fn eval_line(line: &str) -> Option<i32> {
             None
         }
         "ls" => {
-            cmd_ls(args.first().copied().unwrap_or(""));
+            cmds::cmd_ls(args);
             None
         }
         "cat" => {
-            for a in args {
-                cmd_cat(a);
-            }
-            if args.is_empty() {
-                cmd_cat("");
-            }
+            cmds::cmd_cat(args);
+            None
+        }
+        "mkdir" => {
+            cmds::cmd_mkdir(args);
+            None
+        }
+        "touch" => {
+            cmds::cmd_touch(args);
+            None
+        }
+        "rm" => {
+            cmds::cmd_rm(args);
+            None
+        }
+        "cp" => {
+            cmds::cmd_cp(args);
+            None
+        }
+        "mv" => {
+            cmds::cmd_mv(args);
+            None
+        }
+        "grep" => {
+            cmds::cmd_grep(args);
+            None
+        }
+        "df" => {
+            cmds::cmd_df();
+            None
+        }
+        "dmesg" => {
+            cmds::cmd_dmesg(args);
             None
         }
         "mounts" => {
-            cmd_cat("/proc/mounts");
+            cmds::cmd_cat(&["/proc/mounts"]);
             None
         }
         "ps" => {
-            cmd_ps();
+            cmds::cmd_ps();
             None
         }
         "free" => {
-            cmd_free();
+            cmds::cmd_free();
             None
         }
         "uptime" => {
-            cmd_uptime();
+            cmds::cmd_uptime();
+            None
+        }
+        "clear" => {
+            print!("\x1b[2J\x1b[H");
+            let _ = io::stdout().flush();
+            None
+        }
+        "nano" | "edit" => {
+            nano::run_nano(args.first().copied());
+            None
+        }
+        "mc" => {
+            mc::run_mc(args.first().copied());
+            None
+        }
+        "top" | "htop" => {
+            top::run_top();
             None
         }
         "pwd" => {
@@ -196,7 +182,22 @@ fn eval_line(line: &str) -> Option<i32> {
 }
 
 fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let raw_args: Vec<String> = env::args().collect();
+    let prog = raw_args
+        .first()
+        .and_then(|p| Path::new(p).file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("sh");
+    let args: Vec<String> = raw_args.iter().skip(1).cloned().collect();
+
+    // Multi-call TUI dispatch (/bin/nano, /bin/edit, /bin/mc, /bin/top, /bin/htop)
+    match prog {
+        "nano" | "edit" => process::exit(nano::run_nano(args.first().map(String::as_str))),
+        "mc" => process::exit(mc::run_mc(args.first().map(String::as_str))),
+        "top" | "htop" => process::exit(top::run_top()),
+        _ => {}
+    }
+
     if args.first().map(String::as_str) == Some("-c") {
         let cmdline = args[1..].join(" ");
         for part in cmdline.split(';') {
@@ -207,22 +208,20 @@ fn main() {
         process::exit(0);
     }
 
-    let stdin = io::stdin();
-    let mut stdout = io::stdout();
-    let mut line = String::new();
-
+    let mut history: Vec<String> = Vec::new();
     loop {
-        print!("moorust# ");
-        let _ = stdout.flush();
-        line.clear();
-        match stdin.lock().read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {
+        let cwd = env::current_dir()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "/".to_string());
+        let prompt = format!("moorust:{}# ", cwd);
+
+        match read_command_line(&prompt, &mut history) {
+            ReadOutcome::Eof => break,
+            ReadOutcome::Line(line) => {
                 if let Some(code) = eval_line(line.trim()) {
                     process::exit(code);
                 }
             }
-            Err(_) => break,
         }
     }
 }

@@ -87,9 +87,9 @@ fn print_banner() {
 
     println!();
     println!("================================================");
-    println!("  MooRust OS v0.3.0 (Pure Rust Userspace)");
+    println!("  MooRust OS v0.4.0 (Pure Rust Userspace)");
     println!("  Kernel : Linux {} ({})", release, machine);
-    println!("  PID 1  : /init | Shell: /bin/sh | SSH: :22");
+    println!("  Apps   : sh, nano, mc, top, ping, telnet, ssh");
     println!("================================================");
     println!("Type 'help' for commands. SSH: pubkey or root / moorust");
     println!();

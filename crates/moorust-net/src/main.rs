@@ -1,5 +1,6 @@
 mod dhcp;
 mod diag;
+mod telnet;
 
 use std::env;
 use std::fs;
@@ -285,6 +286,8 @@ async fn main() {
             Some(u) => diag::cmd_http(u),
             None => Err("usage: http <http://host[:port][/path]>".to_string()),
         }),
+        "telnet" => Some(telnet::run_telnet_cli(&args)),
+        "nc" => Some(telnet::run_nc_cli(&args)),
         _ => None,
     };
 
@@ -327,6 +330,20 @@ async fn main() {
             }
             return;
         }
+        Some("telnet") => {
+            if let Err(e) = telnet::run_telnet_cli(&args[1..]) {
+                eprintln!("netctl: {}", e);
+                process::exit(1);
+            }
+            return;
+        }
+        Some("nc") => {
+            if let Err(e) = telnet::run_nc_cli(&args[1..]) {
+                eprintln!("netctl: {}", e);
+                process::exit(1);
+            }
+            return;
+        }
         _ => {}
     }
 
@@ -363,7 +380,7 @@ async fn main() {
             _ => Err("usage: netctl add <iface> <ip/prefix>".to_string()),
         },
         Some("help") | Some("-h") | Some("--help") => {
-            println!("Usage: netctl <init|dhcp [iface]|addr|route|ping <host>|dns <domain>|http <url>|up <iface>|add <iface> <cidr>>");
+            println!("Usage: netctl <init|dhcp [iface]|addr|route|ping|dns|http|telnet|nc|up|add>");
             Ok(())
         }
         Some(other) => Err(format!("unknown subcommand '{}' (try 'netctl help')", other)),

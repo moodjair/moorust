@@ -37,11 +37,24 @@ cp "$BIN_DIR/sshd" "$ROOTFS_DIR/bin/sshd"
 chmod 0755 "$ROOTFS_DIR/init" "$ROOTFS_DIR/bin/sh" "$ROOTFS_DIR/bin/netctl" "$ROOTFS_DIR/bin/sshd"
 chmod 0700 "$ROOTFS_DIR/etc/ssh"
 
-# Multi-call diagnostic symlinks handled by /bin/netctl
+# Multi-call TUI/CLI symlinks handled by /bin/sh
+ln -sf sh "$ROOTFS_DIR/bin/nano"
+ln -sf sh "$ROOTFS_DIR/bin/edit"
+ln -sf sh "$ROOTFS_DIR/bin/mc"
+ln -sf sh "$ROOTFS_DIR/bin/top"
+ln -sf sh "$ROOTFS_DIR/bin/htop"
+
+# Multi-call networking symlinks handled by /bin/netctl
 ln -sf netctl "$ROOTFS_DIR/bin/ping"
 ln -sf netctl "$ROOTFS_DIR/bin/dns"
 ln -sf netctl "$ROOTFS_DIR/bin/nslookup"
 ln -sf netctl "$ROOTFS_DIR/bin/http"
+ln -sf netctl "$ROOTFS_DIR/bin/telnet"
+ln -sf netctl "$ROOTFS_DIR/bin/nc"
+
+# Multi-call SSH client & keygen symlinks handled by /bin/sshd
+ln -sf sshd "$ROOTFS_DIR/bin/ssh"
+ln -sf sshd "$ROOTFS_DIR/bin/ssh-keygen"
 
 # Bundle SSH public keys into /etc/ssh/authorized_keys if available on host
 AUTH_DST="$ROOTFS_DIR/etc/ssh/authorized_keys"

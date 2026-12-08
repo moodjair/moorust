@@ -1,505 +1,1184 @@
-use std::env;
+//! A Midnight Commander work-alike.
+
+use std::collections::BTreeSet;
 use std::fs;
-use std::io::{self, Write};
+use std::io;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
-use crate::cmds::{copy_recursive, format_bytes, move_path, remove_path};
-use crate::nano::run_nano;
+use crate::applets::fmt_time;
+use crate::cmds::{copy_recursive, move_path, remove_path};
+use crate::regex::glob_match;
 use crate::term::{
-    is_tty_stdin, read_key_timeout, term_size, truncate_pad, AltScreenGuard, Key, RawModeGuard,
+    self, is_tty_stdin, str_width, term_size, truncate_pad, truncate_width, write_out,
+    AltScreenGuard, Key, RawModeGuard,
 };
+use crate::ui::{human, LineInput, RESET};
 
-#[derive(Clone)]
-struct FileEntry {
+const NORMAL: &str = "\x1b[0;37;44m";
+const DIR: &str = "\x1b[1;37;44m";
+const TAGGED: &str = "\x1b[1;33;44m";
+const CURSOR: &str = "\x1b[0;30;46m";
+const BAR: &str = "\x1b[0;30;46m";
+const DIALOG: &str = "\x1b[0;30;47m";
+const DANGER: &str = "\x1b[1;37;41m";
+
+const HELP: &str = "\
+ MooRust Commander
+
+ F1   Help               F2   Command menu      F3   View file
+ F4   Edit (nano)        F5   Copy              F6   Rename / move
+ F7   Make directory     F8   Delete            F9   Menu
+ F10  Quit               (no F-keys? press Esc, then 1..9 or 0)
+
+ Tab            switch panel          Enter        open / run command line
+ Insert  ^T     tag file              + - *        tag / untag pattern, invert
+ ^S  M-s        quick search          ^R           reread
+ ^U             swap panels           M-i          same directory in other panel
+ M-.            show hidden files     ^O           show shell output
+ M-Enter        copy name to command line
+ ^X c           chmod                 ^X s         symlink in other panel
+
+ Anything else you type goes to the command line.";
+
+#[derive(Clone, Copy, PartialEq)]
+enum Sort {
+    Name,
+    Extension,
+    Size,
+    Time,
+}
+
+struct Entry {
     name: String,
     is_dir: bool,
     size: u64,
+    mtime: i64,
+    mode: u32,
+    marker: char,
 }
 
 struct Panel {
     cwd: PathBuf,
-    entries: Vec<FileEntry>,
+    entries: Vec<Entry>,
     selected: usize,
     scroll: usize,
+    tagged: BTreeSet<String>,
+    sort: Sort,
+    reverse: bool,
+}
+
+fn read_entry(dir: &Path, name: String) -> Option<Entry> {
+    let path = dir.join(&name);
+    let link = fs::symlink_metadata(&path).ok()?;
+    let target = fs::metadata(&path).ok();
+    let m = target.as_ref().unwrap_or(&link);
+    let t = m.file_type();
+    let marker = if link.file_type().is_symlink() {
+        if target.is_none() {
+            '!'
+        } else if m.is_dir() {
+            '~'
+        } else {
+            '@'
+        }
+    } else if m.is_dir() {
+        '/'
+    } else if t.is_char_device() {
+        '-'
+    } else if t.is_block_device() {
+        '+'
+    } else if t.is_socket() {
+        '='
+    } else if t.is_fifo() {
+        '|'
+    } else if m.mode() & 0o111 != 0 {
+        '*'
+    } else {
+        ' '
+    };
+    Some(Entry {
+        name,
+        is_dir: m.is_dir(),
+        size: m.len(),
+        mtime: m.mtime(),
+        mode: m.mode(),
+        marker,
+    })
 }
 
 impl Panel {
-    fn new(start: PathBuf) -> Self {
-        let mut p = Self {
-            cwd: start,
+    fn new(cwd: PathBuf) -> Panel {
+        let mut p = Panel {
+            cwd,
             entries: Vec::new(),
             selected: 0,
             scroll: 0,
+            tagged: BTreeSet::new(),
+            sort: Sort::Name,
+            reverse: false,
         };
-        p.reload();
+        p.reload(false);
         p
     }
 
-    fn reload(&mut self) {
-        let mut dirs = Vec::new();
-        let mut files = Vec::new();
-
-        if self.cwd.parent().is_some() {
-            dirs.push(FileEntry {
-                name: "..".to_string(),
-                is_dir: true,
-                size: 0,
-            });
-        }
-
-        if let Ok(rd) = fs::read_dir(&self.cwd) {
-            for e in rd.flatten() {
-                let name = e.file_name().to_string_lossy().into_owned();
-                let meta = fs::metadata(e.path()).ok();
-                let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
-                let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-                let item = FileEntry { name, is_dir, size };
-                if is_dir {
-                    dirs.push(item);
-                } else {
-                    files.push(item);
-                }
+    fn reload(&mut self, hidden: bool) {
+        let current = self.current().map(|e| e.name.clone());
+        let mut v: Vec<Entry> = fs::read_dir(&self.cwd)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| hidden || !n.starts_with('.'))
+            .filter_map(|n| read_entry(&self.cwd, n))
+            .collect();
+        let (sort, reverse) = (self.sort, self.reverse);
+        v.sort_by(|a, b| {
+            let ext = |n: &str| n.rsplit_once('.').map(|x| x.1.to_string()).unwrap_or_default();
+            let ord = match sort {
+                Sort::Name => std::cmp::Ordering::Equal,
+                Sort::Extension => ext(&a.name).cmp(&ext(&b.name)),
+                Sort::Size => a.size.cmp(&b.size),
+                Sort::Time => a.mtime.cmp(&b.mtime),
             }
-        }
-
-        dirs.sort_by(|a, b| {
-            if a.name == ".." {
-                std::cmp::Ordering::Less
-            } else if b.name == ".." {
-                std::cmp::Ordering::Greater
-            } else {
-                a.name.cmp(&b.name)
-            }
+            .then_with(|| a.name.cmp(&b.name));
+            let ord = if reverse { ord.reverse() } else { ord };
+            b.is_dir.cmp(&a.is_dir).then(ord)
         });
-        files.sort_by(|a, b| a.name.cmp(&b.name));
-        dirs.extend(files);
-        self.entries = dirs;
-        if self.selected >= self.entries.len() {
-            self.selected = self.entries.len().saturating_sub(1);
+        if self.cwd.parent().is_some() {
+            if let Some(mut up) = read_entry(&self.cwd, "..".into()) {
+                up.marker = '/';
+                v.insert(0, up);
+            }
+        }
+        self.entries = v;
+        let names: BTreeSet<&str> = self.entries.iter().map(|e| e.name.as_str()).collect();
+        self.tagged.retain(|t| names.contains(t.as_str()));
+        match current.and_then(|c| self.entries.iter().position(|e| e.name == c)) {
+            Some(i) => self.selected = i,
+            None => self.selected = self.selected.min(self.entries.len().saturating_sub(1)),
         }
     }
 
-    fn current(&self) -> Option<&FileEntry> {
+    fn current(&self) -> Option<&Entry> {
         self.entries.get(self.selected)
     }
 
-    fn current_path(&self) -> Option<PathBuf> {
-        let entry = self.current()?;
-        if entry.name == ".." {
-            self.cwd.parent().map(|p| p.to_path_buf())
-        } else {
-            Some(self.cwd.join(&entry.name))
+    fn select_name(&mut self, name: &str) {
+        if let Some(i) = self.entries.iter().position(|e| e.name == name) {
+            self.selected = i;
         }
     }
 
-    fn adjust_scroll(&mut self, height: usize) {
-        if height == 0 {
-            return;
+    fn chdir(&mut self, to: &Path, hidden: bool) -> io::Result<()> {
+        let target = fs::canonicalize(self.cwd.join(to))?;
+        fs::read_dir(&target)?;
+        // Going up leaves the cursor on the directory we came from.
+        let came_from = (self.cwd.parent() == Some(&target))
+            .then(|| self.cwd.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .flatten();
+        self.cwd = target;
+        self.entries.clear();
+        self.tagged.clear();
+        self.selected = 0;
+        self.scroll = 0;
+        self.reload(hidden);
+        if let Some(n) = came_from {
+            self.select_name(&n);
         }
-        if self.selected < self.scroll {
-            self.scroll = self.selected;
+        Ok(())
+    }
+
+    /// Tagged files, or else the one under the cursor.
+    fn targets(&self) -> Vec<String> {
+        if !self.tagged.is_empty() {
+            return self.tagged.iter().cloned().collect();
         }
-        if self.selected >= self.scroll + height {
-            self.scroll = self.selected - height + 1;
+        match self.current() {
+            Some(e) if e.name != ".." => vec![e.name.clone()],
+            _ => Vec::new(),
         }
     }
 }
 
-fn prompt_bottom(label: &str, initial: &str) -> Option<String> {
+/// Absolute form of a destination that may not exist yet.
+fn resolve(path: &Path) -> PathBuf {
+    if let Ok(p) = fs::canonicalize(path) {
+        return p;
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(d), Some(n)) => resolve(d).join(n),
+        _ => path.to_path_buf(),
+    }
+}
+
+/// Copying or moving something onto or into itself would destroy it or recurse forever.
+fn is_inside(src: &Path, dst: &Path) -> bool {
+    resolve(dst).starts_with(resolve(src))
+}
+
+struct Mc {
+    panels: [Panel; 2],
+    active: usize,
+    hidden: bool,
+    command: LineInput,
+    history: Vec<String>,
+    history_at: usize,
+    message: String,
+    quick: Option<String>,
+    prefix_x: bool,
+    quit: bool,
+    raw: Option<RawModeGuard>,
+}
+
+/// Centred dialog box. Returns the screen position of the first body line.
+fn dialog_frame(f: &mut String, title: &str, body: &[String], style: &str) -> (usize, usize) {
     let (cols, rows) = term_size();
-    let mut val = initial.to_string();
-    loop {
-        let mut out = io::stdout();
-        let line = format!(" {}: {}", label, val);
-        let _ = write!(
-            out,
-            "\x1b[{};1H\x1b[2K\x1b[44;97m{}\x1b[0m\x1b[?25h",
-            rows - 1,
-            truncate_pad(&line, cols)
-        );
-        let _ = out.flush();
-        if let Some(k) = read_key_timeout(-1) {
-            match k {
-                Key::Enter => return Some(val),
-                Key::Esc | Key::Ctrl('c') => return None,
-                Key::Backspace => {
-                    val.pop();
-                }
-                Key::Char(c) => val.push(c),
-                _ => {}
-            }
-        }
-    }
-}
-
-fn view_file(path: &Path) {
-    let content = match fs::read(path) {
-        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-        Err(e) => format!("Error reading {}: {}", path.display(), e),
-    };
-    let lines: Vec<&str> = content.lines().collect();
-    let mut top = 0usize;
-
-    loop {
-        let (cols, rows) = term_size();
-        let body_h = rows.saturating_sub(2).max(1);
-        let mut buf = String::with_capacity(cols * rows + 128);
-        buf.push_str("\x1b[?25l\x1b[H\x1b[44;97m");
-        let hdr = format!(
-            " View: {}  ({} lines) ",
-            path.display(),
-            lines.len()
-        );
-        buf.push_str(&truncate_pad(&hdr, cols));
-        buf.push_str("\x1b[0m\r\n");
-
-        for r in 0..body_h {
-            buf.push_str("\x1b[2K");
-            if let Some(line) = lines.get(top + r) {
-                buf.push_str(&truncate_pad(line, cols));
-            }
-            buf.push_str("\r\n");
-        }
-
-        buf.push_str("\x1b[2K\x1b[7m");
-        buf.push_str(&truncate_pad(
-            " Up/Down/PgUp/PgDn Scroll   |   Q / Esc / F3 / F10 Close Viewer",
-            cols,
+    let inner = body
+        .iter()
+        .map(|l| str_width(l))
+        .chain([str_width(title) + 2, 46])
+        .max()
+        .unwrap_or(46)
+        .min(cols.saturating_sub(4));
+    let top = rows.saturating_sub(body.len() + 2) / 2 + 1;
+    let left = cols.saturating_sub(inner + 4) / 2 + 1;
+    let title = truncate_width(&format!(" {} ", title), inner);
+    let bar = inner + 2 - str_width(&title);
+    f.push_str(&format!(
+        "\x1b[{};{}H{}┌{}{}{}┐",
+        top,
+        left,
+        style,
+        "─".repeat(bar / 2),
+        title,
+        "─".repeat(bar - bar / 2)
+    ));
+    for (i, line) in body.iter().enumerate() {
+        f.push_str(&format!(
+            "\x1b[{};{}H│ {} │",
+            top + 1 + i,
+            left,
+            truncate_pad(line, inner)
         ));
-        buf.push_str("\x1b[0m");
+    }
+    f.push_str(&format!(
+        "\x1b[{};{}H└{}┘{}",
+        top + 1 + body.len(),
+        left,
+        "─".repeat(inner + 2),
+        RESET
+    ));
+    (top + 1, left + 2)
+}
 
-        let mut out = io::stdout();
-        let _ = out.write_all(buf.as_bytes());
-        let _ = out.flush();
+impl Mc {
+    fn panel(&mut self) -> &mut Panel {
+        &mut self.panels[self.active]
+    }
 
-        if let Some(k) = read_key_timeout(-1) {
-            match k {
-                Key::Esc | Key::Char('q') | Key::Char('Q') | Key::F(3) | Key::F(10) => break,
-                Key::Up => top = top.saturating_sub(1),
-                Key::Down => {
-                    if top + body_h < lines.len() {
-                        top += 1;
-                    }
-                }
-                Key::PageUp => top = top.saturating_sub(body_h),
-                Key::PageDown => {
-                    if top + body_h < lines.len() {
-                        top = (top + body_h).min(lines.len().saturating_sub(body_h));
-                    }
-                }
-                Key::Home => top = 0,
-                Key::End => top = lines.len().saturating_sub(body_h),
-                _ => {}
-            }
+    fn reload(&mut self) {
+        for p in &mut self.panels {
+            p.reload(self.hidden);
         }
     }
-}
 
-fn format_panel_row(entry: &FileEntry, inner_w: usize) -> String {
-    let size_col = if entry.is_dir {
-        "<DIR>".to_string()
-    } else {
-        format_bytes(entry.size)
-    };
-    let prefix = if entry.is_dir { "/" } else { " " };
-    let name_w = inner_w.saturating_sub(9).max(1);
-    let label = format!("{}{}", prefix, entry.name);
-    format!("{} {:>8}", truncate_pad(&label, name_w), size_col)
-}
+    // ───────────── drawing ─────────────
 
-pub fn run_mc(initial_dir: Option<&str>) -> i32 {
-    if !is_tty_stdin() {
-        eprintln!("mc: standard input is not a TTY");
-        return 1;
+    fn list_height() -> usize {
+        term_size().1.saturating_sub(8).max(1)
     }
 
-    let start_left = initial_dir
-        .and_then(|p| fs::canonicalize(p).ok())
-        .or_else(|| env::current_dir().ok())
-        .unwrap_or_else(|| PathBuf::from("/"));
-    let start_right = PathBuf::from("/");
+    fn draw_panel(&mut self, f: &mut String, i: usize, left: usize, width: usize) {
+        let height = Self::list_height();
+        let active = i == self.active;
+        let p = &mut self.panels[i];
+        if p.selected < p.scroll {
+            p.scroll = p.selected;
+        }
+        if p.selected >= p.scroll + height {
+            p.scroll = p.selected + 1 - height;
+        }
+        let inner = width.saturating_sub(2).max(10);
+        // Name│Size│Modify time, dropping columns on narrow screens.
+        let time_w = if inner >= 36 { 12 } else { 0 };
+        let size_w = if inner >= 22 { 7 } else { 0 };
+        let name_w = inner - time_w - size_w - (time_w > 0) as usize - (size_w > 0) as usize;
+        let columns = |name: &str, size: &str, time: &str, sep: &str| {
+            let mut s = truncate_pad(name, name_w);
+            if size_w > 0 {
+                s.push_str(&format!("{}{:>w$}", sep, size, w = size_w));
+            }
+            if time_w > 0 {
+                s.push_str(&format!("{}{:<w$}", sep, time, w = time_w));
+            }
+            s
+        };
 
-    let mut panels = [Panel::new(start_left), Panel::new(start_right)];
-    let mut active = 0usize;
-    let mut status =
-        String::from("Tab: Switch Pane | Enter: Open | F3/v: View | F4/e: Edit | F10/q: Quit");
-
-    let Ok(_raw) = RawModeGuard::acquire() else {
-        eprintln!("mc: failed to enter raw terminal mode");
-        return 1;
-    };
-    let _alt = AltScreenGuard::enter();
-
-    loop {
-        let (cols, rows) = term_size();
-        let left_w = cols / 2;
-        let right_w = cols.saturating_sub(left_w);
-        let list_h = rows.saturating_sub(5).max(1);
-
-        panels[0].adjust_scroll(list_h);
-        panels[1].adjust_scroll(list_h);
-
-        let mut buf = String::with_capacity(cols * rows + 512);
-        buf.push_str("\x1b[?25l\x1b[H");
-
-        // Top menu bar
-        buf.push_str("\x1b[46;30m");
-        buf.push_str(&truncate_pad(
-            "  MooRust Commander (mc) 0.4   |   Pure-Rust Dual-Pane File Manager",
-            cols,
+        let path = p.cwd.display().to_string();
+        let shown: String = if str_width(&path) > inner.saturating_sub(3) {
+            let skip = path.chars().count() + 4 - inner.min(path.chars().count() + 4);
+            format!("~{}", path.chars().skip(skip).collect::<String>())
+        } else {
+            path
+        };
+        let title = format!(" {} ", shown);
+        let fill = inner.saturating_sub(str_width(&title) + 1);
+        f.push_str(&format!(
+            "\x1b[2;{}H{}┌─{}{}{}{}┐",
+            left,
+            NORMAL,
+            if active { CURSOR } else { NORMAL },
+            truncate_width(&title, inner.saturating_sub(1)),
+            NORMAL,
+            "─".repeat(fill)
         ));
-        buf.push_str("\x1b[0m\r\n");
+        let header = columns(" Name", "Size", "Modify time", "│");
+        f.push_str(&format!("\x1b[3;{}H│{}{}{}│", left, TAGGED, header, NORMAL));
 
-        // Panel headers
-        let l_hdr = format!(" {} ", panels[0].cwd.display());
-        let r_hdr = format!(" {} ", panels[1].cwd.display());
-        if active == 0 {
-            buf.push_str("\x1b[47;30m");
-        } else {
-            buf.push_str("\x1b[44;97m");
-        }
-        buf.push_str(&truncate_pad(&l_hdr, left_w));
-        if active == 1 {
-            buf.push_str("\x1b[47;30m");
-        } else {
-            buf.push_str("\x1b[44;97m");
-        }
-        buf.push_str(&truncate_pad(&r_hdr, right_w));
-        buf.push_str("\x1b[0m\r\n");
-
-        // Panel body rows
-        let l_in = left_w.saturating_sub(2).max(1);
-        let r_in = right_w.saturating_sub(2).max(1);
-
-        for r in 0..list_h {
-            // Left cell
-            let li = panels[0].scroll + r;
-            let l_sel = active == 0 && li == panels[0].selected;
-            buf.push_str("\x1b[44;97m│");
-            if let Some(ent) = panels[0].entries.get(li) {
-                if l_sel {
-                    buf.push_str("\x1b[46;30m");
-                } else if ent.is_dir {
-                    buf.push_str("\x1b[44;97;1m");
-                } else {
-                    buf.push_str("\x1b[44;37m");
-                }
-                buf.push_str(&truncate_pad(&format_panel_row(ent, l_in), l_in));
-            } else {
-                buf.push_str(&" ".repeat(l_in));
-            }
-            buf.push_str("\x1b[0m\x1b[44;97m│");
-
-            // Right cell
-            let ri = panels[1].scroll + r;
-            let r_sel = active == 1 && ri == panels[1].selected;
-            buf.push_str("│");
-            if let Some(ent) = panels[1].entries.get(ri) {
-                if r_sel {
-                    buf.push_str("\x1b[46;30m");
-                } else if ent.is_dir {
-                    buf.push_str("\x1b[44;97;1m");
-                } else {
-                    buf.push_str("\x1b[44;37m");
-                }
-                buf.push_str(&truncate_pad(&format_panel_row(ent, r_in), r_in));
-            } else {
-                buf.push_str(&" ".repeat(r_in));
-            }
-            buf.push_str("\x1b[0m\x1b[44;97m│\x1b[0m\r\n");
-        }
-
-        // Divider / selected file info
-        let sel_info = panels[active]
-            .current()
-            .map(|e| {
-                format!(
-                    " Selected: {} ({})",
-                    e.name,
-                    if e.is_dir {
-                        "directory".to_string()
+        for r in 0..height {
+            f.push_str(&format!("\x1b[{};{}H{}│", 4 + r, left, NORMAL));
+            let idx = p.scroll + r;
+            match p.entries.get(idx) {
+                Some(e) => {
+                    let tagged = p.tagged.contains(&e.name);
+                    let style = if active && idx == p.selected {
+                        if tagged {
+                            "\x1b[1;33;46m"
+                        } else {
+                            CURSOR
+                        }
+                    } else if tagged {
+                        TAGGED
+                    } else if e.is_dir {
+                        DIR
+                    } else if e.marker == '*' {
+                        "\x1b[1;32;44m"
+                    } else if e.marker == '!' {
+                        "\x1b[1;31;44m"
                     } else {
-                        format_bytes(e.size)
-                    }
+                        NORMAL
+                    };
+                    let size = if e.name == ".." {
+                        "UP--DIR".to_string()
+                    } else if e.size >= 10_000_000 {
+                        human(e.size)
+                    } else {
+                        e.size.to_string()
+                    };
+                    let name = format!("{}{}", e.marker, e.name);
+                    let time = fmt_time(e.mtime, "%b %e %H:%M");
+                    f.push_str(style);
+                    f.push_str(&columns(&name, &size, &time, "│"));
+                }
+                None => f.push_str(&columns("", "", "", "│")),
+            }
+            f.push_str(&format!("{}│", NORMAL));
+        }
+
+        // Footer: current file or tag summary.
+        f.push_str(&format!(
+            "\x1b[{};{}H{}├{}┤",
+            4 + height,
+            left,
+            NORMAL,
+            "─".repeat(inner)
+        ));
+        let info = if !p.tagged.is_empty() {
+            let bytes: u64 = p
+                .entries
+                .iter()
+                .filter(|e| p.tagged.contains(&e.name) && !e.is_dir)
+                .map(|e| e.size)
+                .sum();
+            format!("{} in {} tagged file(s)", human(bytes), p.tagged.len())
+        } else {
+            match p.current() {
+                Some(e) => format!("{:04o} {}{}", e.mode & 0o7777, e.marker, e.name),
+                None => String::new(),
+            }
+        };
+        f.push_str(&format!(
+            "\x1b[{};{}H│{}│",
+            5 + height,
+            left,
+            truncate_pad(&info, inner)
+        ));
+        let free = rustix::fs::statvfs(&p.cwd)
+            .map(|s| {
+                format!(
+                    " {}/{} free ",
+                    human(s.f_bavail * s.f_frsize),
+                    human(s.f_blocks * s.f_frsize)
                 )
             })
             .unwrap_or_default();
-        buf.push_str("\x1b[44;93m");
-        buf.push_str(&truncate_pad(&sel_info, cols));
-        buf.push_str("\x1b[0m\r\n");
+        let free = truncate_width(&free, inner);
+        f.push_str(&format!(
+            "\x1b[{};{}H└{}{}─┘{}",
+            6 + height,
+            left,
+            "─".repeat(inner.saturating_sub(str_width(&free) + 1)),
+            free,
+            RESET
+        ));
+    }
 
-        // Status line
-        buf.push_str("\x1b[2K ");
-        buf.push_str(&truncate_pad(&status, cols.saturating_sub(1)));
-        buf.push_str("\r\n");
+    fn screen(&mut self) -> String {
+        let (cols, rows) = term_size();
+        let mut f = String::from("\x1b[?25l\x1b[H");
+        f.push_str(BAR);
+        f.push_str(&truncate_pad(
+            "  Left     File     Command     Options     Right            (F9)",
+            cols,
+        ));
+        f.push_str(RESET);
+        let half = cols / 2;
+        self.draw_panel(&mut f, 0, 1, half);
+        self.draw_panel(&mut f, 1, half + 1, cols - half);
 
-        // Function key bar
-        let fbar = " F3/v View  F4/e Edit  F5/c Copy  F6/m Move  F7/k Mkdir  F8/d Del  F10/q Quit";
-        buf.push_str("\x1b[2K\x1b[46;30m");
-        buf.push_str(&truncate_pad(fbar, cols));
-        buf.push_str("\x1b[0m");
-
-        let mut out = io::stdout();
-        let _ = out.write_all(buf.as_bytes());
-        let _ = out.flush();
-
-        let Some(key) = read_key_timeout(-1) else {
-            continue;
+        f.push_str(&format!("\x1b[{};1H\x1b[2K", rows - 1));
+        let hint = if let Some(q) = &self.quick {
+            format!("Search: {}", q)
+        } else {
+            let host = rustix::system::uname().nodename().to_string_lossy().into_owned();
+            format!("root@{}:{}# ", host, self.panels[self.active].cwd.display())
         };
+        // Message line sits above the key bar only when there is something to say.
+        let prompt = if self.message.is_empty() || !self.command.buf.is_empty() {
+            truncate_width(&hint, cols.saturating_sub(10))
+        } else {
+            truncate_width(&self.message, cols.saturating_sub(2))
+        };
+        f.push_str(&prompt);
+        let used = str_width(&prompt);
+        let (view, at) = self.command.view(cols.saturating_sub(used + 1).max(1));
+        f.push_str(&view);
 
-        match key {
-            Key::F(10) | Key::Char('q') | Key::Char('0') | Key::Ctrl('q') | Key::Ctrl('c') => break,
-            Key::Tab => active = 1 - active,
-            Key::Up => {
-                panels[active].selected = panels[active].selected.saturating_sub(1);
+        f.push_str(&format!("\x1b[{};1H\x1b[2K", rows));
+        let labels = [
+            "Help", "Menu", "View", "Edit", "Copy", "RenMov", "Mkdir", "Delete", "PullDn", "Quit",
+        ];
+        let cell = (cols / labels.len()).max(8);
+        for (i, label) in labels.iter().enumerate() {
+            if (i + 1) * cell > cols {
+                break;
             }
-            Key::Down => {
-                let max = panels[active].entries.len().saturating_sub(1);
-                if panels[active].selected < max {
-                    panels[active].selected += 1;
+            f.push_str(&format!(
+                "{}{:>2}{}{}",
+                RESET,
+                i + 1,
+                BAR,
+                truncate_pad(label, cell - 2)
+            ));
+        }
+        f.push_str(RESET);
+        f.push_str(&format!("\x1b[{};{}H\x1b[?25h", rows - 1, used + at + 1));
+        f
+    }
+
+    fn draw(&mut self) {
+        let f = self.screen();
+        write_out(&f);
+    }
+
+    // ───────────── dialogs ─────────────
+
+    fn input_box(&mut self, title: &str, label: &str, initial: &str) -> Option<String> {
+        let mut input = LineInput::new(initial);
+        loop {
+            let mut f = self.screen();
+            let width = term_size().0.saturating_sub(12).clamp(20, 70);
+            let (view, at) = input.view(width);
+            let body = vec![
+                label.to_string(),
+                truncate_pad(&view, width),
+                "Enter = OK    Esc = Cancel".to_string(),
+            ];
+            let (row, col) = dialog_frame(&mut f, title, &body, DIALOG);
+            f.push_str(&format!("\x1b[{};{}H", row + 1, col + at));
+            write_out(&f);
+            match term::wait_key() {
+                Key::Enter => return Some(input.text()),
+                Key::Esc | Key::Ctrl('c') | Key::F(10) => return None,
+                k => {
+                    input.handle(k);
                 }
             }
-            Key::PageUp => {
-                panels[active].selected = panels[active].selected.saturating_sub(list_h);
-            }
-            Key::PageDown => {
-                let max = panels[active].entries.len().saturating_sub(1);
-                panels[active].selected = (panels[active].selected + list_h).min(max);
-            }
-            Key::Home => panels[active].selected = 0,
-            Key::End => {
-                panels[active].selected = panels[active].entries.len().saturating_sub(1);
-            }
-            Key::Enter => {
-                if let Some(ent) = panels[active].current().cloned() {
-                    if ent.is_dir {
-                        let next_dir = if ent.name == ".." {
-                            panels[active]
-                                .cwd
-                                .parent()
-                                .map(|p| p.to_path_buf())
-                                .unwrap_or_else(|| PathBuf::from("/"))
-                        } else {
-                            panels[active].cwd.join(&ent.name)
-                        };
-                        panels[active].cwd =
-                            fs::canonicalize(&next_dir).unwrap_or(next_dir);
-                        panels[active].selected = 0;
-                        panels[active].scroll = 0;
-                        panels[active].reload();
-                    } else if let Some(p) = panels[active].current_path() {
-                        view_file(&p);
+        }
+    }
+
+    /// Pick one of `choices` by its first letter or with the arrows.
+    fn choose(&mut self, title: &str, lines: &[String], choices: &[&str]) -> Option<usize> {
+        let mut at = 0;
+        loop {
+            let mut f = self.screen();
+            let buttons: String = choices
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    if i == at {
+                        format!("[< {} >] ", c)
+                    } else {
+                        format!("[ {} ] ", c)
+                    }
+                })
+                .collect();
+            let mut body = lines.to_vec();
+            body.push(String::new());
+            body.push(buttons);
+            dialog_frame(&mut f, title, &body, DANGER);
+            f.push_str("\x1b[?25l");
+            write_out(&f);
+            match term::wait_key() {
+                Key::Enter => return Some(at),
+                Key::Esc | Key::Ctrl('c') | Key::F(10) => return None,
+                Key::Left | Key::ShiftTab => at = (at + choices.len() - 1) % choices.len(),
+                Key::Right | Key::Tab => at = (at + 1) % choices.len(),
+                Key::Char(c) => {
+                    let found = choices.iter().position(|x| {
+                        x.chars()
+                            .next()
+                            .is_some_and(|f| f.eq_ignore_ascii_case(&c))
+                    });
+                    if found.is_some() {
+                        return found;
                     }
                 }
+                _ => {}
             }
-            Key::Backspace => {
-                if let Some(parent) = panels[active].cwd.parent().map(|p| p.to_path_buf()) {
-                    panels[active].cwd = parent;
-                    panels[active].selected = 0;
-                    panels[active].scroll = 0;
-                    panels[active].reload();
+        }
+    }
+
+    fn menu(&mut self, title: &str, items: &[&str]) -> Option<usize> {
+        let mut at = 0usize;
+        let visible = term_size().1.saturating_sub(6).max(3);
+        loop {
+            let mut f = self.screen();
+            let from = at.saturating_sub(visible - 1);
+            let body: Vec<String> = items
+                .iter()
+                .enumerate()
+                .skip(from)
+                .take(visible)
+                .map(|(i, s)| format!("{} {}", if i == at { ">" } else { " " }, s))
+                .collect();
+            dialog_frame(&mut f, title, &body, DIALOG);
+            f.push_str("\x1b[?25l");
+            write_out(&f);
+            match term::wait_key() {
+                Key::Up => at = (at + items.len() - 1) % items.len(),
+                Key::Down => at = (at + 1) % items.len(),
+                Key::Enter => return Some(at),
+                Key::Esc | Key::Ctrl('c') | Key::F(9) | Key::F(10) => return None,
+                _ => {}
+            }
+        }
+    }
+
+    fn error(&mut self, text: String) {
+        self.choose("Error", &[text], &["Dismiss"]);
+    }
+
+    fn show_help(&mut self) {
+        let mut f = String::from("\x1b[?25l\x1b[0m\x1b[H\x1b[2J");
+        for line in HELP.lines().take(term_size().1 - 2) {
+            f.push_str(line);
+            f.push_str("\r\n");
+        }
+        f.push_str("\r\n Press any key to return.");
+        write_out(&f);
+        term::wait_key();
+    }
+
+    // ───────────── running other programs ─────────────
+
+    /// Leave full-screen mode, run `f` on the normal screen, then come back.
+    fn outside(&mut self, f: impl FnOnce()) {
+        write_out("\x1b[0m\x1b[?25h\x1b[?1049l");
+        self.raw = None;
+        f();
+        self.raw = RawModeGuard::acquire().ok();
+        write_out("\x1b[?1049h\x1b[2J");
+    }
+
+    fn run_command(&mut self, line: String) {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        if let Some(&"cd") = words.first() {
+            let to = words.get(1).copied().unwrap_or("/root");
+            let hidden = self.hidden;
+            if let Err(e) = self.panel().chdir(Path::new(to), hidden) {
+                self.error(format!("cd {}: {}", to, e));
+            }
+            return;
+        }
+        if matches!(words.first(), Some(&"exit")) {
+            return;
+        }
+        let cwd = self.panels[self.active].cwd.clone();
+        self.outside(|| {
+            println!("# {}", line);
+            let shell = std::env::current_exe().unwrap_or_else(|_| "/bin/sh".into());
+            // Ctrl+C must stop the command, not the file manager.
+            // SAFETY: setting a signal disposition; the child restores the default.
+            unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
+            let mut cmd = Command::new(shell);
+            cmd.arg0("sh").arg("-c").arg(&line).current_dir(&cwd);
+            // SAFETY: signal() is async-signal-safe.
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::signal(libc::SIGINT, libc::SIG_DFL);
+                    Ok(())
+                });
+            }
+            if let Err(e) = cmd.status() {
+                eprintln!("mc: {}", e);
+            }
+            // SAFETY: as above.
+            unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL) };
+            println!("\nPress Enter to continue...");
+            if let Ok(_raw) = RawModeGuard::acquire() {
+                while !matches!(term::wait_key(), Key::Enter | Key::Esc | Key::Char(' ')) {}
+            }
+        });
+        self.reload();
+    }
+
+    fn view_or_edit(&mut self, edit: bool) {
+        let p = &self.panels[self.active];
+        let Some(e) = p.current() else { return };
+        if e.is_dir {
+            return;
+        }
+        // Devices and pipes would block or never end.
+        let path = p.cwd.join(&e.name);
+        if !fs::metadata(&path).map(|m| m.is_file()).unwrap_or(edit) {
+            self.error("Not a regular file".into());
+            return;
+        }
+        let path = path.to_string_lossy().into_owned();
+        if edit {
+            let mut status = 0;
+            self.outside(|| status = crate::nano::run_nano(Some(&path)));
+            if status != 0 {
+                self.error(format!("Cannot edit {} (binary or unreadable)", path));
+            }
+        } else {
+            crate::pager::run_pager(&["--", &path]);
+            write_out("\x1b[?1049h\x1b[2J");
+        }
+        self.reload();
+    }
+
+    // ───────────── file operations ─────────────
+
+    fn transfer(&mut self, rename: bool) {
+        let names = self.panels[self.active].targets();
+        if names.is_empty() {
+            return;
+        }
+        let from = self.panels[self.active].cwd.clone();
+        let other = self.panels[1 - self.active].cwd.clone();
+        let verb = if rename { "Move" } else { "Copy" };
+        let label = match names.as_slice() {
+            [n] => format!("{} \"{}\" to:", verb, n),
+            _ => format!("{} {} files/directories to:", verb, names.len()),
+        };
+        let initial = format!("{}/", other.display().to_string().trim_end_matches('/'));
+        let Some(answer) = self.input_box(verb, &label, &initial) else {
+            return;
+        };
+        if answer.is_empty() {
+            return;
+        }
+        let dest = from.join(&answer);
+        if names.len() > 1 && !dest.is_dir() {
+            self.error(format!("{} is not a directory", dest.display()));
+            return;
+        }
+        let (mut overwrite_all, mut skip_all, mut done) = (false, false, 0);
+        for name in &names {
+            let src = from.join(name);
+            let target = if dest.is_dir() {
+                dest.join(name)
+            } else {
+                dest.clone()
+            };
+            if is_inside(&src, &target) {
+                self.error(format!("Cannot {} \"{}\" into itself", verb.to_lowercase(), name));
+                continue;
+            }
+            if fs::symlink_metadata(&target).is_ok() && !overwrite_all {
+                if skip_all {
+                    continue;
                 }
-            }
-            Key::F(3) | Key::Char('v') | Key::Char('3') => {
-                if let Some(ent) = panels[active].current() {
-                    if !ent.is_dir {
-                        if let Some(p) = panels[active].current_path() {
-                            view_file(&p);
-                        }
+                let lines = [format!("{} already exists", target.display())];
+                match self.choose("Overwrite?", &lines, &["Yes", "No", "All", "Skip all"]) {
+                    Some(0) => {}
+                    Some(1) => continue,
+                    Some(2) => overwrite_all = true,
+                    Some(3) => {
+                        skip_all = true;
+                        continue;
                     }
+                    _ => break,
                 }
             }
-            Key::F(4) | Key::Char('e') | Key::Char('4') => {
-                if let Some(ent) = panels[active].current() {
-                    if !ent.is_dir {
-                        if let Some(p) = panels[active].current_path() {
-                            let s = p.to_string_lossy().into_owned();
-                            drop(_raw);
-                            run_nano(Some(&s));
-                            let _ = io::stdout().write_all(b"\x1b[?1049h");
-                            let _ = io::stdout().flush();
-                            // Re-enter raw mode for mc
-                            return run_mc(Some(&panels[active].cwd.to_string_lossy()));
-                        }
-                    }
+            self.message = format!("{}: {}", verb, name);
+            self.draw();
+            let result = if rename {
+                move_path(&src, &target)
+            } else {
+                copy_recursive(&src, &target)
+            };
+            match result {
+                Ok(()) => done += 1,
+                Err(e) => self.error(format!("{} {}: {}", verb, name, e)),
+            }
+        }
+        self.panel().tagged.clear();
+        self.reload();
+        self.message = format!("{}: {} item(s) done", verb, done);
+    }
+
+    fn delete(&mut self) {
+        let names = self.panels[self.active].targets();
+        if names.is_empty() {
+            return;
+        }
+        let what = match names.as_slice() {
+            [n] => format!("Delete \"{}\"?", n),
+            _ => format!("Delete {} files/directories?", names.len()),
+        };
+        // "No" comes first so that a stray Enter does not delete anything.
+        if self.choose("Delete", &[what], &["No", "Yes"]) != Some(1) {
+            return;
+        }
+        let from = self.panels[self.active].cwd.clone();
+        let mut delete_all = false;
+        for name in &names {
+            let path = from.join(name);
+            let full = !delete_all
+                && path.is_dir()
+                && !path.is_symlink()
+                && fs::read_dir(&path).is_ok_and(|mut d| d.next().is_some());
+            if full {
+                let lines = [format!("\"{}\" is not empty. Delete recursively?", name)];
+                match self.choose("Delete", &lines, &["No", "Yes", "All"]) {
+                    Some(1) => {}
+                    Some(2) => delete_all = true,
+                    Some(0) => continue,
+                    _ => break,
                 }
             }
-            Key::F(5) | Key::Char('c') | Key::Char('5') => {
-                if let Some(ent) = panels[active].current().cloned() {
-                    if ent.name != ".." {
-                        let src = panels[active].cwd.join(&ent.name);
-                        let other_dst = panels[1 - active].cwd.join(&ent.name);
-                        if let Some(dst_str) =
-                            prompt_bottom("Copy to", &other_dst.to_string_lossy())
-                        {
-                            match copy_recursive(&src, Path::new(dst_str.trim())) {
-                                Ok(()) => status = format!("Copied {} -> {}", ent.name, dst_str),
-                                Err(e) => status = format!("Copy failed: {}", e),
-                            }
-                            panels[0].reload();
-                            panels[1].reload();
-                        }
-                    }
+            if let Err(e) = remove_path(&path, true, false) {
+                self.error(format!("{}: {}", name, e));
+            }
+        }
+        self.panel().tagged.clear();
+        self.reload();
+    }
+
+    fn mkdir(&mut self) {
+        let Some(name) = self.input_box("Create a new Directory", "Enter directory name:", "")
+        else {
+            return;
+        };
+        if name.is_empty() {
+            return;
+        }
+        let path = self.panels[self.active].cwd.join(&name);
+        if let Err(e) = fs::create_dir_all(&path) {
+            self.error(format!("{}: {}", name, e));
+        }
+        self.reload();
+        self.panel().select_name(&name);
+    }
+
+    fn chmod(&mut self) {
+        let names = self.panels[self.active].targets();
+        let Some(first) = names.first() else { return };
+        let from = self.panels[self.active].cwd.clone();
+        let current = fs::metadata(from.join(first))
+            .map(|m| format!("{:o}", m.mode() & 0o7777))
+            .unwrap_or_default();
+        let Some(text) = self.input_box("Chmod", "Octal permissions:", &current) else {
+            return;
+        };
+        let Some(mode) = u32::from_str_radix(&text, 8).ok().filter(|m| *m <= 0o7777) else {
+            self.error(format!("Invalid mode '{}'", text));
+            return;
+        };
+        for n in &names {
+            if let Err(e) = fs::set_permissions(from.join(n), fs::Permissions::from_mode(mode)) {
+                self.error(format!("{}: {}", n, e));
+            }
+        }
+        self.reload();
+    }
+
+    fn symlink(&mut self) {
+        let Some(name) = self.panels[self.active].targets().first().cloned() else {
+            return;
+        };
+        let target = self.panels[self.active].cwd.join(&name);
+        let initial = self.panels[1 - self.active].cwd.join(&name);
+        let Some(link) = self.input_box(
+            "Symbolic link",
+            "Symbolic link filename:",
+            &initial.to_string_lossy(),
+        ) else {
+            return;
+        };
+        let link = self.panels[self.active].cwd.join(link);
+        if let Err(e) = std::os::unix::fs::symlink(&target, &link) {
+            self.error(format!("{}: {}", link.display(), e));
+        }
+        self.reload();
+    }
+
+    fn tag_pattern(&mut self, tag: bool) {
+        let title = if tag { "Select" } else { "Unselect" };
+        let Some(pat) = self.input_box(title, "Pattern:", "*") else {
+            return;
+        };
+        let p = self.panel();
+        for e in p.entries.iter().filter(|e| e.name != "..") {
+            if glob_match(&pat, &e.name) {
+                if tag {
+                    p.tagged.insert(e.name.clone());
+                } else {
+                    p.tagged.remove(&e.name);
                 }
             }
-            Key::F(6) | Key::Char('m') | Key::Char('6') => {
-                if let Some(ent) = panels[active].current().cloned() {
-                    if ent.name != ".." {
-                        let src = panels[active].cwd.join(&ent.name);
-                        let other_dst = panels[1 - active].cwd.join(&ent.name);
-                        if let Some(dst_str) =
-                            prompt_bottom("Move/Rename to", &other_dst.to_string_lossy())
-                        {
-                            match move_path(&src, Path::new(dst_str.trim())) {
-                                Ok(()) => status = format!("Moved {} -> {}", ent.name, dst_str),
-                                Err(e) => status = format!("Move failed: {}", e),
-                            }
-                            panels[0].reload();
-                            panels[1].reload();
-                        }
-                    }
-                }
+        }
+    }
+
+    fn invert_tags(&mut self) {
+        let p = self.panel();
+        for e in p.entries.iter().filter(|e| e.name != "..") {
+            if !p.tagged.remove(&e.name) {
+                p.tagged.insert(e.name.clone());
             }
-            Key::F(7) | Key::Char('k') | Key::Char('7') => {
-                if let Some(name) = prompt_bottom("Create directory", "") {
-                    let trimmed = name.trim();
-                    if !trimmed.is_empty() {
-                        let target = panels[active].cwd.join(trimmed);
-                        match fs::create_dir_all(&target) {
-                            Ok(()) => status = format!("Created {}", target.display()),
-                            Err(e) => status = format!("Mkdir failed: {}", e),
-                        }
-                        panels[0].reload();
-                        panels[1].reload();
-                    }
-                }
-            }
-            Key::F(8) | Key::Char('d') | Key::Char('8') | Key::Delete => {
-                if let Some(ent) = panels[active].current().cloned() {
-                    if ent.name != ".." {
-                        let target = panels[active].cwd.join(&ent.name);
-                        let prompt = format!("Delete '{}' ? (type yes)", ent.name);
-                        if let Some(ans) = prompt_bottom(&prompt, "") {
-                            if ans.trim().eq_ignore_ascii_case("yes")
-                                || ans.trim().eq_ignore_ascii_case("y")
-                            {
-                                match remove_path(&target, true, false) {
-                                    Ok(()) => status = format!("Deleted {}", ent.name),
-                                    Err(e) => status = format!("Delete failed: {}", e),
-                                }
-                                panels[0].reload();
-                                panels[1].reload();
-                            } else {
-                                status = "Delete cancelled.".to_string();
-                            }
-                        }
-                    }
-                }
-            }
+        }
+    }
+
+    fn sort_menu(&mut self, panel: usize) {
+        let items = [
+            "Sort by name",
+            "Sort by extension",
+            "Sort by size",
+            "Sort by modify time",
+            "Reverse order",
+        ];
+        let Some(i) = self.menu("Sort order", &items) else {
+            return;
+        };
+        let p = &mut self.panels[panel];
+        match i {
+            0 => p.sort = Sort::Name,
+            1 => p.sort = Sort::Extension,
+            2 => p.sort = Sort::Size,
+            3 => p.sort = Sort::Time,
+            _ => p.reverse = !p.reverse,
+        }
+        p.reload(self.hidden);
+    }
+
+    fn pulldown(&mut self) {
+        let items = [
+            "Left: sort order...",
+            "Right: sort order...",
+            "File: view                F3",
+            "File: edit                F4",
+            "File: copy                F5",
+            "File: rename/move         F6",
+            "File: chmod             ^X c",
+            "File: symlink           ^X s",
+            "File: make directory      F7",
+            "File: delete              F8",
+            "File: select group         +",
+            "File: unselect group       -",
+            "File: invert selection     *",
+            "Command: swap panels      ^U",
+            "Command: reread           ^R",
+            "Command: shell output     ^O",
+            "Options: show hidden     M-.",
+            "Help                      F1",
+            "Quit                     F10",
+        ];
+        match self.menu("Menu", &items) {
+            Some(0) => self.sort_menu(0),
+            Some(1) => self.sort_menu(1),
+            Some(2) => self.view_or_edit(false),
+            Some(3) => self.view_or_edit(true),
+            Some(4) => self.transfer(false),
+            Some(5) => self.transfer(true),
+            Some(6) => self.chmod(),
+            Some(7) => self.symlink(),
+            Some(8) => self.mkdir(),
+            Some(9) => self.delete(),
+            Some(10) => self.tag_pattern(true),
+            Some(11) => self.tag_pattern(false),
+            Some(12) => self.invert_tags(),
+            Some(13) => self.swap(),
+            Some(14) => self.reload(),
+            Some(15) => self.shell_screen(),
+            Some(16) => self.toggle_hidden(),
+            Some(17) => self.show_help(),
+            Some(18) => self.quit = true,
             _ => {}
         }
     }
 
-    let _ = env::set_current_dir(&panels[active].cwd);
+    fn swap(&mut self) {
+        self.panels.swap(0, 1);
+    }
+
+    fn toggle_hidden(&mut self) {
+        self.hidden = !self.hidden;
+        self.reload();
+    }
+
+    fn shell_screen(&mut self) {
+        self.outside(|| {
+            println!("Press Enter to return to mc.");
+            if let Ok(_raw) = RawModeGuard::acquire() {
+                while !matches!(term::wait_key(), Key::Enter | Key::Esc | Key::Ctrl('o')) {}
+            }
+        });
+    }
+
+    fn user_menu(&mut self) {
+        let items = [
+            "Disk usage of selection (du -sh)",
+            "Show file details (stat)",
+            "Count lines (wc -l)",
+            "SHA-256 checksum",
+            "Network interfaces (ifconfig)",
+        ];
+        let Some(i) = self.menu("User menu", &items) else {
+            return;
+        };
+        let quoted: Vec<String> = self.panels[self.active]
+            .targets()
+            .iter()
+            .map(|n| format!("'{}'", n.replace('\'', "'\\''")))
+            .collect();
+        let files = quoted.join(" ");
+        let cmd = match i {
+            0 => format!("du -sh -- {}", files),
+            1 => format!("stat {}", files),
+            2 => format!("wc -l -- {}", files),
+            3 => format!("sha256sum {}", files),
+            _ => "ifconfig".to_string(),
+        };
+        if i == 4 || !files.is_empty() {
+            self.run_command(cmd);
+        }
+    }
+
+    fn quick_search(&mut self, text: &str, from_next: bool) {
+        let p = self.panel();
+        let n = p.entries.len();
+        let needle = text.to_lowercase();
+        let start = p.selected + from_next as usize;
+        if let Some(i) = (0..n)
+            .map(|k| (start + k) % n)
+            .find(|&i| p.entries[i].name.to_lowercase().starts_with(&needle))
+        {
+            p.selected = i;
+        }
+    }
+
+    fn enter(&mut self) {
+        if !self.command.buf.is_empty() {
+            let line = std::mem::take(&mut self.command).text();
+            self.history.push(line.clone());
+            self.history_at = self.history.len();
+            self.run_command(line);
+            return;
+        }
+        let p = &self.panels[self.active];
+        let Some(e) = p.current() else { return };
+        let (name, is_dir, exec) = (e.name.clone(), e.is_dir, e.mode & 0o111 != 0);
+        if is_dir {
+            let hidden = self.hidden;
+            if let Err(err) = self.panel().chdir(Path::new(&name), hidden) {
+                self.error(format!("{}: {}", name, err));
+            }
+        } else if exec {
+            self.run_command(format!("./'{}'", name.replace('\'', "'\\''")));
+        } else {
+            self.view_or_edit(false);
+        }
+    }
+
+    /// Returns false when the user quits.
+    fn key(&mut self, key: Key) -> bool {
+        let page = Self::list_height();
+        let last = self.panels[self.active].entries.len().saturating_sub(1);
+
+        if let Some(mut text) = self.quick.take() {
+            match key {
+                Key::Char(c) => {
+                    text.push(c);
+                    self.quick_search(&text, false);
+                    self.quick = Some(text);
+                    return true;
+                }
+                Key::Backspace => {
+                    text.pop();
+                    self.quick = Some(text);
+                    return true;
+                }
+                Key::Ctrl('s') | Key::Alt('s') => {
+                    self.quick_search(&text, true);
+                    self.quick = Some(text);
+                    return true;
+                }
+                Key::Esc => return true,
+                _ => {}
+            }
+        }
+        if std::mem::take(&mut self.prefix_x) {
+            match key {
+                Key::Char('c') => self.chmod(),
+                Key::Char('s') => self.symlink(),
+                _ => {}
+            }
+            return true;
+        }
+        // Esc followed by a digit stands in for the function keys.
+        let key = match key {
+            Key::Alt(c @ '0'..='9') => Key::F(if c == '0' { 10 } else { c as u8 - b'0' }),
+            k => k,
+        };
+        self.message.clear();
+        match key {
+            Key::F(1) => self.show_help(),
+            Key::F(2) => self.user_menu(),
+            Key::F(3) => self.view_or_edit(false),
+            Key::F(4) => self.view_or_edit(true),
+            Key::F(5) => self.transfer(false),
+            Key::F(6) => self.transfer(true),
+            Key::F(7) => self.mkdir(),
+            Key::F(8) => self.delete(),
+            Key::F(9) => self.pulldown(),
+            Key::F(10) => return false,
+
+            Key::Tab => self.active = 1 - self.active,
+            Key::Up => self.panel().selected = self.panel().selected.saturating_sub(1),
+            Key::Down => self.panel().selected = (self.panel().selected + 1).min(last),
+            Key::PageUp => self.panel().selected = self.panel().selected.saturating_sub(page),
+            Key::PageDown => self.panel().selected = (self.panel().selected + page).min(last),
+            Key::Home if self.command.buf.is_empty() => self.panel().selected = 0,
+            Key::End if self.command.buf.is_empty() => self.panel().selected = last,
+            Key::Enter => self.enter(),
+            Key::Insert | Key::Ctrl('t') => {
+                let p = self.panel();
+                if let Some(name) = p.current().map(|e| e.name.clone()) {
+                    if name != ".." && !p.tagged.remove(&name) {
+                        p.tagged.insert(name);
+                    }
+                    p.selected = (p.selected + 1).min(last);
+                }
+            }
+            Key::Char('+') if self.command.buf.is_empty() => self.tag_pattern(true),
+            Key::Char('-') if self.command.buf.is_empty() => self.tag_pattern(false),
+            Key::Char('*') if self.command.buf.is_empty() => self.invert_tags(),
+            Key::Ctrl('s') | Key::Alt('s') => self.quick = Some(String::new()),
+            Key::Ctrl('r') => self.reload(),
+            Key::Ctrl('u') => self.swap(),
+            Key::Ctrl('o') => self.shell_screen(),
+            Key::Ctrl('x') => self.prefix_x = true,
+            Key::Alt('.') => self.toggle_hidden(),
+            Key::Alt('i') => {
+                let cwd = self.panels[self.active].cwd.clone();
+                let hidden = self.hidden;
+                let _ = self.panels[1 - self.active].chdir(&cwd, hidden);
+            }
+            Key::AltEnter => {
+                if let Some(name) = self.panels[self.active].current().map(|e| e.name.clone()) {
+                    for c in name.chars().chain([' ']) {
+                        self.command.handle(Key::Char(c));
+                    }
+                }
+            }
+            Key::Alt('p') if self.history_at > 0 => {
+                self.history_at -= 1;
+                self.command = LineInput::new(&self.history[self.history_at]);
+            }
+            Key::Alt('n') if self.history_at < self.history.len() => {
+                self.history_at += 1;
+                let text = self.history.get(self.history_at).cloned().unwrap_or_default();
+                self.command = LineInput::new(&text);
+            }
+            Key::Esc => self.command = LineInput::default(),
+            Key::Backspace if self.command.buf.is_empty() => {
+                let hidden = self.hidden;
+                let _ = self.panel().chdir(Path::new(".."), hidden);
+            }
+            k => {
+                self.command.handle(k);
+            }
+        }
+        true
+    }
+}
+
+/// `mc [DIR [OTHERDIR]]`
+pub fn run_mc_args(args: &[&str]) -> i32 {
+    if !is_tty_stdin() {
+        eprintln!("mc: standard input is not a TTY");
+        return 1;
+    }
+    let here = std::env::current_dir().unwrap_or_else(|_| "/".into());
+    let dir = |i: usize| {
+        args.get(i)
+            .and_then(|p| fs::canonicalize(p).ok())
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| here.clone())
+    };
+    let Ok(raw) = RawModeGuard::acquire() else {
+        eprintln!("mc: failed to enter raw terminal mode");
+        return 1;
+    };
+    let mut mc = Mc {
+        panels: [Panel::new(dir(0)), Panel::new(dir(1))],
+        active: 0,
+        hidden: false,
+        command: LineInput::default(),
+        history: Vec::new(),
+        history_at: 0,
+        message: String::new(),
+        quick: None,
+        prefix_x: false,
+        quit: false,
+        raw: Some(raw),
+    };
+    let _alt = AltScreenGuard::enter();
+    loop {
+        mc.draw();
+        let key = term::wait_key();
+        if term::eof() || !mc.key(key) || mc.quit {
+            break;
+        }
+    }
+    mc.raw = None;
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inside_detection() {
+        assert!(is_inside(Path::new("/tmp"), Path::new("/tmp/new/dir")));
+        assert!(is_inside(Path::new("/tmp"), Path::new("/tmp")));
+        assert!(!is_inside(Path::new("/tmp/a"), Path::new("/tmp/ab")));
+    }
 }

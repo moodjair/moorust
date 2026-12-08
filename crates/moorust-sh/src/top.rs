@@ -819,7 +819,3 @@ pub fn run_top_args(args: &[&str]) -> i32 {
         interactive(delay)
     }
 }
-
-pub fn run_top() -> i32 {
-    run_top_args(&[])
-}

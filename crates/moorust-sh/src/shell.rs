@@ -1070,10 +1070,6 @@ impl Shell {
         }
     }
 
-    pub fn function_names(&self) -> Vec<String> {
-        self.funcs.keys().cloned().collect()
-    }
-
     fn get_var(&mut self, name: &str) -> String {
         match name {
             "?" => self.status.to_string(),

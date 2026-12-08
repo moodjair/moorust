@@ -4,7 +4,7 @@ mod files;
 mod system;
 mod text;
 
-pub use system::user_name;
+pub use system::{fmt_time, user_name};
 
 use std::io::{self, BufRead, BufReader, Write};
 
@@ -121,7 +121,6 @@ pub fn lines(r: &mut dyn BufRead) -> impl Iterator<Item = io::Result<String>> + 
 }
 
 pub fn read_all(r: &mut dyn BufRead) -> io::Result<Vec<u8>> {
-    use std::io::Read;
     let mut v = Vec::new();
     r.read_to_end(&mut v)?;
     Ok(v)

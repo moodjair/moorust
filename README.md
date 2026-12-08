@@ -2,7 +2,7 @@
 
 Minimalist `x86_64` Linux operating system / network appliance with a **100% pure-Rust userspace** built from scratch.
 
-> **Current Status:** v0.4.0 (Full CLI & TUI Admin Suite + DHCPv4 + Pubkey `sshd` & `ssh` Client) — `moorust-init`, `moorust-sh` (interactive shell + `nano`, `mc`, `top`), `moorust-net` (`netctl`, `ping`, `dns`, `http`, `telnet`, `nc`), and `moorust-sshd` (`sshd`, `ssh`, `ssh-keygen`) all compile to static `musl` binaries (`2.1M` `initramfs.cpio.gz`) and are verified end-to-end in QEMU. See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full technical design and [AGENTS.md](./AGENTS.md) / [CLAUDE.md](./CLAUDE.md) for AI assistant handoff instructions.
+> **Current Status:** v0.5.0 — POSIX-style shell with core commands, Linux-style networking tools, and `nano` / `mc` / `top` work-alikes, plus `sshd` and an `ssh` client. All userspace is static `musl` Rust and boot-tested in QEMU. See [ARCHITECTURE.md](./ARCHITECTURE.md) for the design and [AGENTS.md](./AGENTS.md) / [CLAUDE.md](./CLAUDE.md) for AI assistant handoff instructions.
 
 ---
 
@@ -22,6 +22,19 @@ MooRust OS pairs a minimal mainline Linux kernel (`bzImage`) with a static, pure
 `/bin/sh` is a POSIX-style shell written for this project: pipelines, redirections, here-documents, `&&`/`||`, `$VAR`/`${VAR:-x}`, `$(...)`, `$((...))`, globs, `if`/`for`/`while`/`case`, functions, aliases, background jobs, scripts and `Ctrl+C`.
 
 Core commands (`ls`, `cp`, `find`, `grep`, `sed`, `sort`, `ps`, `kill`, `mount`, ...) are applets inside the same binary, linked into `/bin`. Run `help` for the list. They cover the common options, not the full GNU set.
+
+---
+
+## Full-screen programs
+
+| Program | Main keys |
+|---|---|
+| `nano [-l] [+LINE] file` | `^O` save, `^X` exit, `^W` search, `^\` replace, `^K`/`^U` cut/paste, `M-U`/`M-E` undo/redo, `^G` help |
+| `mc [dir [dir2]]` | `F3`-`F8` view/edit/copy/move/mkdir/delete, `F9` menu, `Insert` tag, `F1` help (`Esc` + digit replaces F-keys) |
+| `top` / `htop` | `/` search, `\` filter, `t` tree, `<` sort, `k` signal, `h` help; `top -b -n 1` for scripts |
+| `less file` | `/` search, `q` quit |
+
+Not implemented yet: syntax highlighting and soft wrap in `nano`, mouse support, and the `mc` archive/FTP virtual filesystems.
 
 ---
 

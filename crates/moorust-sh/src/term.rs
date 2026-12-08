@@ -156,15 +156,6 @@ pub fn wait_key() -> Key {
     }
 }
 
-/// Discard pending input.
-pub fn flush_input() {
-    while poll_stdin(0) {
-        if read_byte_timeout(0).is_none() {
-            break;
-        }
-    }
-}
-
 fn read_utf8(b0: u8) -> Option<char> {
     let width = if b0 & 0xe0 == 0xc0 {
         2

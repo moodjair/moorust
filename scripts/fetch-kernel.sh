@@ -16,6 +16,9 @@ esac
 # Wanted drivers; their dependencies are added automatically, absent ones are skipped.
 WANTED="virtio_pci virtio_net virtio_blk virtio_scsi
     e1000 e1000e igb igc ixgbe r8169 realtek tg3
+    i40e ice mlx4_en mlx5_core bnxt_en bnx2 bnx2x ena vmxnet3 vmw_pvscsi hv_netvsc hv_storvsc
+    megaraid_sas mpt3sas
+    veth
     ahci nvme sd_mod sr_mod usb_storage uas xhci_pci ehci_pci usbhid hid_generic
     ext4 overlay
     nf_tables nft_ct nft_masq nft_chain_nat
@@ -25,18 +28,20 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
 echo "[kernel] Querying latest Alpine linux-$FLAVOR version..."
-VER="$(curl -fsSL "$MIRROR/APKINDEX.tar.gz" | tar -xzO APKINDEX 2>/dev/null | awk -v pkg="P:linux-$FLAVOR" '
-    $0 == pkg { found = 1; next }
-    found && /^V:/ { print substr($0, 3); exit }
-')"
-[ -n "$VER" ] || { echo "Error: could not resolve linux-$FLAVOR from $MIRROR" >&2; exit 1; }
+VERIFY="$ROOT_DIR/scripts/verify-apk.py"
+curl -fsSL "$MIRROR/APKINDEX.tar.gz" -o "$WORK/APKINDEX.tar.gz"
+# The version comes from the index only after its signature checks out.
+VER="$(python3 "$VERIFY" index "$WORK/APKINDEX.tar.gz" "linux-$FLAVOR")"
 
 PKG="linux-$FLAVOR-${VER}.apk"
 KVER="${VER%-r*}-${VER##*-r}-$FLAVOR"
 echo "[kernel] Downloading $PKG..."
 curl -fL "$MIRROR/$PKG" -o "$WORK/$PKG"
+python3 "$VERIFY" package "$WORK/APKINDEX.tar.gz" "linux-$FLAVOR" "$WORK/$PKG"
+echo "[kernel] Signature verified."
 
 mkdir -p "$OUT"
+echo "$VER" > "$OUT/kernel-version"
 tar -xzf "$WORK/$PKG" -O boot/vmlinuz-$FLAVOR > "$OUT/bzImage" 2>/dev/null
 tar -xzf "$WORK/$PKG" -O "lib/modules/$KVER/modules.dep" > "$WORK/modules.dep" 2>/dev/null
 

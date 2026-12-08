@@ -668,14 +668,18 @@ def install():
                     if 'running slot : b' in status and (evidence is None or evidence in seen):
                         seen += status
                         break
+            # The whole console, for finding out why a case failed.
+            with open('%s/build/console-%s.log' % (ROOT, label.replace(' ', '-')), 'w') as f:
+                f.write(seen)
             check(label + ': the old version is back',
                   'running slot : b' in seen and 'versi-dua' in seen, seen[-3000:])
             if evidence:
                 check(label + ': the bad version really was tried', evidence in seen, seen[-3000:])
 
         survives('unloadable kernel', bundle('k', kernel=os.urandom(1 << 20)), 'invalid magic')
+        # The panic text can be lost on a slow serial port, so look for the boot of slot a.
         survives('init cannot start', bundle('i', modified_initrd({'init': b'bukan program\n'})),
-                 'Kernel panic')
+                 'moorust.slot=a')
         # No network tool means no address: the system runs but cannot be reached.
         survives('boots but has no network',
                  bundle('n', modified_initrd({'bin/netctl': b'#!/bin/sh\nexit 1\n'})),

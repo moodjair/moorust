@@ -25,6 +25,20 @@ Core commands (`ls`, `cp`, `find`, `grep`, `sed`, `sort`, `ps`, `kill`, `mount`,
 
 ---
 
+## Extra tools
+
+Other static Rust tools can be baked into the image without changing the source:
+
+```bash
+. ~/.cargo/env
+cargo install sd hexyl --locked --target x86_64-unknown-linux-musl --root /tmp/extra
+EXTRA_BIN=/tmp/extra/bin ./scripts/build-initramfs.sh
+```
+
+Only static x86_64 binaries are accepted, and they may not replace a built-in command. Tools that bundle C code (for example `ripgrep`, via `jemalloc`) also need a musl C toolchain on the build host.
+
+---
+
 ## Full-screen programs
 
 | Program | Main keys |

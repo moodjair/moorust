@@ -63,6 +63,26 @@ fi
 ln -sf sshd "$ROOTFS_DIR/bin/ssh"
 ln -sf sshd "$ROOTFS_DIR/bin/ssh-keygen"
 
+# Optional extra tools: EXTRA_BIN=dir copies static x86_64 binaries into /bin
+if [ -n "${EXTRA_BIN:-}" ]; then
+    [ -d "$EXTRA_BIN" ] || { echo "[build] EXTRA_BIN is not a directory: $EXTRA_BIN" >&2; exit 1; }
+    for tool in "$EXTRA_BIN"/*; do
+        [ -f "$tool" ] || continue
+        name="$(basename "$tool")"
+        if [ -e "$ROOTFS_DIR/bin/$name" ] || [ -L "$ROOTFS_DIR/bin/$name" ]; then
+            echo "[build] EXTRA_BIN: '$name' would replace a built-in command" >&2
+            exit 1
+        fi
+        case "$(file -Lb "$tool")" in
+            ELF*x86-64*static*) ;;
+            *) echo "[build] EXTRA_BIN: '$name' is not a static x86_64 binary" >&2; exit 1 ;;
+        esac
+        cp "$tool" "$ROOTFS_DIR/bin/$name"
+        chmod 0755 "$ROOTFS_DIR/bin/$name"
+        echo "[build] Added extra tool: $name"
+    done
+fi
+
 # Bundle SSH public keys into /etc/ssh/authorized_keys if available on host
 AUTH_DST="$ROOTFS_DIR/etc/ssh/authorized_keys"
 if [ -n "${AUTHORIZED_KEYS:-}" ] && [ -f "$AUTHORIZED_KEYS" ]; then

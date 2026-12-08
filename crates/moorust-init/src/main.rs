@@ -95,7 +95,7 @@ fn print_banner() {
     println!("  Kernel : Linux {} ({})", release, machine);
     println!("  Apps   : sh, nano, mc, top, ifconfig, ip, ssh");
     println!("================================================");
-    println!("Type 'help' for commands. SSH: root with a key, or run 'passwd' to allow a password.");
+    println!("Type 'help' for commands. Run 'passwd' to protect the console and allow SSH passwords.");
     println!();
 }
 
@@ -158,12 +158,12 @@ fn spawn_console_shell() -> Option<Child> {
             .ok()
     });
     let Some(tty) = tty else {
-        return spawn_service("/bin/sh");
+        return spawn_service("/bin/login");
     };
     let (Ok(input), Ok(output)) = (tty.try_clone(), tty.try_clone()) else {
-        return spawn_service("/bin/sh");
+        return spawn_service("/bin/login");
     };
-    let mut cmd = Command::new("/bin/sh");
+    let mut cmd = Command::new("/bin/login");
     cmd.env("PATH", "/bin")
         .env("HOME", "/root")
         .env("TERM", term)
@@ -243,6 +243,7 @@ fn supervise_forever() -> ! {
         }
     }
     let mut router: Option<Child> = None;
+    let mut services: Option<Child> = None;
     let mut sshd: Option<Child> = spawn_service("/bin/sshd");
     let mut shell: Option<Child> = spawn_console_shell();
 
@@ -264,8 +265,15 @@ fn supervise_forever() -> ! {
             router = None;
         }
 
+        if services.as_mut().is_some_and(|c| !matches!(c.try_wait(), Ok(None))) {
+            services = None;
+        }
+
         reap_zombies();
 
+        if services.is_none() {
+            services = spawn_service("/bin/svcd");
+        }
         if router.is_none() && fs::metadata(ROUTER_CONF).is_ok() {
             router = spawn_router();
         }
@@ -300,7 +308,7 @@ fn main() {
     init_network();
     print_banner();
     match disk {
-        Some(device) => println!("Storage: {} keeps /etc and /root.\n", device),
+        Some(device) => println!("Storage: {} keeps /etc, /root, /data and /var/log.\n", device),
         None => println!("Storage: RAM only, changes are lost at reboot.\n"),
     }
     supervise_forever();

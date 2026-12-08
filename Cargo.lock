@@ -833,10 +833,18 @@ name = "moorust-sshd"
 version = "0.1.0"
 dependencies = [
  "argon2 0.5.3",
+ "libc",
  "nordisk-russh",
  "rand",
  "rustix",
  "tokio",
+]
+
+[[package]]
+name = "moorust-svc"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

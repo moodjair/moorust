@@ -1,15 +1,18 @@
-//! Persistent storage: an ext4 filesystem labelled MOOPERSIST keeps changes to /etc and /root.
+//! Persistent storage: an ext4 filesystem labelled MOOPERSIST keeps changes to /etc and /root,
+//! and holds /data and /var/log.
 
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rustix::mount::{mount, unmount, MountFlags, UnmountFlags};
+use rustix::mount::{mount, mount_bind, unmount, MountFlags, UnmountFlags};
 
 const LABEL: &[u8] = b"MOOPERSIST";
 const MOUNT_POINT: &str = "/persist";
 const KEPT: [&str; 2] = ["etc", "root"];
+/// Plain directories on the disk: (name there, where it appears).
+const BOUND: [(&str, &str); 2] = [("data", "/data"), ("log", "/var/log")];
 
 /// True if `superblock` (the 1 KiB at offset 1024) is ext2/3/4 with our label.
 fn is_ours(superblock: &[u8]) -> bool {
@@ -91,11 +94,24 @@ pub fn mount_persistent() -> Option<String> {
             eprintln!("[init] {}", e);
         }
     }
+    for (name, target) in BOUND {
+        let source = format!("{}/{}", MOUNT_POINT, name);
+        let bound = fs::create_dir_all(&source)
+            .and_then(|()| fs::create_dir_all(target))
+            .map_err(|e| e.to_string())
+            .and_then(|()| mount_bind(&source, target).map_err(|e| e.to_string()));
+        if let Err(e) = bound {
+            eprintln!("[init] {}: {}", target, e);
+        }
+    }
     Some(device)
 }
 
 /// Detach everything so the disk is clean at power off. Callers have stopped all processes.
 pub fn unmount_persistent() {
+    for (_, target) in BOUND {
+        let _ = unmount(target, UnmountFlags::empty());
+    }
     for name in KEPT {
         let _ = unmount(format!("/{}", name), UnmountFlags::empty());
     }

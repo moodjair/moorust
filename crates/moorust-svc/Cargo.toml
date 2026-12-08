@@ -1,0 +1,12 @@
+[package]
+name = "moorust-svc"
+version = "0.1.0"
+edition = "2021"
+description = "Service manager, logs and time sync for MooRust OS"
+
+[[bin]]
+name = "svc"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"

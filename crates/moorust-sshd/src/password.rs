@@ -82,7 +82,7 @@ fn read_hidden(prompt: &str) -> io::Result<String> {
 }
 
 fn set() -> Result<(), String> {
-    let first = read_hidden("New SSH password for root: ").map_err(|e| e.to_string())?;
+    let first = read_hidden("New password for root: ").map_err(|e| e.to_string())?;
     if first.chars().count() < MIN_LENGTH {
         return Err(format!("password needs at least {} characters", MIN_LENGTH));
     }
@@ -93,13 +93,39 @@ fn set() -> Result<(), String> {
     write_private(PATH, hash(&first)?.as_bytes()).map_err(|e| format!("{}: {}", PATH, e))
 }
 
-/// `passwd` sets the SSH password, `passwd -d` turns password login off again.
+/// `login` on the console: ask for the password if one is set, then become the shell.
+pub fn run_login() -> i32 {
+    use std::os::unix::process::CommandExt;
+    for signal in [libc::SIGINT, libc::SIGQUIT, libc::SIGTSTP] {
+        // SAFETY: ignoring a signal installs no handler code.
+        unsafe { libc::signal(signal, libc::SIG_IGN) };
+    }
+    while let Ok(stored) = fs::read_to_string(PATH) {
+        match read_hidden("Password for root: ") {
+            Ok(p) if matches(&p, &stored) => break,
+            Ok(_) => {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                println!("Login incorrect");
+            }
+            Err(_) => return 1,
+        }
+    }
+    for signal in [libc::SIGINT, libc::SIGQUIT, libc::SIGTSTP] {
+        // SAFETY: restoring the default before exec.
+        unsafe { libc::signal(signal, libc::SIG_DFL) };
+    }
+    let error = std::process::Command::new("/bin/sh").arg0("sh").exec();
+    eprintln!("login: /bin/sh: {}", error);
+    1
+}
+
+/// `passwd` sets the root password, used by the console and SSH; `passwd -d` removes it.
 pub fn run_passwd(args: &[String]) -> i32 {
     let result = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        [] | ["root"] => set().map(|()| "password updated; SSH password login is on"),
+        [] | ["root"] => set().map(|()| "password updated; the console now asks for it and SSH accepts it"),
         ["-d"] => match fs::remove_file(PATH) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.to_string()),
-            _ => Ok("password removed; SSH accepts keys only"),
+            _ => Ok("password removed; open console, SSH accepts keys only"),
         },
         _ => Err("usage: passwd [-d] [root]".into()),
     };

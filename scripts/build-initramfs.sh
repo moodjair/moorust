@@ -23,6 +23,8 @@ echo "[build] Staging rootfs in $ROOTFS_DIR..."
 rm -rf "$ROOTFS_DIR"
 mkdir -p \
     "$ROOTFS_DIR/bin" \
+    "$ROOTFS_DIR/data" \
+    "$ROOTFS_DIR/var/log" \
     "$ROOTFS_DIR/dev/pts" \
     "$ROOTFS_DIR/etc/ssh" \
     "$ROOTFS_DIR/lib/modules" \
@@ -36,8 +38,9 @@ cp "$BIN_DIR/init" "$ROOTFS_DIR/init"
 cp "$BIN_DIR/sh" "$ROOTFS_DIR/bin/sh"
 cp "$BIN_DIR/netctl" "$ROOTFS_DIR/bin/netctl"
 cp "$BIN_DIR/sshd" "$ROOTFS_DIR/bin/sshd"
+cp "$BIN_DIR/svc" "$ROOTFS_DIR/bin/svc"
 
-chmod 0755 "$ROOTFS_DIR/init" "$ROOTFS_DIR/bin/sh" "$ROOTFS_DIR/bin/netctl" "$ROOTFS_DIR/bin/sshd"
+chmod 0755 "$ROOTFS_DIR/init" "$ROOTFS_DIR/bin/sh" "$ROOTFS_DIR/bin/netctl" "$ROOTFS_DIR/bin/sshd" "$ROOTFS_DIR/bin/svc"
 chmod 0700 "$ROOTFS_DIR/etc/ssh"
 
 # Multi-call applets handled by /bin/sh (list mirrors APPLETS in moorust-sh)
@@ -56,6 +59,11 @@ for applet in ping dns nslookup http telnet nc wget traceroute hostname \
     ln -sf netctl "$ROOTFS_DIR/bin/$applet"
 done
 
+# Service manager and time sync handled by /bin/svc
+for applet in service svcd ntp; do
+    ln -sf svc "$ROOTFS_DIR/bin/$applet"
+done
+
 # Optional boot-time network configuration
 if [ -n "${NETWORK_CONF:-}" ]; then
     cp "$NETWORK_CONF" "$ROOTFS_DIR/etc/network.conf"
@@ -65,6 +73,7 @@ fi
 ln -sf sshd "$ROOTFS_DIR/bin/ssh"
 ln -sf sshd "$ROOTFS_DIR/bin/ssh-keygen"
 ln -sf sshd "$ROOTFS_DIR/bin/passwd"
+ln -sf sshd "$ROOTFS_DIR/bin/login"
 
 # Optional extra tools: EXTRA_BIN=dir copies static x86_64 binaries into /bin
 if [ -n "${EXTRA_BIN:-}" ]; then

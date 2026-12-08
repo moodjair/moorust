@@ -75,8 +75,9 @@ struct SshServer;
 impl russh::server::Server for SshServer {
     type Handler = SshHandler;
 
-    fn new_client(&mut self, _peer_addr: Option<std::net::SocketAddr>) -> SshHandler {
+    fn new_client(&mut self, peer_addr: Option<std::net::SocketAddr>) -> SshHandler {
         SshHandler {
+            peer: peer_addr.map_or_else(|| "?".into(), |a| a.to_string()),
             pty_sessions: HashMap::new(),
             pty_size: (80, 24),
         }
@@ -84,11 +85,48 @@ impl russh::server::Server for SshServer {
 }
 
 struct SshHandler {
+    peer: String,
     pty_sessions: HashMap<ChannelId, PtySession>,
     pty_size: (u16, u16),
 }
 
+/// Append to the authentication log.
+fn audit(text: String) {
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/var/log/sshd.log");
+    if let Ok(mut f) = file {
+        if f.metadata().is_ok_and(|m| m.len() > 1 << 20) {
+            let _ = f.set_len(0);
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let _ = writeln!(f, "{} {}", now, text);
+    }
+}
+
 impl SshHandler {
+    fn decide(&self, method: &str, user: &str, ok: bool) -> Auth {
+        // Escape the user name: it comes from the network.
+        audit(format!(
+            "{} {} for {:?} from {}",
+            if ok { "accepted" } else { "rejected" },
+            method,
+            user,
+            self.peer
+        ));
+        if ok {
+            Auth::Accept
+        } else {
+            Auth::Reject {
+                proceed_with_methods: None,
+                partial_success: false,
+            }
+        }
+    }
+
     fn spawn_pty_shell(
         &mut self,
         channel: ChannelId,
@@ -214,14 +252,8 @@ impl russh::server::Handler for SshHandler {
         user: &str,
         key: VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
-        if user == "root" && is_key_authorized(key.public_key) {
-            Ok(Auth::Accept)
-        } else {
-            Ok(Auth::Reject {
-                proceed_with_methods: None,
-                partial_success: false,
-            })
-        }
+        let ok = user == "root" && is_key_authorized(key.public_key);
+        Ok(self.decide("publickey", user, ok))
     }
 
     async fn auth_password(
@@ -229,14 +261,8 @@ impl russh::server::Handler for SshHandler {
         user: &str,
         password: &str,
     ) -> Result<Auth, Self::Error> {
-        if user == "root" && password::verify(password).await {
-            Ok(Auth::Accept)
-        } else {
-            Ok(Auth::Reject {
-                proceed_with_methods: None,
-                partial_success: false,
-            })
-        }
+        let ok = user == "root" && password::verify(password).await;
+        Ok(self.decide("password", user, ok))
     }
 
     async fn channel_open_session(
@@ -381,6 +407,7 @@ async fn main() {
         "ssh" => std::process::exit(ssh_client::run_ssh_client(&args).await),
         "ssh-keygen" => std::process::exit(ssh_client::run_ssh_keygen(&args)),
         "passwd" => std::process::exit(password::run_passwd(&args)),
+        "login" => std::process::exit(password::run_login()),
         _ => {}
     }
 

@@ -7,6 +7,7 @@ import http.server
 import os
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -84,6 +85,15 @@ def basic():
         check('SSH with the new password', r.stdout.strip() == 'masuk', r.stderr)
         r = ssh_run(port, 'true', password='uji-sandi-124')
         check('a wrong password is rejected', r.returncode != 0)
+        out = vm.run('cat /var/log/sshd.log')
+        check('logins are recorded', 'accepted publickey' in out and 'rejected password' in out, out)
+        out = vm.send('exit\r', 15, r'Password for root: ')
+        check('the console asks for the password', 'Password for root' in out, out)
+        out = vm.send('salah-sandi\r', 20, r'Password for root: ')
+        check('a wrong console password is refused', 'Login incorrect' in out, out)
+        vm.send('\x03', 2, None)
+        out = vm.send('uji-sandi-123\r', 60)
+        check('the right password opens the shell (Ctrl+C did not)', out.rstrip().endswith('#'), out)
         vm.run('passwd -d')
         r = ssh_run(port, 'true', password='uji-sandi-123')
         check('passwd -d turns password login off', r.returncode != 0)
@@ -297,7 +307,10 @@ def router():
     gateway = VM(nics=user_nic(ssh_port=ssh_port) + lan('listen', '52:54:00:aa:00:01'),
                  initrd=initrd, extra=drive)
     try:
-        if not check('router boots again', gateway.wait_boot(), gateway.log):
+        # A password is stored on the disk now, so the console asks for it.
+        gateway.term.read(180, until=r'\[sshd\] listening', idle=1.5)
+        out = gateway.send('sandi-dari-lan\r', 60)
+        if not check('router boots again, console login works', out.rstrip().endswith('#'), out):
             return
         out = gateway.run('router status; ifconfig eth1')
         check('router comes back by itself after reboot',
@@ -313,7 +326,79 @@ def router():
         web.shutdown()
 
 
-GROUPS = {'basic': basic, 'storage': storage, 'router': router, 'iso': iso}
+class FakeNtp(threading.Thread):
+    """Answers every SNTP request with one fixed moment (15 June 2031)."""
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.socket.bind(('127.0.0.1', 0))
+        self.port = self.socket.getsockname()[1]
+        self.start()
+
+    def run(self):
+        stamp = struct.pack('>II', 1939291200 + 2208988800, 0)
+        while True:
+            request, client = self.socket.recvfrom(128)
+            reply = bytes([0x24, 2, 0, 0]) + bytes(20) + request[40:48] + stamp + stamp
+            self.socket.sendto(reply, client)
+
+
+def server():
+    """/data, the service manager, logs and time sync."""
+    disk = WORK + '/server.img'
+    subprocess.run([ROOT + '/scripts/make-disk.sh', disk, '128M'], check=True, capture_output=True)
+    drive = ['-drive', 'file=%s,format=raw,if=virtio' % disk]
+    ntp = FakeNtp()
+    vm = VM(extra=drive)
+    try:
+        if not check('boots', vm.wait_boot(), vm.log):
+            return
+        out = vm.run('cat /proc/mounts')
+        check('/data and /var/log are on the disk', ' /data ext4' in out and ' /var/log ext4' in out, out)
+        vm.run('echo isi-data > /data/file')
+        vm.run("printf 'echo mulai $GREETING\\nwhile true; do sleep 1; done\\n' > /data/app.sh")
+        out = vm.run('service add app --env GREETING=halo -- sh /data/app.sh', 30)
+        check('service add starts it', 'running' in out, out)
+        out = vm.run('service logs app')
+        check('output is logged, environment is passed', 'mulai halo' in out, out)
+        before = vm.run('service list | grep app')
+        vm.run('kill -9 $(service list | grep app | grep -o "pid [0-9]*" | cut -d" " -f2); sleep 3')
+        after = vm.run('service list | grep app')
+        check('a killed service is restarted', 'running' in after and after != before, before + after)
+        out = vm.run('service stop app; sleep 2; service list | grep app; ps | grep -c "[a]pp.sh"', 30)
+        check('stop really stops it', 'stopped' in out and out.split()[-1] == '0', out)
+        out = vm.run('service start app', 30)
+        check('start again', 'running' in out, out)
+        vm.run('service add once --restart never -- echo sekali-saja', 30)
+        vm.run('sleep 3')
+        out = vm.run('service logs once; service list | grep once')
+        check('restart never runs once', out.count('sekali-saja') == 1 and 'finished' in out, out)
+        out = vm.run('ntp sync 10.0.2.2:%d; date +%%Y' % ntp.port)
+        check('ntp sets the clock', 'synchronised' in out and out.split()[-1] == '2031', out)
+        check('poweroff with services running', vm.poweroff())
+    finally:
+        vm.kill()
+    fsck = subprocess.run(['/usr/sbin/e2fsck', '-fn', disk], capture_output=True, text=True)
+    check('filesystem is clean', fsck.returncode == 0, fsck.stdout + fsck.stderr)
+
+    vm = VM(extra=drive)
+    try:
+        if not check('boots again', vm.wait_boot(), vm.log):
+            return
+        check('/data survives', vm.run('cat /data/file') == 'isi-data')
+        out = vm.run('sleep 2; service list; grep -c started /var/log/app.log')
+        check('service starts by itself and old logs are kept',
+              'running' in out and int(out.split()[-1]) >= 2, out)
+        vm.run('service disable app', 30)
+        out = vm.run('service remove once; service list')
+        check('disable and remove', 'disabled' in out and 'once' not in out.split('NAME')[-1], out)
+        vm.poweroff()
+    finally:
+        vm.kill()
+
+
+GROUPS = {'server': server, 'basic': basic, 'storage': storage, 'router': router, 'iso': iso}
 
 if __name__ == '__main__':
     try:

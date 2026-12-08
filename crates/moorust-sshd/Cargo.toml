@@ -9,6 +9,7 @@ name = "sshd"
 path = "src/main.rs"
 
 [dependencies]
+libc = "0.2"
 argon2 = { version = "0.5", features = ["std"] }
 rand = "0.10"
 russh = { package = "nordisk-russh", version = "0.65", default-features = false }

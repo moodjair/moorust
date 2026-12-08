@@ -17,6 +17,14 @@ MooRust OS pairs a minimal mainline Linux kernel (`bzImage`) with a static, pure
 
 ---
 
+## Shell and core commands
+
+`/bin/sh` is a POSIX-style shell written for this project: pipelines, redirections, here-documents, `&&`/`||`, `$VAR`/`${VAR:-x}`, `$(...)`, `$((...))`, globs, `if`/`for`/`while`/`case`, functions, aliases, background jobs, scripts and `Ctrl+C`.
+
+Core commands (`ls`, `cp`, `find`, `grep`, `sed`, `sort`, `ps`, `kill`, `mount`, ...) are applets inside the same binary, linked into `/bin`. Run `help` for the list. They cover the common options, not the full GNU set.
+
+---
+
 ## Networking
 
 Linux-style tools, all provided by `/bin/netctl` (`netctl help` lists everything):

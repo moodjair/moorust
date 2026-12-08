@@ -5,13 +5,14 @@ use std::path::Path;
 use crate::term::{is_tty_stdin, read_key_timeout, Key, RawModeGuard};
 
 const BUILTINS: &[&str] = &[
-    "cat", "cd", "clear", "cp", "df", "dmesg", "echo", "exit", "free", "grep", "halt", "help",
-    "ls", "mc", "mkdir", "mounts", "mv", "nano", "poweroff", "ps", "pwd", "reboot", "rm", "top",
-    "touch", "uname", "uptime",
+    "alias", "bg", "break", "cd", "command", "continue", "eval", "exec", "exit", "export", "fg",
+    "help", "history", "jobs", "local", "logout", "read", "return", "set", "shift", "source",
+    "time", "trap", "type", "unalias", "unset", "wait",
 ];
 
 pub enum ReadOutcome {
     Line(String),
+    Interrupted,
     Eof,
 }
 
@@ -148,10 +149,7 @@ pub fn read_command_line(prompt: &str, history: &mut Vec<String>) -> ReadOutcome
                 let mut out = io::stdout();
                 let _ = write!(out, "^C\r\n");
                 let _ = out.flush();
-                buf.clear();
-                cursor = 0;
-                hist_idx = history.len();
-                redraw_prompt(prompt, &buf, cursor);
+                return ReadOutcome::Interrupted;
             }
             Key::Ctrl('d') => {
                 if buf.is_empty() {

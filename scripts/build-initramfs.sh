@@ -25,6 +25,7 @@ mkdir -p \
     "$ROOTFS_DIR/etc/ssh" \
     "$ROOTFS_DIR/lib/modules" \
     "$ROOTFS_DIR/proc" \
+    "$ROOTFS_DIR/root" \
     "$ROOTFS_DIR/run" \
     "$ROOTFS_DIR/sys" \
     "$ROOTFS_DIR/tmp"
@@ -37,12 +38,15 @@ cp "$BIN_DIR/sshd" "$ROOTFS_DIR/bin/sshd"
 chmod 0755 "$ROOTFS_DIR/init" "$ROOTFS_DIR/bin/sh" "$ROOTFS_DIR/bin/netctl" "$ROOTFS_DIR/bin/sshd"
 chmod 0700 "$ROOTFS_DIR/etc/ssh"
 
-# Multi-call TUI/CLI symlinks handled by /bin/sh
-ln -sf sh "$ROOTFS_DIR/bin/nano"
-ln -sf sh "$ROOTFS_DIR/bin/edit"
-ln -sf sh "$ROOTFS_DIR/bin/mc"
-ln -sf sh "$ROOTFS_DIR/bin/top"
-ln -sf sh "$ROOTFS_DIR/bin/htop"
+# Multi-call applets handled by /bin/sh (list mirrors APPLETS in moorust-sh)
+for applet in '[' basename cat chmod chown clear cp cut date df dirname dmesg \
+    du echo edit env false find free grep halt head htop id insmod kill \
+    killall less ln ls lsmod mc mkdir more mount mv nano poweroff printf ps \
+    pwd readlink realpath reboot rm rmdir rmmod sed seq sha256sum sleep sort \
+    stat sync tail tee test top touch tr true umount uname uniq uptime wc \
+    which whoami xargs yes; do
+    ln -sf sh "$ROOTFS_DIR/bin/$applet"
+done
 
 # Multi-call networking symlinks handled by /bin/netctl
 for applet in ping dns nslookup http telnet nc wget traceroute hostname \
@@ -78,7 +82,7 @@ fi
 echo "[build] Packing $OUTPUT..."
 (
     cd "$ROOTFS_DIR"
-    find . -print0 | cpio --null -ov --format=newc 2>/dev/null | gzip -9 > "$OUTPUT"
+    find . -print0 | cpio --null -o --format=newc -R 0:0 2>/dev/null | gzip -9 > "$OUTPUT"
 )
 
 echo "[build] Done: $OUTPUT ($(du -h "$OUTPUT" | cut -f1))"

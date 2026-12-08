@@ -1,227 +1,149 @@
+mod applets;
 mod cmds;
 mod line_edit;
 mod mc;
 mod nano;
+mod pager;
+mod regex;
+mod shell;
 mod term;
 mod top;
+mod ui;
 
 use std::env;
-use std::io::{self, Write};
+use std::fs;
+use std::io::{self, Read, Write};
 use std::path::Path;
-use std::process::{self, Command};
-
-use rustix::system::{reboot, uname, RebootCommand};
+use std::process;
 
 use line_edit::{read_command_line, ReadOutcome};
+use shell::{ParseErr, Shell};
 
-fn run_external(cmd: &str, args: &[&str]) -> i32 {
-    let candidate = if cmd.contains('/') {
-        cmd.to_string()
-    } else {
-        let bin_path = format!("/bin/{}", cmd);
-        if Path::new(&bin_path).exists() {
-            bin_path
-        } else {
-            cmd.to_string()
-        }
-    };
-
-    match Command::new(&candidate).args(args).status() {
-        Ok(status) => status.code().unwrap_or(1),
-        Err(e) => {
-            eprintln!("sh: {}: {}", cmd, e);
-            127
-        }
+pub fn print_help() {
+    println!("MooRust shell — POSIX-style: | > >> < 2>&1 && || ; & $VAR $(cmd) $((1+2)) globs");
+    println!("               if / for / while / case / functions / aliases / scripts");
+    println!();
+    println!("Built-ins: {}", shell::stateful_builtins().join(" "));
+    println!();
+    println!("Commands:");
+    for row in applets::APPLETS.chunks(10) {
+        println!("  {}", row.join(" "));
     }
+    println!();
+    println!("Network:  ifconfig ip route netstat ss arp ping traceroute nslookup wget");
+    println!("          telnet nc ssh ssh-keygen  (see `netctl help`)");
 }
 
-fn eval_line(line: &str) -> Option<i32> {
-    let parts: Vec<&str> = line.split_whitespace().collect();
-    if parts.is_empty() {
-        return None;
+fn interactive(sh: &mut Shell) -> i32 {
+    shell::catch_sigint();
+    sh.init_login();
+    let mut pending = String::new();
+    while sh.exit_requested().is_none() {
+        sh.reap_jobs();
+        // The hostname may have changed since the shell started.
+        let host = rustix::system::uname().nodename().to_string_lossy().into_owned();
+        sh.set_var("HOSTNAME", host);
+        let prompt = sh.prompt(!pending.is_empty());
+        let mut history = std::mem::take(&mut sh.history);
+        let outcome = read_command_line(&prompt, &mut history);
+        sh.history = history;
+        match outcome {
+            ReadOutcome::Eof => break,
+            ReadOutcome::Interrupted => {
+                pending.clear();
+                sh.status = 130;
+            }
+            ReadOutcome::Line(line) => {
+                pending.push_str(line.trim_end_matches('\n'));
+                pending.push('\n');
+                if matches!(sh.parse(&pending), Err(ParseErr::Incomplete)) {
+                    continue;
+                }
+                sh.clear_interrupt();
+                sh.run_str(&std::mem::take(&mut pending));
+                sh.clear_interrupt();
+                let _ = io::stdout().flush();
+            }
+        }
     }
-    let cmd = parts[0];
-    let args = &parts[1..];
+    sh.exit_requested().unwrap_or(sh.status)
+}
 
-    match cmd {
-        "help" => {
-            println!("MooRust OS v0.4.0 — Pure-Rust CLI & TUI Suite");
-            println!("Core CLI:");
-            println!("  ls [-la] [dir]   cat <file>       mkdir [-p] <dir>  touch <file>");
-            println!("  cp [-r] <s> <d>  mv <src> <dst>   rm [-rf] <path>   grep [-in] <pat> <f>");
-            println!("  df, mounts       ps, free, uptime dmesg [-n N]      uname, pwd, cd, clear");
-            println!("TUI Apps:");
-            println!("  nano [file]      Full-screen text editor (^S save, ^X exit)");
-            println!("  mc [dir]         Dual-pane file manager (Tab switch, F3 view, F4 edit)");
-            println!("  top / htop       Live CPU, RAM, network & process monitor");
-            println!("Networking:");
-            println!("  ping [-c N] <h>  dns <domain>     http <url>        netctl <dhcp|addr|route>");
-            println!("  telnet <h> [p]   nc [-z] <h> <p>  ssh [-p P] [user@]host [cmd]");
-            println!("Session / Power:");
-            println!("  exit, reboot, poweroff");
-            None
+fn shell_main(args: &[String]) -> i32 {
+    let mut i = 0;
+    let mut command = false;
+    let mut flags = Vec::new();
+    while let Some(a) = args.get(i).filter(|a| a.len() > 1 && a.starts_with('-')) {
+        i += 1;
+        match a.as_str() {
+            "--" => break,
+            "-c" => command = true,
+            "-l" | "-i" | "--login" => {}
+            other => flags.push(other.to_string()),
         }
-        "uname" => {
-            let info = uname();
-            println!(
-                "{} {} {} {}",
-                info.sysname().to_string_lossy(),
-                info.nodename().to_string_lossy(),
-                info.release().to_string_lossy(),
-                info.machine().to_string_lossy()
-            );
-            None
-        }
-        "ls" => {
-            cmds::cmd_ls(args);
-            None
-        }
-        "cat" => {
-            cmds::cmd_cat(args);
-            None
-        }
-        "mkdir" => {
-            cmds::cmd_mkdir(args);
-            None
-        }
-        "touch" => {
-            cmds::cmd_touch(args);
-            None
-        }
-        "rm" => {
-            cmds::cmd_rm(args);
-            None
-        }
-        "cp" => {
-            cmds::cmd_cp(args);
-            None
-        }
-        "mv" => {
-            cmds::cmd_mv(args);
-            None
-        }
-        "grep" => {
-            cmds::cmd_grep(args);
-            None
-        }
-        "df" => {
-            cmds::cmd_df();
-            None
-        }
-        "dmesg" => {
-            cmds::cmd_dmesg(args);
-            None
-        }
-        "mounts" => {
-            cmds::cmd_cat(&["/proc/mounts"]);
-            None
-        }
-        "ps" => {
-            cmds::cmd_ps();
-            None
-        }
-        "free" => {
-            cmds::cmd_free();
-            None
-        }
-        "uptime" => {
-            cmds::cmd_uptime();
-            None
-        }
-        "clear" => {
-            print!("\x1b[2J\x1b[H");
-            let _ = io::stdout().flush();
-            None
-        }
-        "nano" | "edit" => {
-            nano::run_nano(args.first().copied());
-            None
-        }
-        "mc" => {
-            mc::run_mc(args.first().copied());
-            None
-        }
-        "top" | "htop" => {
-            top::run_top();
-            None
-        }
-        "pwd" => {
-            match env::current_dir() {
-                Ok(p) => println!("{}", p.display()),
-                Err(e) => eprintln!("pwd: {}", e),
-            }
-            None
-        }
-        "cd" => {
-            let target = args.first().copied().unwrap_or("/");
-            if let Err(e) = env::set_current_dir(target) {
-                eprintln!("cd: {}: {}", target, e);
-            }
-            None
-        }
-        "echo" => {
-            println!("{}", args.join(" "));
-            None
-        }
-        "exit" => Some(0),
-        "reboot" => {
-            rustix::fs::sync();
-            let _ = reboot(RebootCommand::Restart);
-            Some(0)
-        }
-        "poweroff" | "halt" => {
-            rustix::fs::sync();
-            let _ = reboot(RebootCommand::PowerOff);
-            Some(0)
-        }
-        _ => {
-            run_external(cmd, args);
-            None
+        if command {
+            break;
         }
     }
+    let rest = &args[i..];
+    let source = if command {
+        let Some((cmd, params)) = rest.split_first() else {
+            eprintln!("sh: -c: option requires an argument");
+            return 2;
+        };
+        Some((cmd.clone(), params.first().cloned(), params.iter().skip(1).cloned().collect()))
+    } else if let Some((file, params)) = rest.split_first() {
+        match fs::read_to_string(file) {
+            Ok(text) => Some((text, Some(file.clone()), params.to_vec())),
+            Err(e) => {
+                eprintln!("sh: {}: {}", file, e);
+                return 127;
+            }
+        }
+    } else if !term::is_tty_stdin() {
+        let mut text = String::new();
+        if io::stdin().read_to_string(&mut text).is_err() {
+            return 1;
+        }
+        Some((text, None, Vec::new()))
+    } else {
+        None
+    };
+
+    let mut sh = Shell::new(source.is_none());
+    for f in flags {
+        sh.run_str(&format!("set {}", f));
+    }
+    let status = match source {
+        Some((text, argv0, params)) => {
+            if let Some(a) = argv0 {
+                sh.argv0 = a;
+            }
+            sh.positional = params;
+            let st = sh.run_str(&text);
+            sh.exit_requested().unwrap_or(st)
+        }
+        None => interactive(&mut sh),
+    };
+    sh.run_exit_trap();
+    status
 }
 
 fn main() {
-    let raw_args: Vec<String> = env::args().collect();
-    let prog = raw_args
-        .first()
-        .and_then(|p| Path::new(p).file_name())
+    // Rust ignores SIGPIPE by default; shell tools must die quietly in `cmd | head`.
+    // SAFETY: restoring the default disposition at startup.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+    let mut args = env::args_os().map(|a| a.to_string_lossy().into_owned());
+    let argv0 = args.next().unwrap_or_default();
+    let args: Vec<String> = args.collect();
+    let name = Path::new(&argv0)
+        .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("sh");
-    let args: Vec<String> = raw_args.iter().skip(1).cloned().collect();
 
-    // Multi-call TUI dispatch (/bin/nano, /bin/edit, /bin/mc, /bin/top, /bin/htop)
-    match prog {
-        "nano" | "edit" => process::exit(nano::run_nano(args.first().map(String::as_str))),
-        "mc" => process::exit(mc::run_mc(args.first().map(String::as_str))),
-        "top" | "htop" => process::exit(top::run_top()),
-        _ => {}
-    }
-
-    if args.first().map(String::as_str) == Some("-c") {
-        let cmdline = args[1..].join(" ");
-        for part in cmdline.split(';') {
-            if let Some(code) = eval_line(part.trim()) {
-                process::exit(code);
-            }
-        }
-        process::exit(0);
-    }
-
-    let mut history: Vec<String> = Vec::new();
-    loop {
-        let cwd = env::current_dir()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| "/".to_string());
-        let prompt = format!("moorust:{}# ", cwd);
-
-        match read_command_line(&prompt, &mut history) {
-            ReadOutcome::Eof => break,
-            ReadOutcome::Line(line) => {
-                if let Some(code) = eval_line(line.trim()) {
-                    process::exit(code);
-                }
-            }
-        }
-    }
+    let status = applets::run(name, &args).unwrap_or_else(|| shell_main(&args));
+    let _ = io::stdout().flush();
+    process::exit(status);
 }

@@ -1,4 +1,5 @@
 use std::fs;
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command};
 use std::thread;
 use std::time::Duration;
@@ -89,7 +90,7 @@ fn print_banner() {
     println!("================================================");
     println!("  MooRust OS v0.4.0 (Pure Rust Userspace)");
     println!("  Kernel : Linux {} ({})", release, machine);
-    println!("  Apps   : sh, nano, mc, top, ping, telnet, ssh");
+    println!("  Apps   : sh, nano, mc, top, ifconfig, ip, ssh");
     println!("================================================");
     println!("Type 'help' for commands. SSH: pubkey or root / moorust");
     println!();
@@ -134,13 +135,49 @@ fn spawn_service(path: &str) -> Option<Child> {
     }
 }
 
+/// The serial console cannot be a controlling terminal, so Ctrl+C would never arrive.
+/// Run the shell on the real tty behind it, in its own session.
+fn spawn_console_shell() -> Option<Child> {
+    let active = fs::read_to_string("/sys/class/tty/console/active").unwrap_or_default();
+    let tty = active.split_whitespace().last().and_then(|name| {
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(format!("/dev/{}", name))
+            .ok()
+    });
+    let Some(tty) = tty else {
+        return spawn_service("/bin/sh");
+    };
+    let (Ok(input), Ok(output)) = (tty.try_clone(), tty.try_clone()) else {
+        return spawn_service("/bin/sh");
+    };
+    let mut cmd = Command::new("/bin/sh");
+    cmd.env("PATH", "/bin")
+        .env("HOME", "/root")
+        .stdin(input)
+        .stdout(output)
+        .stderr(tty);
+    // SAFETY: only async-signal-safe syscalls run between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            rustix::process::setsid()?;
+            rustix::process::ioctl_tiocsctty(rustix::stdio::stdin())?;
+            Ok(())
+        });
+    }
+    cmd.spawn()
+        .map_err(|e| eprintln!("[init] failed to spawn console shell: {}", e))
+        .ok()
+}
+
 fn reap_zombies() {
     while let Ok(Some(_)) = waitpid(None::<Pid>, WaitOptions::NOHANG) {}
 }
 
 fn supervise_forever() -> ! {
     let mut sshd: Option<Child> = spawn_service("/bin/sshd");
-    let mut shell: Option<Child> = spawn_service("/bin/sh");
+    let mut shell: Option<Child> = spawn_console_shell();
 
     loop {
         if let Some(child) = sshd.as_mut() {
@@ -162,7 +199,7 @@ fn supervise_forever() -> ! {
             sshd = spawn_service("/bin/sshd");
         }
         if shell.is_none() {
-            shell = spawn_service("/bin/sh");
+            shell = spawn_console_shell();
         }
 
         thread::sleep(Duration::from_millis(100));
@@ -172,6 +209,7 @@ fn supervise_forever() -> ! {
 fn main() {
     mount_filesystems();
     let _ = sethostname(b"moorust");
+    let _ = fs::create_dir_all("/root");
     load_kernel_modules();
     init_network();
     print_banner();

@@ -250,7 +250,11 @@ fn spawn_router() -> Option<Child> {
 }
 
 fn supervise_forever() -> ! {
-    // The firewall must be in place before sshd starts listening.
+    // Firewalls must be in place before anything starts listening.
+    match Command::new("/bin/netctl").args(["firewall", "apply"]).status() {
+        Ok(s) if s.success() => {}
+        _ => eprintln!("[init] WARNING: the firewall is not active"),
+    }
     if fs::metadata(ROUTER_CONF).is_ok() {
         match Command::new("/bin/netctl").args(["router", "firewall"]).status() {
             Ok(s) if s.success() => {}
@@ -259,6 +263,7 @@ fn supervise_forever() -> ! {
     }
     let mut router: Option<Child> = None;
     let mut services: Option<Child> = None;
+    let mut confirming = false;
     let mut sshd: Option<Child> = spawn_service("/bin/sshd");
     let mut shell: Option<Child> = spawn_console_shell();
 
@@ -288,6 +293,13 @@ fn supervise_forever() -> ! {
 
         if services.is_none() {
             services = spawn_service("/bin/svcd");
+        }
+        // Keep or give up a freshly installed update (does nothing otherwise).
+        if !confirming {
+            confirming = true;
+            if let Err(e) = Command::new("/bin/moorust").arg("confirm").env("PATH", "/bin").spawn() {
+                eprintln!("[init] failed to run /bin/moorust: {}", e);
+            }
         }
         if router.is_none() && fs::metadata(ROUTER_CONF).is_ok() {
             router = spawn_router();

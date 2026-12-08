@@ -28,7 +28,9 @@ v0.7.0 Complete: server features (`service`, `box`, logs, SNTP, console login, k
   - `moorust-sshd` (`/bin/sshd` + symlinks `/bin/ssh`, `/bin/ssh-keygen`, `passwd`, `login`)
   - `moorust-svc` (`/bin/svc` + symlinks `service`, `svcd`, `ntp`)
   - `moorust-box` (`/bin/box`, containers)
-- All 6 binaries are static-pie musl executables packed into `build/initramfs.cpio.gz` (about 7.6M with modules).
+  - `moorust-os` (`/bin/moorust`: `install`, `update`, `status`, `rollback`, `confirm`)
+- All 7 binaries are static-pie musl executables packed into `build/initramfs.cpio.gz` (about 8.4M with modules and installer files).
+- The update path must never brick a remote server: keep `init=/init panic=10`, the trial boot and `moorust confirm`, and run `python3 tests/qemu.py install` after touching them.
 - `scripts/fetch-kernel.sh` verifies the Alpine signature (`scripts/verify-apk.py`, key in `scripts/keys/`). Never skip that check.
 - Shell applets live in `crates/moorust-sh/src/applets/`; when adding one, also add its name to `APPLETS` and to the symlink loop in `scripts/build-initramfs.sh`.
 - `scripts/build-initramfs.sh` automatically bundles `$HOME/.ssh/*.pub` into `/etc/ssh/authorized_keys` for passwordless `ssh -p <SSH_PORT> root@127.0.0.1`. There is no default password; `passwd` inside the guest enables password login.

@@ -2,6 +2,7 @@ mod dhcp;
 mod dhcpd;
 mod dnsfwd;
 mod diag;
+mod firewall;
 mod ifconfig;
 mod ip;
 mod netconf;
@@ -99,6 +100,7 @@ fn run_plain(cmd: &str, args: &[String]) -> Option<Result<(), String>> {
         "telnet" => telnet::run_telnet_cli(args),
         "nc" => telnet::run_nc_cli(args),
         "ntp" | "ntpdate" => ntp::run_ntp(args),
+        "firewall" => firewall::run(args),
         "wget" => tools::run_wget(args),
         "traceroute" => tools::run_traceroute(args),
         "hostname" => tools::run_hostname(args),

@@ -3,11 +3,13 @@
 
 Usage: qemu.py [group ...]    (default: every group)
 """
+import atexit
 import hashlib
 import http.server
 import io
 import os
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -16,11 +18,17 @@ import tarfile
 import tempfile
 import threading
 import time
+import urllib.request
 
 from common import ANSI, ROOT, check, finish
 from vm import VM, free_port, initrd_with, user_nic
 
-WORK = tempfile.mkdtemp(prefix='moorust-qemu-')
+# On disk, not /tmp: that is often held in RAM, and an installed test disk takes gigabytes.
+os.makedirs(ROOT + '/build', exist_ok=True)
+WORK = tempfile.mkdtemp(prefix='qemu-test-', dir=ROOT + '/build')
+atexit.register(shutil.rmtree, WORK, ignore_errors=True)
+# `kill` and `timeout` must also clean up.
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
 
 
 def ssh_run(port, command, key=None, password=None, data=None):
@@ -482,7 +490,205 @@ def box():
         vm.kill()
 
 
-GROUPS = {'box': box, 'server': server, 'basic': basic, 'storage': storage, 'router': router, 'iso': iso}
+def http_get(port, path='/metrics'):
+    try:
+        with urllib.request.urlopen('http://127.0.0.1:%d%s' % (port, path), timeout=5) as r:
+            return r.read().decode()
+    except OSError as e:
+        return 'gagal: %s' % e
+
+
+def firewall():
+    """The server firewall, seen from outside the machine."""
+    key = WORK + '/fwid'
+    subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', key], check=True)
+    with open(key + '.pub', 'rb') as f:
+        initrd = initrd_with(WORK, {'etc/ssh/authorized_keys': f.read()})
+    ssh_port, web = free_port(), free_port()
+    nic = user_nic(ssh_port=ssh_port)
+    nic[1] += ',hostfwd=tcp:127.0.0.1:%d-:9100' % web
+    vm = VM(nics=nic, initrd=initrd)
+    try:
+        if not check('boots', vm.wait_boot(), vm.log):
+            return
+        time.sleep(2)
+        check('before: port 9100 is reachable', 'moorust_uptime' in http_get(web))
+        out = vm.run('firewall on')
+        check('firewall on', '22/tcp' in out, out)
+        check('other ports are blocked', http_get(web).startswith('gagal'))
+        r = ssh_run(ssh_port, 'echo masih', key=key)
+        check('SSH still works', r.stdout == 'masih\n', r.stderr)
+        out = vm.run('ping -c 1 10.0.2.2; wget -O - http://127.0.0.1:9100/health')
+        check('outgoing traffic and loopback work', ' 0% packet loss' in out and 'ok' in out, out)
+        out = vm.run('firewall allow 9100')
+        check('an allowed port opens', 'moorust_uptime' in http_get(web), out)
+        vm.run('firewall deny 9100')
+        check('deny closes it again', http_get(web).startswith('gagal'))
+        out = vm.run('firewall deny 22')
+        check('closing SSH needs --force', '--force' in out, out)
+        vm.run('firewall off')
+        check('off opens everything', 'moorust_uptime' in http_get(web))
+        vm.poweroff()
+    finally:
+        vm.kill()
+
+
+def bundle(name, initrd=None, kernel=None):
+    """An update bundle; pieces default to the current build."""
+    files = {
+        'vmlinuz': kernel if kernel is not None else open(ROOT + '/build/bzImage', 'rb').read(),
+        'initrd': initrd if initrd is not None else open(ROOT + '/build/initramfs.cpio.gz', 'rb').read(),
+    }
+    files['SHA256SUMS'] = ''.join('%s  %s\n' % (hashlib.sha256(v).hexdigest(), k)
+                                  for k, v in files.items()).encode()
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode='w') as tar:
+        for member, body in files.items():
+            info = tarfile.TarInfo(member)
+            info.size = len(body)
+            tar.addfile(info, io.BytesIO(body))
+    return out.getvalue()
+
+
+def modified_initrd(files):
+    directory = tempfile.mkdtemp(dir=WORK)
+    with open(initrd_with(directory, files), 'rb') as f:
+        return f.read()
+
+
+def booted(vm, timeout=240):
+    """Wait for the console shell of an installed system (its menu boots by itself)."""
+    out = vm.term.read(timeout, until=r'\[sshd\] listening', idle=3.0)
+    vm.log += ANSI.sub('', out)
+    return '[sshd] listening' in vm.log
+
+
+def install():
+    """Install from the ISO, boot the disk, update it, and survive bad updates."""
+    iso_image = ROOT + '/build/moorust-virt.iso'
+    if not os.path.exists(iso_image):
+        print('  FAIL  build/moorust-virt.iso is missing (run scripts/make-iso.sh)')
+        check('ISO present', False)
+        return
+    disk = WORK + '/installed.img'
+    with open(disk, 'wb') as f:
+        f.truncate(40 << 30)  # sparse: the data filesystem must grow from 64 MiB to this
+    drive = ['-drive', 'file=%s,format=raw,if=virtio' % disk]
+    key = WORK + '/osid'
+    subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', key], check=True)
+    public = open(key + '.pub').read().strip()
+
+    vm = VM(boot=['-cdrom', iso_image], extra=drive)
+    try:
+        if not check('live system boots from the ISO', serial_entry(vm), vm.term.screen()):
+            return
+        vm.run("mkdir -p /root/.ssh; echo '%s' > /root/.ssh/authorized_keys" % public)
+        out = vm.send('moorust install /dev/vda --serial\r', 30, r'to continue: ')
+        check('asks before erasing', 'ERASED' in out, out)
+        out = vm.send('tidak\r', 20)
+        check('anything else cancels', 'nothing was changed' in out, out)
+        out = vm.run('moorust install /dev/vda --serial --yes', 240)
+        if not check('installs', '[install] done' in out, out):
+            return
+        vm.poweroff()
+    finally:
+        vm.kill()
+
+    port = free_port()
+
+    def start(firmware=()):
+        return VM(boot=list(firmware), extra=drive, nics=user_nic(ssh_port=port), reboots=True)
+
+    def ssh(command, data=None):
+        return ssh_run(port, command, key=key, data=data)
+
+    def wait_ssh(wanted, command='moorust status', timeout=420):
+        end, last = time.time() + timeout, ''
+        while time.time() < end:
+            vm.log += ANSI.sub('', vm.term.read(5))  # keep draining the console
+            try:
+                last = ssh(command).stdout
+            except subprocess.TimeoutExpired:
+                continue
+            if wanted in last:
+                break
+        return last
+
+    if os.path.exists(OVMF):
+        vm = start(['-drive', 'if=pflash,format=raw,readonly=on,file=' + OVMF])
+        try:
+            check('installed disk boots with UEFI', booted(vm), vm.term.screen())
+            vm.poweroff()
+        finally:
+            vm.kill()
+
+    vm = start()
+    try:
+        if not check('installed disk boots with BIOS', booted(vm), vm.term.screen()):
+            return
+        out = vm.run('moorust status; firewall status; df -k /data | grep -o "[0-9]\\{8,\\}" | head -1')
+        check('slot a, firewall on', 'running slot : a' in out and '22/tcp' in out, out)
+        check('data filesystem fills the disk', int(out.split()[-1]) > 30_000_000, out)
+        r = ssh('echo data-penting > /data/f; cat /data/f')
+        check('SSH key was carried over', r.stdout == 'data-penting\n', r.stderr)
+
+        good = modified_initrd({'etc/moorust-release': b'versi-dua\n'})
+        r = ssh('moorust update - --reboot', bundle('good', good))
+        check('update is accepted', r.returncode == 0 and 'slot b' in r.stdout, r.stdout + r.stderr)
+        out = wait_ssh('default slot : b', 'cat /etc/moorust-release; moorust status')
+        check('new version runs and is confirmed',
+              'versi-dua' in out and 'running slot : b' in out and 'default slot : b' in out,
+              out + vm.log[-3500:])
+        if 'default slot : b' not in out:
+            return
+        check('data survived the update', ssh('cat /data/f').stdout == 'data-penting\n')
+
+        damaged = bytearray(bundle('x'))
+        damaged[len(damaged) // 2] ^= 1
+        r = ssh('moorust update -', bytes(damaged))
+        check('a damaged bundle is refused', r.returncode != 0 and 'damaged' in r.stderr, r.stderr)
+
+        def survives(label, data, evidence=None):
+            before = len(vm.log)
+            r = ssh('moorust update - --reboot', data)
+            if not check(label + ': accepted', r.returncode == 0, r.stderr):
+                return
+            seen = ''
+            end = time.time() + 420
+            while time.time() < end:
+                seen += ANSI.sub('', vm.term.read(10))
+                if 'running slot : b' in seen:
+                    break
+                if 'Booting' in seen or 'MooRust OS' in seen:
+                    try:
+                        status = ssh('uptime; moorust status; cat /etc/moorust-release').stdout
+                    except subprocess.TimeoutExpired:
+                        continue
+                    # Back on b after the bad slot a was tried.
+                    if 'running slot : b' in status and (evidence is None or evidence in seen):
+                        seen += status
+                        break
+            check(label + ': the old version is back',
+                  'running slot : b' in seen and 'versi-dua' in seen, seen[-3000:])
+            if evidence:
+                check(label + ': the bad version really was tried', evidence in seen, seen[-3000:])
+
+        survives('unloadable kernel', bundle('k', kernel=os.urandom(1 << 20)), 'invalid magic')
+        survives('init cannot start', bundle('i', modified_initrd({'init': b'bukan program\n'})),
+                 'Kernel panic')
+        # No network tool means no address: the system runs but cannot be reached.
+        survives('boots but has no network',
+                 bundle('n', modified_initrd({'bin/netctl': b'#!/bin/sh\nexit 1\n'})),
+                 'not reachable')
+        r = ssh('moorust status')
+        check('still on the good version', 'default slot : b' in r.stdout, r.stdout)
+        ssh('poweroff')
+        vm.term.exited(60)
+    finally:
+        vm.kill()
+
+
+GROUPS = {'firewall': firewall, 'install': install, 'box': box, 'server': server, 'basic': basic, 'storage': storage, 'router': router, 'iso': iso}
 
 if __name__ == '__main__':
     try:

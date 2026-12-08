@@ -82,6 +82,44 @@ service add web -- box run --memory 256M --cpus 2 --pids 100 web nginx -g 'daemo
 
 ---
 
+## Install to a disk, update, roll back
+
+Boot the ISO, then:
+
+```bash
+moorust install /dev/sda          # ERASES the disk; asks you to type its name
+reboot                            # remove the ISO or USB stick
+```
+
+The disk gets a bootloader for BIOS and UEFI, two system slots and a data partition (`/data`, logs, settings). SSH keys, network settings and services of the running system are copied over, and the **firewall is on (SSH only)**. Add `--serial` for a headless machine with a serial console.
+
+Update from your own machine:
+
+```bash
+./scripts/make-update.sh          # or KERNEL_FLAVOR=lts ./scripts/make-update.sh
+ssh root@server moorust update - --reboot < build/moorust-virt.update.tar
+```
+
+The new version goes into the unused slot and is tried **once**. It becomes the default only after SSH and the network have worked for a few seconds; otherwise the machine returns to the previous version by itself (unloadable kernel, panic, or unreachable after 3 minutes). `moorust status` shows the slots and `moorust rollback` switches back by hand.
+
+Limits: a system that freezes completely before `/init` runs still needs a power cycle (no hardware watchdog). Secure Boot must be off. The bootloader itself is not updated by `moorust update`. Tested in QEMU only.
+
+---
+
+## Firewall
+
+On an installed server the firewall is on. Elsewhere, turn it on with `firewall on`; SSH stays open.
+
+```bash
+firewall allow 80          # also 53/udp
+firewall deny 80
+firewall status            # and: firewall off
+```
+
+It filters incoming traffic only. Note that `svcd` serves `/metrics` on port 9100 without authentication: keep that port closed unless your monitoring needs it.
+
+---
+
 ## Router
 
 With two network ports MooRust is a small NAT router with DHCP and DNS for the LAN, written in Rust (nftables rules are sent over netlink; no `nft`, `iptables` or `dnsmasq`).

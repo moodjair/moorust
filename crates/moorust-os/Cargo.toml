@@ -1,0 +1,17 @@
+[package]
+name = "moorust-os"
+version = "0.1.0"
+edition = "2021"
+description = "Install MooRust to disk and update it with rollback"
+
+[[bin]]
+name = "moorust"
+path = "src/main.rs"
+
+[dependencies]
+crc32fast = "1"
+fatfs = { version = "0.3", default-features = false, features = ["std", "alloc"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+libc = "0.2"
+sha2 = "0.10"
+tar = { version = "0.4", default-features = false }

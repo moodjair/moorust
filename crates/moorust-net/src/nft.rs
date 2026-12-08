@@ -69,6 +69,7 @@ pub struct PortForward {
 
 const NAT_TABLE: &str = "moorust_nat";
 const FILTER_TABLE: &str = "moorust_filter";
+const HOST_TABLE: &str = "moorust_host";
 
 fn attr(kind: u16, data: &[u8]) -> Vec<u8> {
     let len = 4 + data.len();
@@ -421,6 +422,37 @@ pub fn apply_router(
             );
         }
     })
+}
+
+/// Server firewall: drop incoming packets except replies, loopback, ICMP, the DHCP client
+/// and the listed ports. A drop here wins over an accept in the router's own table.
+pub fn apply_host(ports: &[(Proto, u16)], trusted_interface: Option<&str>) -> io::Result<()> {
+    Batch::send(|b| {
+        let (f, t) = (FAMILY_INET, HOST_TABLE);
+        b.table(f, t);
+        b.chain(f, t, "input", "filter", HOOK_INPUT, 10, ACCEPT);
+        let accept = vec![verdict(ACCEPT)];
+        for name in std::iter::once("lo").chain(trusted_interface) {
+            b.rule(f, t, "input", rule(&[&interface(META_IIFNAME, name, true), &accept]));
+        }
+        b.rule(f, t, "input", rule(&[&established(), &accept]));
+        b.rule(f, t, "input", rule(&[&protocol(1), &accept]));
+        b.rule(f, t, "input", rule(&[&protocol(58), &accept]));
+        b.rule(f, t, "input", rule(&[&protocol(17), &destination_port(68), &accept]));
+        for (proto, port) in ports {
+            b.rule(
+                f,
+                t,
+                "input",
+                rule(&[&protocol(proto.number()), &destination_port(*port), &accept]),
+            );
+        }
+        b.rule(f, t, "input", vec![verdict(DROP)]);
+    })
+}
+
+pub fn remove_host() -> io::Result<()> {
+    Batch::send(|b| b.reset_table(FAMILY_INET, HOST_TABLE))
 }
 
 pub fn remove_router() -> io::Result<()> {

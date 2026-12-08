@@ -40,9 +40,10 @@ cp "$BIN_DIR/netctl" "$ROOTFS_DIR/bin/netctl"
 cp "$BIN_DIR/sshd" "$ROOTFS_DIR/bin/sshd"
 cp "$BIN_DIR/svc" "$ROOTFS_DIR/bin/svc"
 cp "$BIN_DIR/box" "$ROOTFS_DIR/bin/box"
+cp "$BIN_DIR/moorust" "$ROOTFS_DIR/bin/moorust"
 
 chmod 0755 "$ROOTFS_DIR/init" "$ROOTFS_DIR/bin/sh" "$ROOTFS_DIR/bin/netctl" "$ROOTFS_DIR/bin/sshd" "$ROOTFS_DIR/bin/svc" \
-    "$ROOTFS_DIR/bin/box"
+    "$ROOTFS_DIR/bin/box" "$ROOTFS_DIR/bin/moorust"
 chmod 0700 "$ROOTFS_DIR/etc/ssh"
 
 # Multi-call applets handled by /bin/sh (list mirrors APPLETS in moorust-sh)
@@ -57,7 +58,7 @@ done
 
 # Multi-call networking symlinks handled by /bin/netctl
 for applet in ping dns nslookup http telnet nc wget traceroute hostname \
-    ifconfig ip route arp netstat ss ifup ifdown dhclient ntpdate router; do
+    ifconfig ip route arp netstat ss ifup ifdown dhclient ntpdate router firewall; do
     ln -sf netctl "$ROOTFS_DIR/bin/$applet"
 done
 
@@ -67,6 +68,26 @@ for applet in service svcd ntp; do
 done
 
 cp "$ROOT_DIR/scripts/sysctl.conf" "$ROOTFS_DIR/etc/sysctl.conf"
+
+# Installer support: bootloader images and an empty data filesystem (needs GRUB and
+# e2fsprogs on the build host).
+PATH="$PATH:/usr/sbin:/sbin"
+if command -v grub-mkimage >/dev/null 2>&1 && [ -f /usr/lib/grub/i386-pc/boot.img ] &&
+    [ -d /usr/lib/grub/x86_64-efi ] && command -v mkfs.ext4 >/dev/null 2>&1; then
+    LIB="$ROOTFS_DIR/usr/lib/moorust"
+    mkdir -p "$LIB"
+    GRUB_MODULES="part_gpt fat normal linux serial terminal loadenv test echo configfile all_video"
+    cp /usr/lib/grub/i386-pc/boot.img "$LIB/boot.img"
+    grub-mkimage -O i386-pc -p '(,gpt2)/grub' -o "$LIB/core.img" biosdisk $GRUB_MODULES
+    grub-mkimage -O x86_64-efi -p /grub -o "$LIB/BOOTX64.EFI" $GRUB_MODULES
+    EMPTY="$(mktemp)"
+    truncate -s 64M "$EMPTY"
+    mkfs.ext4 -q -F -b 4096 -O 64bit,metadata_csum -L MOOPERSIST "$EMPTY"
+    gzip -9 -c "$EMPTY" > "$LIB/data.ext4.gz"
+    rm -f "$EMPTY"
+else
+    echo "[build] Note: GRUB or e2fsprogs missing, 'moorust install' will not work in this image"
+fi
 
 # Optional boot-time network configuration
 if [ -n "${NETWORK_CONF:-}" ]; then

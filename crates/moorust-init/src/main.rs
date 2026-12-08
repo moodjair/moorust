@@ -92,7 +92,7 @@ fn print_banner() {
     println!("  Kernel : Linux {} ({})", release, machine);
     println!("  Apps   : sh, nano, mc, top, ifconfig, ip, ssh");
     println!("================================================");
-    println!("Type 'help' for commands. SSH: pubkey or root / moorust");
+    println!("Type 'help' for commands. SSH: root with a key, or run 'passwd' to allow a password.");
     println!();
 }
 

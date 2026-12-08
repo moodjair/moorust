@@ -62,6 +62,7 @@ fi
 # Multi-call SSH client & keygen symlinks handled by /bin/sshd
 ln -sf sshd "$ROOTFS_DIR/bin/ssh"
 ln -sf sshd "$ROOTFS_DIR/bin/ssh-keygen"
+ln -sf sshd "$ROOTFS_DIR/bin/passwd"
 
 # Optional extra tools: EXTRA_BIN=dir copies static x86_64 binaries into /bin
 if [ -n "${EXTRA_BIN:-}" ]; then

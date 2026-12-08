@@ -1,3 +1,4 @@
+mod password;
 mod ssh_client;
 
 use std::collections::HashMap;
@@ -22,13 +23,14 @@ use rustix::termios::{tcsetwinsize, Winsize};
 use tokio::sync::mpsc;
 
 const HOST_KEY_PATH: &str = "/etc/ssh/ssh_host_ed25519_key";
-const AUTHORIZED_KEYS_PATH: &str = "/etc/ssh/authorized_keys";
-const DEFAULT_PASSWORD: &str = "moorust";
+const AUTHORIZED_KEYS: [&str; 2] = ["/etc/ssh/authorized_keys", "/root/.ssh/authorized_keys"];
 
 fn load_authorized_keys() -> Vec<PublicKey> {
-    let Ok(contents) = fs::read_to_string(AUTHORIZED_KEYS_PATH) else {
-        return Vec::new();
-    };
+    let contents: String = AUTHORIZED_KEYS
+        .iter()
+        .filter_map(|p| fs::read_to_string(p).ok())
+        .map(|s| s + "\n")
+        .collect();
     contents
         .lines()
         .map(str::trim)
@@ -55,7 +57,9 @@ fn load_or_generate_host_key() -> PrivateKey {
         let _ = fs::create_dir_all(parent);
     }
     if let Ok(pem) = key.to_openssh(russh::keys::ssh_key::LineEnding::LF) {
-        let _ = fs::write(HOST_KEY_PATH, pem.as_bytes());
+        if let Err(e) = password::write_private(HOST_KEY_PATH, pem.as_bytes()) {
+            eprintln!("[sshd] cannot save host key: {}", e);
+        }
     }
     key
 }
@@ -225,7 +229,7 @@ impl russh::server::Handler for SshHandler {
         user: &str,
         password: &str,
     ) -> Result<Auth, Self::Error> {
-        if user == "root" && password == DEFAULT_PASSWORD {
+        if user == "root" && password::verify(password).await {
             Ok(Auth::Accept)
         } else {
             Ok(Auth::Reject {
@@ -376,6 +380,7 @@ async fn main() {
     match prog {
         "ssh" => std::process::exit(ssh_client::run_ssh_client(&args).await),
         "ssh-keygen" => std::process::exit(ssh_client::run_ssh_keygen(&args)),
+        "passwd" => std::process::exit(password::run_passwd(&args)),
         _ => {}
     }
 
@@ -390,8 +395,9 @@ async fn main() {
 
     let key_count = load_authorized_keys().len();
     println!(
-        "[sshd] listening on 0.0.0.0:22 (user=root, authorized_keys={}, pass={})",
-        key_count, DEFAULT_PASSWORD
+        "[sshd] listening on 0.0.0.0:22 (user=root, authorized_keys={}, password login {})",
+        key_count,
+        if password::is_set() { "on" } else { "off" }
     );
     let mut server = SshServer;
     if let Err(e) = server.run_on_address(config, ("0.0.0.0", 22)).await {

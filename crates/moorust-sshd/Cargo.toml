@@ -9,6 +9,7 @@ name = "sshd"
 path = "src/main.rs"
 
 [dependencies]
+argon2 = { version = "0.5", features = ["std"] }
 rand = "0.10"
 russh = { package = "nordisk-russh", version = "0.65", default-features = false }
 rustix = { version = "0.38", features = ["fs", "process", "pty", "termios", "stdio"] }

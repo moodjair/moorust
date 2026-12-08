@@ -26,7 +26,7 @@ v0.5.0 Complete (POSIX-style shell + coreutils applets, Linux-style net tools, n
   - `moorust-sshd` (`/bin/sshd` + symlinks `/bin/ssh`, `/bin/ssh-keygen`)
 - All 4 binaries are static-pie musl executables packed into `build/initramfs.cpio.gz` (about 2.3M).
 - Shell applets live in `crates/moorust-sh/src/applets/`; when adding one, also add its name to `APPLETS` and to the symlink loop in `scripts/build-initramfs.sh`.
-- `scripts/build-initramfs.sh` automatically bundles `$HOME/.ssh/*.pub` into `/etc/ssh/authorized_keys` for passwordless `ssh -p <SSH_PORT> root@127.0.0.1` (password fallback: `moorust`).
+- `scripts/build-initramfs.sh` automatically bundles `$HOME/.ssh/*.pub` into `/etc/ssh/authorized_keys` for passwordless `ssh -p <SSH_PORT> root@127.0.0.1`. There is no default password; `passwd` inside the guest enables password login.
 
 ## Commands
 ```bash

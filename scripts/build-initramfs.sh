@@ -39,8 +39,10 @@ cp "$BIN_DIR/sh" "$ROOTFS_DIR/bin/sh"
 cp "$BIN_DIR/netctl" "$ROOTFS_DIR/bin/netctl"
 cp "$BIN_DIR/sshd" "$ROOTFS_DIR/bin/sshd"
 cp "$BIN_DIR/svc" "$ROOTFS_DIR/bin/svc"
+cp "$BIN_DIR/box" "$ROOTFS_DIR/bin/box"
 
-chmod 0755 "$ROOTFS_DIR/init" "$ROOTFS_DIR/bin/sh" "$ROOTFS_DIR/bin/netctl" "$ROOTFS_DIR/bin/sshd" "$ROOTFS_DIR/bin/svc"
+chmod 0755 "$ROOTFS_DIR/init" "$ROOTFS_DIR/bin/sh" "$ROOTFS_DIR/bin/netctl" "$ROOTFS_DIR/bin/sshd" "$ROOTFS_DIR/bin/svc" \
+    "$ROOTFS_DIR/bin/box"
 chmod 0700 "$ROOTFS_DIR/etc/ssh"
 
 # Multi-call applets handled by /bin/sh (list mirrors APPLETS in moorust-sh)
@@ -63,6 +65,8 @@ done
 for applet in service svcd ntp; do
     ln -sf svc "$ROOTFS_DIR/bin/$applet"
 done
+
+cp "$ROOT_DIR/scripts/sysctl.conf" "$ROOTFS_DIR/etc/sysctl.conf"
 
 # Optional boot-time network configuration
 if [ -n "${NETWORK_CONF:-}" ]; then

@@ -3,13 +3,16 @@
 
 Usage: qemu.py [group ...]    (default: every group)
 """
+import hashlib
 import http.server
+import io
 import os
 import shutil
 import socket
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -20,7 +23,7 @@ from vm import VM, free_port, initrd_with, user_nic
 WORK = tempfile.mkdtemp(prefix='moorust-qemu-')
 
 
-def ssh_run(port, command, key=None, password=None):
+def ssh_run(port, command, key=None, password=None, data=None):
     args = ['ssh', '-p', str(port), '-o', 'StrictHostKeyChecking=no',
             '-o', 'UserKnownHostsFile=/dev/null', '-o', 'LogLevel=ERROR', '-o', 'ConnectTimeout=20',
             '-F', '/dev/null', '-o', 'IdentityAgent=none', '-o', 'NumberOfPasswordPrompts=1']
@@ -34,8 +37,12 @@ def ssh_run(port, command, key=None, password=None):
         os.chmod(askpass, 0o700)
         env.update(SSH_ASKPASS=askpass, SSH_ASKPASS_REQUIRE='force', MOO_PASSWORD=password)
         args += ['-o', 'PubkeyAuthentication=no']
-    return subprocess.run(args + ['root@127.0.0.1', command], env=env, capture_output=True,
-                          text=True, timeout=90, stdin=subprocess.DEVNULL)
+    feed = {'stdin': subprocess.DEVNULL} if data is None else {'input': data}
+    r = subprocess.run(args + ['root@127.0.0.1', command], env=env, capture_output=True,
+                       timeout=90, **feed)
+    r.stdout = r.stdout.decode(errors='replace')
+    r.stderr = r.stderr.decode(errors='replace')
+    return r
 
 
 def basic():
@@ -114,7 +121,7 @@ def storage():
     try:
         if not check('boots with a disk', vm.wait_boot(), vm.log):
             return
-        check('disk is detected', 'keeps /etc and /root' in vm.log, vm.log)
+        check('disk is detected', 'keeps /etc, /root, /data and /var/log' in vm.log, vm.log)
         out = vm.run('cat /proc/mounts')
         check('overlays on /etc and /root', 'overlay /etc ' in out and 'overlay /root ' in out, out)
         vm.run('echo catatan-tetap > /root/note; echo buang > /root/gone; echo kotak-saya > /etc/hostname')
@@ -398,7 +405,84 @@ def server():
         vm.kill()
 
 
-GROUPS = {'server': server, 'basic': basic, 'storage': storage, 'router': router, 'iso': iso}
+def container_rootfs():
+    """A small root filesystem made of our own static shell."""
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode='w:gz') as tar:
+        tar.add(ROOT + '/target/x86_64-unknown-linux-musl/release/sh', 'bin/sh')
+        tar.add(ROOT + '/target/x86_64-unknown-linux-musl/release/netctl', 'bin/netctl')
+        names = [(n, 'sh') for n in ('ls', 'cat', 'ps', 'echo', 'sleep', 'mount', 'kill', 'grep')]
+        for name, target in names + [('hostname', 'netctl')]:
+            link = tarfile.TarInfo('bin/' + name)
+            link.type, link.linkname = tarfile.SYMTYPE, target
+            tar.addfile(link)
+        trap = tarfile.TarInfo('trap')
+        trap.type, trap.linkname = tarfile.SYMTYPE, '/etc'
+        tar.addfile(trap)
+    return out.getvalue()
+
+
+def box():
+    """Containers, boot tuning and streaming over SSH."""
+    disk = WORK + '/box.img'
+    subprocess.run([ROOT + '/scripts/make-disk.sh', disk, '256M'], check=True, capture_output=True)
+    key = WORK + '/boxid'
+    subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', key], check=True)
+    with open(key + '.pub', 'rb') as f:
+        initrd = initrd_with(WORK, {'etc/ssh/authorized_keys': f.read()})
+    port = free_port()
+    vm = VM(nics=user_nic(ssh_port=port), initrd=initrd,
+            extra=['-drive', 'file=%s,format=raw,if=virtio' % disk])
+    try:
+        if not check('boots', vm.wait_boot(), vm.log):
+            return
+        out = vm.run('cat /proc/sys/net/ipv4/tcp_congestion_control /proc/sys/net/core/somaxconn;'
+                     ' grep "open files" /proc/self/limits')
+        check('server tuning is applied', 'bbr' in out and '4096' in out and '65536' in out, out)
+
+        blob = os.urandom(3 << 20)
+        r = ssh_run(port, 'cat > /data/blob; sha256sum /data/blob', key=key, data=blob)
+        check('SSH passes standard input to a command',
+              hashlib.sha256(blob).hexdigest() in r.stdout, r.stdout + r.stderr)
+        r = ssh_run(port, 'echo keluar; echo galat >&2; exit 3', key=key)
+        check('SSH keeps stdout, stderr and exit status apart',
+              (r.stdout, r.stderr, r.returncode) == ('keluar\n', 'galat\n', 3), repr((r.stdout, r.stderr)))
+
+        r = ssh_run(port, 'box import kecil -', key=key, data=container_rootfs())
+        check('import over SSH', r.returncode == 0 and 'imported' in r.stdout, r.stdout + r.stderr)
+        out = vm.run('box run kecil /bin/sh -c "hostname; echo pid=$$; ls /"')
+        check('own hostname and root', out.split()[:1] == ['kecil'] and 'data' not in out.split(), out)
+        out = vm.run('box run kecil ps')
+        check('only its own processes are visible', len(out.splitlines()) <= 4 and 'sshd' not in out, out)
+        out = vm.run('box run kecil /bin/sh -c "exit 7"; echo $?')
+        check('exit status is passed on', out.split()[-1] == '7', out)
+        out = vm.run('box run kecil /bin/sh -c "echo 1 > /proc/sys/vm/drop_caches && echo BOCOR;'
+                     ' mount -t tmpfs x /bin && echo BOCOR; cat /proc/self/status | grep CapEff"')
+        check('cannot write kernel settings or mount',
+              'BOCOR\n' not in out + '\n' and '000000008000' in out, out)
+        out = vm.run('box run --volume /data:/trap/x kecil /bin/sh -c true; echo $?; ls /etc/x')
+        check('a link in the image cannot redirect a mount', 'symbolic link' in out and '125' in out, out)
+        out = vm.run('mkdir -p /data/share; box run --env KATA=halo --volume /data/share:/mnt kecil'
+                     ' /bin/sh -c \'echo $KATA > /mnt/f\'; cat /data/share/f')
+        check('volume and environment', out.split()[-1:] == ['halo'], out)
+        out = vm.run('box run --memory 64M --cpus 0.5 --pids 20 kecil /bin/sh -c "sleep 1";'
+                     ' echo rc=$?; ls /sys/fs/cgroup/box')
+        check('limits are accepted and the group is removed', 'rc=0' in out and 'kecil-' not in out, out)
+        vm.run('service add kotak -- box run --memory 64M kecil /bin/sh -c "echo dalam-kotak; sleep 600"', 30)
+        out = vm.run('sleep 2; service logs kotak; cat /sys/fs/cgroup/box/kecil-*/memory.max')
+        check('container as a service, with its limit', 'dalam-kotak' in out and str(64 << 20) in out, out)
+        out = vm.run('service stop kotak; sleep 2; ls /sys/fs/cgroup/box | grep -c kecil-;'
+                     ' ps | grep -c "[s]leep 600"', 30)
+        check('stopping the service stops the container', out.split()[-2:] == ['0', '0'], out)
+        out = vm.run('box list; box remove kecil; box list')
+        check('list and remove', out.split() == ['kecil'], out)
+        check('no kernel errors', 'Call Trace' not in vm.log and 'Kernel panic' not in vm.log, vm.log)
+        check('poweroff', vm.poweroff())
+    finally:
+        vm.kill()
+
+
+GROUPS = {'box': box, 'server': server, 'basic': basic, 'storage': storage, 'router': router, 'iso': iso}
 
 if __name__ == '__main__':
     try:

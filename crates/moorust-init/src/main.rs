@@ -1,4 +1,5 @@
 mod storage;
+mod tune;
 
 use std::fs;
 use std::os::unix::process::CommandExt;
@@ -50,6 +51,20 @@ fn mount_filesystems() {
             data: "",
         },
         MountSpec {
+            source: "cgroup2",
+            target: "/sys/fs/cgroup",
+            fstype: "cgroup2",
+            flags: MountFlags::NODEV | MountFlags::NOEXEC | MountFlags::NOSUID,
+            data: "",
+        },
+        MountSpec {
+            source: "tmpfs",
+            target: "/dev/shm",
+            fstype: "tmpfs",
+            flags: MountFlags::NODEV | MountFlags::NOSUID,
+            data: "mode=1777",
+        },
+        MountSpec {
             source: "tmpfs",
             target: "/run",
             fstype: "tmpfs",
@@ -91,7 +106,7 @@ fn print_banner() {
 
     println!();
     println!("================================================");
-    println!("  MooRust OS v0.6.0 (Pure Rust Userspace)");
+    println!("  MooRust OS v0.7.0 (Pure Rust Userspace)");
     println!("  Kernel : Linux {} ({})", release, machine);
     println!("  Apps   : sh, nano, mc, top, ifconfig, ip, ssh");
     println!("================================================");
@@ -305,6 +320,7 @@ fn main() {
     if let Ok(name) = fs::read_to_string("/etc/hostname") {
         let _ = sethostname(name.trim().as_bytes());
     }
+    tune::apply();
     init_network();
     print_banner();
     match disk {

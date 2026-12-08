@@ -6,6 +6,7 @@ members = [
     "crates/moorust-net",
     "crates/moorust-sshd",
     "crates/moorust-svc",
+    "crates/moorust-box",
 ]
 
 [profile.release]

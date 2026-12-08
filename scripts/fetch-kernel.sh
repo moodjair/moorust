@@ -18,7 +18,7 @@ WANTED="virtio_pci virtio_net virtio_blk virtio_scsi
     e1000 e1000e igb igc ixgbe r8169 realtek tg3
     i40e ice mlx4_en mlx5_core bnxt_en bnx2 bnx2x ena vmxnet3 vmw_pvscsi hv_netvsc hv_storvsc
     megaraid_sas mpt3sas
-    veth
+    veth tcp_bbr sch_fq
     ahci nvme sd_mod sr_mod usb_storage uas xhci_pci ehci_pci usbhid hid_generic
     ext4 overlay
     nf_tables nft_ct nft_masq nft_chain_nat

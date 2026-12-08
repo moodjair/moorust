@@ -2,7 +2,7 @@
 
 Minimalist `x86_64` Linux operating system / network appliance with a **100% pure-Rust userspace** built from scratch.
 
-> **Current Status:** v0.6.0 — NAT router with DHCP and DNS, persistent storage, bootable BIOS/UEFI ISO, key-only SSH by default, POSIX-style shell with core commands, Linux-style networking tools, and `nano` / `mc` / `top` work-alikes, plus `sshd` and an `ssh` client. All userspace is static `musl` Rust and boot-tested in QEMU. See [ARCHITECTURE.md](./ARCHITECTURE.md) for the design and [AGENTS.md](./AGENTS.md) / [CLAUDE.md](./CLAUDE.md) for AI assistant handoff instructions.
+> **Current Status:** v0.7.0 — a small server (service manager, containers, logs, time sync) and NAT router with DHCP and DNS, persistent storage, bootable BIOS/UEFI ISO, key-only SSH by default, POSIX-style shell with core commands, Linux-style networking tools, and `nano` / `mc` / `top` work-alikes, plus `sshd` and an `ssh` client. All userspace is static `musl` Rust and boot-tested in QEMU. See [ARCHITECTURE.md](./ARCHITECTURE.md) for the design and [AGENTS.md](./AGENTS.md) / [CLAUDE.md](./CLAUDE.md) for AI assistant handoff instructions.
 
 ---
 
@@ -36,6 +36,12 @@ GitHub Actions runs the same script on every push (`.github/workflows/ci.yml`).
 
 ---
 
+## Console login
+
+The console is open until a password is set with `passwd`; after that it asks for it. `passwd -d` removes it again. A forgotten password can be bypassed with the `moorust.nopersist` boot option.
+
+---
+
 ## Booting on real hardware
 
 ```bash
@@ -45,6 +51,34 @@ sudo dd if=build/moorust-lts.iso of=/dev/sdX bs=4M oflag=sync   # this ERASES /d
 ```
 
 Needs `grub-pc-bin`, `grub-efi-amd64-bin`, `xorriso` and `mtools` on the build host. Secure Boot must be off. Only `eth0` is configured by DHCP at boot; use `netctl set-dhcp ethN` for another port. The ISO is tested in QEMU (BIOS and UEFI, USB, NVMe, SATA, Intel NICs), not yet on physical hardware. Network cards that need firmware files may not work.
+
+---
+
+## Running a server
+
+Attach a persistent disk (below): programs go in `/data`, logs in `/var/log`.
+
+```bash
+service add api --dir /data/api --env PORT=8080 -- /data/bin/api   # starts now and at every boot
+service list                      # also: status, start, stop, restart, enable, disable, remove
+service logs -f api
+```
+
+A service that exits is restarted (`--restart always|on-failure|never`), with a growing delay. Definitions are in `/etc/services/`. The clock is set by SNTP from `pool.ntp.org`; `/etc/ntp.conf` holds `server NAME` lines (`server none` turns it off), and `ntp status` shows the result. SSH logins are recorded in `/var/log/sshd.log`. Limits and TCP settings (65536 open files, BBR) come from `/etc/sysctl.conf`.
+
+### Containers
+
+Programs that need a normal distribution run in `box`, from a root filesystem tarball:
+
+```bash
+# on your own machine, with an Alpine "mini root filesystem" download
+ssh root@server box import web - < alpine-minirootfs-x86_64.tar.gz
+# on the server
+box run web apk add --no-cache nginx
+service add web -- box run --memory 256M --cpus 2 --pids 100 web nginx -g 'daemon off;'
+```
+
+`--env K=V`, `--volume /data/site:/srv` and `--dir` are also accepted. `box` separates files and processes and limits resources. It is **not a security boundary against hostile code**: containers run as root, share the host network, and have no seccomp filter. It does not pull images from a registry and does not run Docker Compose.
 
 ---
 
@@ -67,7 +101,7 @@ router stop                             # and: router start
 
 ## Persistent storage
 
-Without a disk everything lives in RAM. Give MooRust an ext4 filesystem labelled `MOOPERSIST` and changes under `/etc` and `/root` (network settings, SSH keys and password, host key, your files) survive reboots.
+Without a disk everything lives in RAM. Give MooRust an ext4 filesystem labelled `MOOPERSIST` and changes under `/etc` and `/root` (network settings, services, SSH keys and password, host key, your files) survive reboots, as do `/data` and `/var/log`.
 
 ```bash
 ./scripts/make-disk.sh                       # build/persist.img, picked up by run-qemu.sh

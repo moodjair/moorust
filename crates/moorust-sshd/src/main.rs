@@ -20,6 +20,7 @@ use russh::server::{
 use russh::{Channel, ChannelId, Pty};
 use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
 use rustix::termios::{tcsetwinsize, Winsize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 const HOST_KEY_PATH: &str = "/etc/ssh/ssh_host_ed25519_key";
@@ -78,6 +79,7 @@ impl russh::server::Server for SshServer {
     fn new_client(&mut self, peer_addr: Option<std::net::SocketAddr>) -> SshHandler {
         SshHandler {
             peer: peer_addr.map_or_else(|| "?".into(), |a| a.to_string()),
+            inputs: HashMap::new(),
             pty_sessions: HashMap::new(),
             pty_size: (80, 24),
         }
@@ -86,8 +88,30 @@ impl russh::server::Server for SshServer {
 
 struct SshHandler {
     peer: String,
+    inputs: HashMap<ChannelId, mpsc::UnboundedSender<Vec<u8>>>,
     pty_sessions: HashMap<ChannelId, PtySession>,
     pty_size: (u16, u16),
+}
+
+/// Relay a command's output to the SSH channel as it appears.
+async fn forward(
+    mut from: impl tokio::io::AsyncRead + Unpin,
+    handle: russh::server::Handle,
+    channel: ChannelId,
+    error: bool,
+) {
+    let mut buf = [0u8; 8192];
+    while let Ok(n @ 1..) = from.read(&mut buf).await {
+        let data = Bytes::copy_from_slice(&buf[..n]);
+        let sent = if error {
+            handle.extended_data(channel, 1, data).await
+        } else {
+            handle.data(channel, data).await
+        };
+        if sent.is_err() {
+            break;
+        }
+    }
 }
 
 /// Append to the authentication log.
@@ -339,31 +363,45 @@ impl russh::server::Handler for SshHandler {
         let cmd_str = String::from_utf8_lossy(data).into_owned();
         session.channel_success(channel)?;
         let handle = session.handle();
+        let spawned = tokio::process::Command::new("/bin/sh")
+            .args(["-c", &cmd_str])
+            .env("PATH", "/bin:/data/bin")
+            .env("HOME", "/root")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn();
+        let mut child = match spawned {
+            Ok(child) => child,
+            Err(e) => {
+                let msg = format!("sshd: exec failed: {}\n", e).into_bytes();
+                handle.extended_data(channel, 1, Bytes::from(msg)).await.ok();
+                handle.exit_status_request(channel, 127).await.ok();
+                handle.close(channel).await.ok();
+                return Ok(());
+            }
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        self.inputs.insert(channel, tx);
+        if let Some(mut stdin) = child.stdin.take() {
+            tokio::spawn(async move {
+                while let Some(data) = rx.recv().await {
+                    if stdin.write_all(&data).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        let out = child.stdout.take().map(|o| tokio::spawn(forward(o, handle.clone(), channel, false)));
+        let err = child.stderr.take().map(|e| tokio::spawn(forward(e, handle.clone(), channel, true)));
         tokio::spawn(async move {
-            let output = tokio::process::Command::new("/bin/sh")
-                .args(["-c", &cmd_str])
-                .env("PATH", "/bin")
-                .output()
-                .await;
-            let code = match output {
-                Ok(out) => {
-                    if !out.stdout.is_empty() {
-                        let _ = handle.data(channel, Bytes::from(out.stdout)).await;
-                    }
-                    if !out.stderr.is_empty() {
-                        let _ = handle.extended_data(channel, 1, Bytes::from(out.stderr)).await;
-                    }
-                    out.status.code().unwrap_or(1) as u32
-                }
-                Err(e) => {
-                    let msg = format!("sshd: exec failed: {}\n", e).into_bytes();
-                    let _ = handle.extended_data(channel, 1, Bytes::from(msg)).await;
-                    127
-                }
-            };
-            let _ = handle.exit_status_request(channel, code).await;
-            let _ = handle.eof(channel).await;
-            let _ = handle.close(channel).await;
+            let code = child.wait().await.ok().and_then(|s| s.code()).unwrap_or(255);
+            for task in [out, err].into_iter().flatten() {
+                task.await.ok();
+            }
+            handle.exit_status_request(channel, code as u32).await.ok();
+            handle.eof(channel).await.ok();
+            handle.close(channel).await.ok();
         });
         Ok(())
     }
@@ -376,6 +414,8 @@ impl russh::server::Handler for SshHandler {
     ) -> Result<(), Self::Error> {
         if let Some(pty) = self.pty_sessions.get(&channel) {
             let _ = pty.tx.send(data.to_vec());
+        } else if let Some(input) = self.inputs.get(&channel) {
+            let _ = input.send(data.to_vec());
         }
         Ok(())
     }
@@ -385,6 +425,8 @@ impl russh::server::Handler for SshHandler {
         channel: ChannelId,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
+        // Dropping the sender closes the command's standard input.
+        self.inputs.remove(&channel);
         if let Some(mut pty) = self.pty_sessions.remove(&channel) {
             let _ = pty.child.kill();
             let _ = pty.child.wait();

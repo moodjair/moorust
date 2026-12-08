@@ -20,6 +20,12 @@ if [ ! -f "$INITRD" ]; then
     exit 1
 fi
 
+# A disk made by scripts/make-disk.sh is attached automatically.
+DISK="${DISK:-$ROOT_DIR/build/persist.img}"
+if [ -f "$DISK" ]; then
+    set -- -drive "file=$DISK,format=raw,if=virtio" "$@"
+fi
+
 exec qemu-system-x86_64 \
     -kernel "$KERNEL" \
     -initrd "$INITRD" \
@@ -28,4 +34,5 @@ exec qemu-system-x86_64 \
     -no-reboot \
     -netdev "user,id=net0,hostfwd=tcp:${SSH_BIND}:${SSH_PORT}-:22" \
     -device virtio-net-pci,netdev=net0 \
-    -append "console=ttyS0"
+    -append "console=ttyS0" \
+    "$@"

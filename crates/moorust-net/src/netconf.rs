@@ -240,6 +240,10 @@ fn set_hostname(name: &str) -> Result<(), String> {
 }
 
 /// Boot-time setup (also `netctl apply`). A failing interface does not stop the rest.
+fn is_qemu() -> bool {
+    fs::read_to_string("/sys/class/dmi/id/sys_vendor").is_ok_and(|v| v.starts_with("QEMU"))
+}
+
 pub async fn apply_all(h: &Handle) -> Result<(), String> {
     let lo = find_link(h, "lo").await?;
     link_up(h, lo.index).await?;
@@ -259,11 +263,16 @@ pub async fn apply_all(h: &Handle) -> Result<(), String> {
     if cfg.iface("eth0").is_none() {
         if let Ok(eth0) = find_link(h, "eth0").await {
             if let Err(err) = dhcp_up(h, "eth0").await {
-                eprintln!("[net] DHCP on eth0 failed ({}), using static fallback", err);
                 link_up(h, eth0.index).await?;
-                add_addr(h, eth0.index, IpAddr::V4(Ipv4Addr::new(10, 0, 2, 15)), 24).await?;
-                add_default_route(h, Ipv4Addr::new(10, 0, 2, 2)).await?;
-                write_resolv_conf(&[Ipv4Addr::new(10, 0, 2, 3), Ipv4Addr::new(1, 1, 1, 1)]);
+                // The fixed SLIRP addresses only make sense inside QEMU.
+                if is_qemu() {
+                    eprintln!("[net] DHCP on eth0 failed ({}), using static fallback", err);
+                    add_addr(h, eth0.index, IpAddr::V4(Ipv4Addr::new(10, 0, 2, 15)), 24).await?;
+                    add_default_route(h, Ipv4Addr::new(10, 0, 2, 2)).await?;
+                    write_resolv_conf(&[Ipv4Addr::new(10, 0, 2, 3), Ipv4Addr::new(1, 1, 1, 1)]);
+                } else {
+                    eprintln!("[net] DHCP on eth0 failed ({}); set an address with netctl", err);
+                }
             }
         } else {
             println!("[net] lo=127.0.0.1/8 (eth0 not present)");
@@ -277,7 +286,7 @@ pub async fn apply_all(h: &Handle) -> Result<(), String> {
 
     // Explicit DNS wins over whatever DHCP handed out.
     write_resolv_conf(&cfg.dns);
-    write_ip_forward(cfg.forward.unwrap_or(true));
+    write_ip_forward(cfg.forward.unwrap_or(false));
     Ok(())
 }
 

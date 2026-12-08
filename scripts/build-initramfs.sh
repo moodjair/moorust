@@ -6,7 +6,9 @@ BUILD_DIR="$ROOT_DIR/build"
 ROOTFS_DIR="$BUILD_DIR/rootfs"
 TARGET="x86_64-unknown-linux-musl"
 BIN_DIR="$ROOT_DIR/target/$TARGET/release"
-OUTPUT="$BUILD_DIR/initramfs.cpio.gz"
+# For real hardware: MODULES_DIR=build/lts/modules OUTPUT=build/lts/initramfs.cpio.gz
+OUTPUT="${OUTPUT:-$BUILD_DIR/initramfs.cpio.gz}"
+MODULES_DIR="${MODULES_DIR:-$BUILD_DIR/modules}"
 
 if ! command -v cargo >/dev/null 2>&1; then
     if [ -f "$HOME/.cargo/env" ]; then
@@ -96,10 +98,12 @@ if [ -f "$AUTH_DST" ]; then
     echo "[build] Bundled $(grep -cve '^[[:space:]]*$' "$AUTH_DST" || echo 0) SSH public key(s) into /etc/ssh/authorized_keys"
 fi
 
-if [ -d "$BUILD_DIR/modules" ]; then
-    cp "$BUILD_DIR/modules"/*.ko "$ROOTFS_DIR/lib/modules/" 2>/dev/null || true
+if [ -d "$MODULES_DIR" ]; then
+    cp "$MODULES_DIR"/*.ko "$ROOTFS_DIR/lib/modules/" 2>/dev/null || true
 fi
 
+mkdir -p "$(dirname "$OUTPUT")"
+OUTPUT="$(cd "$(dirname "$OUTPUT")" && pwd)/$(basename "$OUTPUT")"
 echo "[build] Packing $OUTPUT..."
 (
     cd "$ROOTFS_DIR"

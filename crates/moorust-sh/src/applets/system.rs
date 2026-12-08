@@ -61,8 +61,8 @@ pub fn run(name: &str, args: &[String]) -> Option<Res> {
             rustix::fs::sync();
             Ok(0)
         }
-        "reboot" => power(RebootCommand::Restart),
-        "poweroff" | "halt" => power(RebootCommand::PowerOff),
+        "reboot" => power(args, libc::SIGTERM, RebootCommand::Restart),
+        "poweroff" | "halt" => power(args, libc::SIGUSR2, RebootCommand::PowerOff),
         "ps" => ps(args),
         "kill" => kill(args),
         "killall" => killall(args),
@@ -317,8 +317,18 @@ fn sleep(args: &[String]) -> Res {
     Ok(0)
 }
 
-fn power(cmd: RebootCommand) -> Res {
+/// Ask the MooRust init to stop everything and unmount the disk; `-f` skips that.
+fn power(args: &[String], signal: i32, cmd: RebootCommand) -> Res {
     rustix::fs::sync();
+    let forced = args.iter().any(|a| a == "-f");
+    if !forced && std::fs::read_link("/proc/1/exe").is_ok_and(|p| p == std::path::Path::new("/init"))
+    {
+        // SAFETY: kill has no memory-safety preconditions.
+        if unsafe { libc::kill(1, signal) } != 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        return Ok(0);
+    }
     reboot(cmd).map_err(|e| e.to_string())?;
     Ok(0)
 }

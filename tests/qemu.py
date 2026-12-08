@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 
-from common import check, finish
+from common import ROOT, check, finish
 from vm import VM, free_port, initrd_with, user_nic
 
 WORK = tempfile.mkdtemp(prefix='moorust-qemu-')
@@ -92,7 +92,45 @@ def basic():
         vm.kill()
 
 
-GROUPS = {'basic': basic}
+def storage():
+    """/etc and /root survive a reboot when a MOOPERSIST disk is attached."""
+    disk = WORK + '/persist.img'
+    subprocess.run([ROOT + '/scripts/make-disk.sh', disk, '64M'], check=True, capture_output=True)
+    drive = ['-drive', 'file=%s,format=raw,if=virtio' % disk]
+    vm = VM(extra=drive)
+    try:
+        if not check('boots with a disk', vm.wait_boot(), vm.log):
+            return
+        check('disk is detected', 'keeps /etc and /root' in vm.log, vm.log)
+        out = vm.run('cat /proc/mounts')
+        check('overlays on /etc and /root', 'overlay /etc ' in out and 'overlay /root ' in out, out)
+        vm.run('echo catatan-tetap > /root/note; echo buang > /root/gone; echo kotak-saya > /etc/hostname')
+        vm.run('netctl set-ip eth0 10.0.2.77/24 10.0.2.2; netctl set-dns 10.0.2.3')
+        vm.run('rm /root/gone')
+        key = vm.run('sha256sum /etc/ssh/ssh_host_ed25519_key')
+        check('poweroff', vm.poweroff())
+    finally:
+        vm.kill()
+    fsck = subprocess.run(['/usr/sbin/e2fsck', '-fn', disk], capture_output=True, text=True)
+    check('filesystem is clean after poweroff', fsck.returncode == 0, fsck.stdout + fsck.stderr)
+
+    vm = VM(extra=drive)
+    try:
+        if not check('boots again', vm.wait_boot(), vm.log):
+            return
+        check('file survives', vm.run('cat /root/note') == 'catatan-tetap')
+        check('deleted file stays deleted', 'gone' not in vm.run('ls /root'))
+        check('hostname survives', vm.run('hostname') == 'kotak-saya')
+        out = vm.run('ifconfig eth0')
+        check('static address is applied at boot', 'inet 10.0.2.77' in out, out)
+        check('SSH host key is unchanged', vm.run('sha256sum /etc/ssh/ssh_host_ed25519_key') == key)
+        vm.send('reboot\r', 60, r'Restarting system')
+        check('reboot', vm.term.exited(30))
+    finally:
+        vm.kill()
+
+
+GROUPS = {'basic': basic, 'storage': storage}
 
 if __name__ == '__main__':
     try:

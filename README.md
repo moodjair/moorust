@@ -36,6 +36,19 @@ GitHub Actions runs the same script on every push (`.github/workflows/ci.yml`).
 
 ---
 
+## Persistent storage
+
+Without a disk everything lives in RAM. Give MooRust an ext4 filesystem labelled `MOOPERSIST` and changes under `/etc` and `/root` (network settings, SSH keys and password, host key, your files) survive reboots.
+
+```bash
+./scripts/make-disk.sh                       # build/persist.img, picked up by run-qemu.sh
+sudo mkfs.ext4 -L MOOPERSIST /dev/sdXN       # a real partition: this ERASES it
+```
+
+Boot options: `moorust.wait=N` waits N seconds for a slow USB disk, `moorust.nopersist` ignores the disk (useful if a bad setting locks you out). Always use `poweroff` or `reboot`.
+
+---
+
 ## Extra tools
 
 Other static Rust tools can be baked into the image without changing the source:

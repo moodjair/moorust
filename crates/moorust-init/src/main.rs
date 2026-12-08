@@ -1,12 +1,15 @@
+mod storage;
+
 use std::fs;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::thread;
 use std::time::Duration;
 
 use rustix::mount::{mount, MountFlags};
 use rustix::process::{waitpid, Pid, WaitOptions};
-use rustix::system::{finit_module, sethostname, uname};
+use rustix::system::{finit_module, reboot, sethostname, uname, RebootCommand};
 
 struct MountSpec {
     source: &'static str,
@@ -139,7 +142,15 @@ fn spawn_service(path: &str) -> Option<Child> {
 /// Run the shell on the real tty behind it, in its own session.
 fn spawn_console_shell() -> Option<Child> {
     let active = fs::read_to_string("/sys/class/tty/console/active").unwrap_or_default();
-    let tty = active.split_whitespace().last().and_then(|name| {
+    // tty0 means "whichever VT is in front" and cannot be a controlling terminal.
+    let name = active.split_whitespace().last().map(|n| if n == "tty0" { "tty1" } else { n });
+    let term = match name {
+        Some(n) if n.starts_with("tty") && n.as_bytes().get(3).is_some_and(u8::is_ascii_digit) => {
+            "linux"
+        }
+        _ => "xterm-256color",
+    };
+    let tty = name.and_then(|name| {
         fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -155,6 +166,7 @@ fn spawn_console_shell() -> Option<Child> {
     let mut cmd = Command::new("/bin/sh");
     cmd.env("PATH", "/bin")
         .env("HOME", "/root")
+        .env("TERM", term)
         .stdin(input)
         .stdout(output)
         .stderr(tty);
@@ -175,11 +187,50 @@ fn reap_zombies() {
     while let Ok(Some(_)) = waitpid(None::<Pid>, WaitOptions::NOHANG) {}
 }
 
+/// Signal that asked for shutdown: SIGUSR2 powers off, SIGTERM reboots.
+static SHUTDOWN: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn request_shutdown(signal: libc::c_int) {
+    SHUTDOWN.store(signal, Ordering::SeqCst);
+}
+
+fn shutdown(signal: i32) -> ! {
+    println!("[init] stopping processes...");
+    // SAFETY: from PID 1, -1 means every other process.
+    unsafe { libc::kill(-1, libc::SIGTERM) };
+    for _ in 0..20 {
+        reap_zombies();
+        thread::sleep(Duration::from_millis(50));
+    }
+    // SAFETY: as above.
+    unsafe { libc::kill(-1, libc::SIGKILL) };
+    thread::sleep(Duration::from_millis(100));
+    reap_zombies();
+    rustix::fs::sync();
+    storage::unmount_persistent();
+    rustix::fs::sync();
+    let command = if signal == libc::SIGTERM {
+        RebootCommand::Restart
+    } else {
+        RebootCommand::PowerOff
+    };
+    if let Err(e) = reboot(command) {
+        eprintln!("[init] reboot failed: {}", e);
+    }
+    loop {
+        thread::sleep(Duration::from_secs(60));
+    }
+}
+
 fn supervise_forever() -> ! {
     let mut sshd: Option<Child> = spawn_service("/bin/sshd");
     let mut shell: Option<Child> = spawn_console_shell();
 
     loop {
+        let signal = SHUTDOWN.load(Ordering::SeqCst);
+        if signal != 0 {
+            shutdown(signal);
+        }
         if let Some(child) = sshd.as_mut() {
             if let Ok(Some(_status)) = child.try_wait() {
                 eprintln!("[init] sshd exited, restarting...");
@@ -210,8 +261,23 @@ fn main() {
     mount_filesystems();
     let _ = sethostname(b"moorust");
     let _ = fs::create_dir_all("/root");
+    for signal in [libc::SIGUSR2, libc::SIGTERM] {
+        // SAFETY: the handler only stores to an atomic.
+        unsafe {
+            libc::signal(signal, request_shutdown as extern "C" fn(libc::c_int) as libc::sighandler_t)
+        };
+    }
     load_kernel_modules();
+    // Before anything reads /etc.
+    let disk = storage::mount_persistent();
+    if let Ok(name) = fs::read_to_string("/etc/hostname") {
+        let _ = sethostname(name.trim().as_bytes());
+    }
     init_network();
     print_banner();
+    match disk {
+        Some(device) => println!("Storage: {} keeps /etc and /root.\n", device),
+        None => println!("Storage: RAM only, changes are lost at reboot.\n"),
+    }
     supervise_forever();
 }

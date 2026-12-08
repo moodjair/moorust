@@ -17,6 +17,26 @@ MooRust OS pairs a minimal mainline Linux kernel (`bzImage`) with a static, pure
 
 ---
 
+## Networking
+
+Linux-style tools, all provided by `/bin/netctl` (`netctl help` lists everything):
+`ifconfig`, `ip`, `route`, `arp`, `netstat`, `ss`, `hostname`, `ifup`, `ifdown`, `dhclient`, `ping`, `traceroute`, `nslookup`, `wget`, `telnet`, `nc`.
+
+```bash
+netctl set-ip eth1 192.168.50.1/24      # static address, applied now and written to /etc/network.conf
+netctl set-dhcp eth0                    # back to DHCP
+netctl set-dns 1.1.1.1
+netctl save                             # write the live state to /etc/network.conf
+```
+
+The root filesystem lives in RAM, so edits to `/etc/network.conf` are lost on reboot. To make them permanent, bake the file into the image:
+
+```bash
+NETWORK_CONF=./network.conf ./scripts/build-initramfs.sh
+```
+
+---
+
 ## Target Architecture (Planned)
 
 ```text

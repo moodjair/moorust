@@ -45,12 +45,15 @@ ln -sf sh "$ROOTFS_DIR/bin/top"
 ln -sf sh "$ROOTFS_DIR/bin/htop"
 
 # Multi-call networking symlinks handled by /bin/netctl
-ln -sf netctl "$ROOTFS_DIR/bin/ping"
-ln -sf netctl "$ROOTFS_DIR/bin/dns"
-ln -sf netctl "$ROOTFS_DIR/bin/nslookup"
-ln -sf netctl "$ROOTFS_DIR/bin/http"
-ln -sf netctl "$ROOTFS_DIR/bin/telnet"
-ln -sf netctl "$ROOTFS_DIR/bin/nc"
+for applet in ping dns nslookup http telnet nc wget traceroute hostname \
+    ifconfig ip route arp netstat ss ifup ifdown dhclient; do
+    ln -sf netctl "$ROOTFS_DIR/bin/$applet"
+done
+
+# Optional boot-time network configuration
+if [ -n "${NETWORK_CONF:-}" ]; then
+    cp "$NETWORK_CONF" "$ROOTFS_DIR/etc/network.conf"
+fi
 
 # Multi-call SSH client & keygen symlinks handled by /bin/sshd
 ln -sf sshd "$ROOTFS_DIR/bin/ssh"

@@ -1,0 +1,19 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# OS build outputs
+/build/
+/dist/
+*.cpio
+*.cpio.gz
+bzImage
+
+# Linux kernel source & build trees
+/kernel/linux-*/
+/kernel/build/
+
+# Editor / OS clutter
+.DS_Store
+*.swp
+*.swo

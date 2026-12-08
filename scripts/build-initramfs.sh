@@ -1,0 +1,68 @@
+#!/usr/bin/env sh
+set -eu
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+BUILD_DIR="$ROOT_DIR/build"
+ROOTFS_DIR="$BUILD_DIR/rootfs"
+TARGET="x86_64-unknown-linux-musl"
+BIN_DIR="$ROOT_DIR/target/$TARGET/release"
+OUTPUT="$BUILD_DIR/initramfs.cpio.gz"
+
+if ! command -v cargo >/dev/null 2>&1; then
+    if [ -f "$HOME/.cargo/env" ]; then
+        . "$HOME/.cargo/env"
+    fi
+fi
+
+echo "[build] Compiling MooRust workspace ($TARGET)..."
+cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --release --target "$TARGET"
+
+echo "[build] Staging rootfs in $ROOTFS_DIR..."
+rm -rf "$ROOTFS_DIR"
+mkdir -p \
+    "$ROOTFS_DIR/bin" \
+    "$ROOTFS_DIR/dev/pts" \
+    "$ROOTFS_DIR/etc/ssh" \
+    "$ROOTFS_DIR/lib/modules" \
+    "$ROOTFS_DIR/proc" \
+    "$ROOTFS_DIR/run" \
+    "$ROOTFS_DIR/sys" \
+    "$ROOTFS_DIR/tmp"
+
+cp "$BIN_DIR/init" "$ROOTFS_DIR/init"
+cp "$BIN_DIR/sh" "$ROOTFS_DIR/bin/sh"
+cp "$BIN_DIR/netctl" "$ROOTFS_DIR/bin/netctl"
+cp "$BIN_DIR/sshd" "$ROOTFS_DIR/bin/sshd"
+
+chmod 0755 "$ROOTFS_DIR/init" "$ROOTFS_DIR/bin/sh" "$ROOTFS_DIR/bin/netctl" "$ROOTFS_DIR/bin/sshd"
+chmod 0700 "$ROOTFS_DIR/etc/ssh"
+
+# Multi-call diagnostic symlinks handled by /bin/netctl
+ln -sf netctl "$ROOTFS_DIR/bin/ping"
+ln -sf netctl "$ROOTFS_DIR/bin/dns"
+ln -sf netctl "$ROOTFS_DIR/bin/nslookup"
+ln -sf netctl "$ROOTFS_DIR/bin/http"
+
+# Bundle SSH public keys into /etc/ssh/authorized_keys if available on host
+AUTH_DST="$ROOTFS_DIR/etc/ssh/authorized_keys"
+if [ -n "${AUTHORIZED_KEYS:-}" ] && [ -f "$AUTHORIZED_KEYS" ]; then
+    cp "$AUTHORIZED_KEYS" "$AUTH_DST"
+elif ls "$HOME/.ssh"/*.pub >/dev/null 2>&1; then
+    cat "$HOME/.ssh"/*.pub > "$AUTH_DST"
+fi
+if [ -f "$AUTH_DST" ]; then
+    chmod 0600 "$AUTH_DST"
+    echo "[build] Bundled $(grep -cve '^[[:space:]]*$' "$AUTH_DST" || echo 0) SSH public key(s) into /etc/ssh/authorized_keys"
+fi
+
+if [ -d "$BUILD_DIR/modules" ]; then
+    cp "$BUILD_DIR/modules"/*.ko "$ROOTFS_DIR/lib/modules/" 2>/dev/null || true
+fi
+
+echo "[build] Packing $OUTPUT..."
+(
+    cd "$ROOTFS_DIR"
+    find . -print0 | cpio --null -ov --format=newc 2>/dev/null | gzip -9 > "$OUTPUT"
+)
+
+echo "[build] Done: $OUTPUT ($(du -h "$OUTPUT" | cut -f1))"

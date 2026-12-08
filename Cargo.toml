@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/moorust-init",
+    "crates/moorust-sh",
+    "crates/moorust-net",
+    "crates/moorust-sshd",
+]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

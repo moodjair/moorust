@@ -1,0 +1,15 @@
+[package]
+name = "moorust-net"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust Netlink network manager and CLI for MooRust OS"
+
+[[bin]]
+name = "netctl"
+path = "src/main.rs"
+
+[dependencies]
+futures = "0.3"
+rtnetlink = "0.20"
+socket2 = "0.6"
+tokio = { version = "1", features = ["rt", "macros", "net"] }

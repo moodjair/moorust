@@ -1,0 +1,12 @@
+[package]
+name = "moorust-sh"
+version = "0.1.0"
+edition = "2021"
+description = "Minimal pure-Rust interactive and diagnostic shell for MooRust OS"
+
+[[bin]]
+name = "sh"
+path = "src/main.rs"
+
+[dependencies]
+rustix = { version = "0.38", features = ["fs", "process", "system"] }

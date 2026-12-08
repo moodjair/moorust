@@ -1,0 +1,384 @@
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+
+use russh::keys::ssh_encoding::bytes::Bytes;
+use russh::keys::ssh_key::{PrivateKey, PublicKey};
+use russh::keys::Algorithm;
+use russh::server::{
+    Auth, ChannelOpenHandle, Msg, PublicKeyOffer, Server as _, Session, VerifiedPublicKey,
+};
+use russh::{Channel, ChannelId, Pty};
+use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
+use rustix::termios::{tcsetwinsize, Winsize};
+use tokio::sync::mpsc;
+
+const HOST_KEY_PATH: &str = "/etc/ssh/ssh_host_ed25519_key";
+const AUTHORIZED_KEYS_PATH: &str = "/etc/ssh/authorized_keys";
+const DEFAULT_PASSWORD: &str = "moorust";
+
+fn load_authorized_keys() -> Vec<PublicKey> {
+    let Ok(contents) = fs::read_to_string(AUTHORIZED_KEYS_PATH) else {
+        return Vec::new();
+    };
+    contents
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter_map(|line| PublicKey::from_openssh(line).ok())
+        .collect()
+}
+
+fn is_key_authorized(candidate: &PublicKey) -> bool {
+    load_authorized_keys()
+        .iter()
+        .any(|k| k.key_data() == candidate.key_data())
+}
+
+fn load_or_generate_host_key() -> PrivateKey {
+    if let Ok(pem) = fs::read_to_string(HOST_KEY_PATH) {
+        if let Ok(key) = PrivateKey::from_openssh(&pem) {
+            return key;
+        }
+    }
+    let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
+        .expect("failed to generate Ed25519 host key");
+    if let Some(parent) = Path::new(HOST_KEY_PATH).parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(pem) = key.to_openssh(russh::keys::ssh_key::LineEnding::LF) {
+        let _ = fs::write(HOST_KEY_PATH, pem.as_bytes());
+    }
+    key
+}
+
+struct PtySession {
+    master: File,
+    child: Child,
+    tx: mpsc::UnboundedSender<Vec<u8>>,
+}
+
+struct SshServer;
+
+impl russh::server::Server for SshServer {
+    type Handler = SshHandler;
+
+    fn new_client(&mut self, _peer_addr: Option<std::net::SocketAddr>) -> SshHandler {
+        SshHandler {
+            pty_sessions: HashMap::new(),
+            pty_size: (80, 24),
+        }
+    }
+}
+
+struct SshHandler {
+    pty_sessions: HashMap<ChannelId, PtySession>,
+    pty_size: (u16, u16),
+}
+
+impl SshHandler {
+    fn spawn_pty_shell(
+        &mut self,
+        channel: ChannelId,
+        session: &mut Session,
+    ) -> Result<(), String> {
+        let master_fd: OwnedFd = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY)
+            .map_err(|e| format!("openpt: {}", e))?;
+        grantpt(&master_fd).map_err(|e| format!("grantpt: {}", e))?;
+        unlockpt(&master_fd).map_err(|e| format!("unlockpt: {}", e))?;
+        let slave_name = ptsname(&master_fd, Vec::new()).map_err(|e| format!("ptsname: {}", e))?;
+        let slave_path = slave_name.to_string_lossy().into_owned();
+
+        let _ = tcsetwinsize(
+            &master_fd,
+            Winsize {
+                ws_row: self.pty_size.1,
+                ws_col: self.pty_size.0,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            },
+        );
+
+        let slave_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&slave_path)
+            .map_err(|e| format!("open slave {}: {}", slave_path, e))?;
+        let slave_raw = slave_file.as_raw_fd();
+
+        let mut cmd = Command::new("/bin/sh");
+        cmd.env("TERM", "xterm-256color")
+            .env("PATH", "/bin")
+            .stdin(Stdio::from(rustix::io::dup(&slave_file).unwrap()))
+            .stdout(Stdio::from(rustix::io::dup(&slave_file).unwrap()))
+            .stderr(Stdio::from(rustix::io::dup(&slave_file).unwrap()));
+
+        unsafe {
+            cmd.pre_exec(move || {
+                let _ = rustix::process::setsid();
+                let borrowed = rustix::fd::BorrowedFd::borrow_raw(slave_raw);
+                let _ = rustix::process::ioctl_tiocsctty(borrowed);
+                Ok(())
+            });
+        }
+
+        let child = cmd.spawn().map_err(|e| format!("spawn /bin/sh: {}", e))?;
+        drop(slave_file);
+
+        let master_file = File::from(master_fd);
+        let mut reader = master_file
+            .try_clone()
+            .map_err(|e| format!("clone master: {}", e))?;
+
+        let handle = session.handle();
+        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+
+        // Write from SSH channel -> PTY master
+        let mut writer = master_file
+            .try_clone()
+            .map_err(|e| format!("clone master writer: {}", e))?;
+        std::thread::spawn(move || {
+            while let Some(data) = rx.blocking_recv() {
+                if writer.write_all(&data).is_err() {
+                    break;
+                }
+            }
+        });
+
+        // Read from PTY master -> SSH channel
+        tokio::task::spawn_blocking(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let data = Bytes::copy_from_slice(&buf[..n]);
+                        let h = handle.clone();
+                        let _ = tokio::runtime::Handle::current().block_on(async move {
+                            let _ = h.data(channel, data).await;
+                        });
+                    }
+                }
+            }
+            let h = handle.clone();
+            let _ = tokio::runtime::Handle::current().block_on(async move {
+                let _ = h.eof(channel).await;
+                let _ = h.close(channel).await;
+            });
+        });
+
+        self.pty_sessions.insert(
+            channel,
+            PtySession {
+                master: master_file,
+                child,
+                tx,
+            },
+        );
+        Ok(())
+    }
+}
+
+impl russh::server::Handler for SshHandler {
+    type Error = russh::Error;
+
+    async fn auth_publickey_offered(
+        &mut self,
+        user: &str,
+        offer: PublicKeyOffer<'_>,
+    ) -> Result<Auth, Self::Error> {
+        if user == "root" && is_key_authorized(offer.public_key) {
+            Ok(Auth::Accept)
+        } else {
+            Ok(Auth::Reject {
+                proceed_with_methods: None,
+                partial_success: false,
+            })
+        }
+    }
+
+    async fn auth_publickey(
+        &mut self,
+        user: &str,
+        key: VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        if user == "root" && is_key_authorized(key.public_key) {
+            Ok(Auth::Accept)
+        } else {
+            Ok(Auth::Reject {
+                proceed_with_methods: None,
+                partial_success: false,
+            })
+        }
+    }
+
+    async fn auth_password(
+        &mut self,
+        user: &str,
+        password: &str,
+    ) -> Result<Auth, Self::Error> {
+        if user == "root" && password == DEFAULT_PASSWORD {
+            Ok(Auth::Accept)
+        } else {
+            Ok(Auth::Reject {
+                proceed_with_methods: None,
+                partial_success: false,
+            })
+        }
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        _channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn pty_request(
+        &mut self,
+        channel: ChannelId,
+        _term: &str,
+        col_width: u32,
+        row_height: u32,
+        _pix_width: u32,
+        _pix_height: u32,
+        _modes: &[(Pty, u32)],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.pty_size = (col_width.max(1) as u16, row_height.max(1) as u16);
+        session.channel_success(channel)?;
+        Ok(())
+    }
+
+    async fn window_change_request(
+        &mut self,
+        channel: ChannelId,
+        col_width: u32,
+        row_height: u32,
+        _pix_width: u32,
+        _pix_height: u32,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.pty_size = (col_width.max(1) as u16, row_height.max(1) as u16);
+        if let Some(pty) = self.pty_sessions.get(&channel) {
+            let _ = tcsetwinsize(
+                &pty.master,
+                Winsize {
+                    ws_row: self.pty_size.1,
+                    ws_col: self.pty_size.0,
+                    ws_xpixel: 0,
+                    ws_ypixel: 0,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    async fn shell_request(
+        &mut self,
+        channel: ChannelId,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        match self.spawn_pty_shell(channel, session) {
+            Ok(()) => session.channel_success(channel)?,
+            Err(e) => {
+                eprintln!("[sshd] shell_request failed: {}", e);
+                session.channel_failure(channel)?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let cmd_str = String::from_utf8_lossy(data).into_owned();
+        session.channel_success(channel)?;
+        let handle = session.handle();
+        tokio::spawn(async move {
+            let output = tokio::process::Command::new("/bin/sh")
+                .args(["-c", &cmd_str])
+                .env("PATH", "/bin")
+                .output()
+                .await;
+            let code = match output {
+                Ok(out) => {
+                    if !out.stdout.is_empty() {
+                        let _ = handle.data(channel, Bytes::from(out.stdout)).await;
+                    }
+                    if !out.stderr.is_empty() {
+                        let _ = handle.extended_data(channel, 1, Bytes::from(out.stderr)).await;
+                    }
+                    out.status.code().unwrap_or(1) as u32
+                }
+                Err(e) => {
+                    let msg = format!("sshd: exec failed: {}\n", e).into_bytes();
+                    let _ = handle.extended_data(channel, 1, Bytes::from(msg)).await;
+                    127
+                }
+            };
+            let _ = handle.exit_status_request(channel, code).await;
+            let _ = handle.eof(channel).await;
+            let _ = handle.close(channel).await;
+        });
+        Ok(())
+    }
+
+    async fn data(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if let Some(pty) = self.pty_sessions.get(&channel) {
+            let _ = pty.tx.send(data.to_vec());
+        }
+        Ok(())
+    }
+
+    async fn channel_eof(
+        &mut self,
+        channel: ChannelId,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if let Some(mut pty) = self.pty_sessions.remove(&channel) {
+            let _ = pty.child.kill();
+            let _ = pty.child.wait();
+        }
+        Ok(())
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let host_key = load_or_generate_host_key();
+    let config = Arc::new(russh::server::Config {
+        inactivity_timeout: Some(std::time::Duration::from_secs(3600)),
+        auth_rejection_time: std::time::Duration::from_millis(250),
+        auth_rejection_time_initial: Some(std::time::Duration::from_millis(0)),
+        keys: vec![host_key],
+        ..Default::default()
+    });
+
+    let key_count = load_authorized_keys().len();
+    println!(
+        "[sshd] listening on 0.0.0.0:22 (user=root, authorized_keys={}, pass={})",
+        key_count, DEFAULT_PASSWORD
+    );
+    let mut server = SshServer;
+    if let Err(e) = server.run_on_address(config, ("0.0.0.0", 22)).await {
+        eprintln!("[sshd] server error: {}", e);
+        std::process::exit(1);
+    }
+}

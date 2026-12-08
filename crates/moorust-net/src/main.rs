@@ -7,6 +7,7 @@ mod ip;
 mod netconf;
 mod nft;
 mod nl;
+mod ntp;
 mod route;
 mod router;
 mod sockets;
@@ -78,6 +79,7 @@ MooRust network tools (run as `netctl <cmd>` or directly by name)
              router status | stop | start
   diagnose   ping [-c N] [-i S] host   traceroute [-n] [-m N] host    nslookup name
              wget [-q] [-O file] url    http url    telnet host [port]    nc ...
+             ntpdate [-q] [server...]   (netctl ntp [-q] [server...])
 
 Note: the root filesystem lives in RAM, so /etc/network.conf is lost on reboot.
 Bake one into the image with NETWORK_CONF=file ./scripts/build-initramfs.sh";
@@ -96,6 +98,7 @@ fn run_plain(cmd: &str, args: &[String]) -> Option<Result<(), String>> {
         },
         "telnet" => telnet::run_telnet_cli(args),
         "nc" => telnet::run_nc_cli(args),
+        "ntp" | "ntpdate" => ntp::run_ntp(args),
         "wget" => tools::run_wget(args),
         "traceroute" => tools::run_traceroute(args),
         "hostname" => tools::run_hostname(args),

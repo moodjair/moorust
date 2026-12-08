@@ -52,7 +52,7 @@ done
 
 # Multi-call networking symlinks handled by /bin/netctl
 for applet in ping dns nslookup http telnet nc wget traceroute hostname \
-    ifconfig ip route arp netstat ss ifup ifdown dhclient router; do
+    ifconfig ip route arp netstat ss ifup ifdown dhclient ntpdate router; do
     ln -sf netctl "$ROOTFS_DIR/bin/$applet"
 done
 

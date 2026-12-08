@@ -1,436 +1,1133 @@
+//! A GNU nano work-alike.
+
 use std::fs;
-use std::io::{self, Write};
-use std::path::Path;
+use std::io;
 
 use crate::term::{
-    is_tty_stdin, read_key_timeout, term_size, truncate_pad, AltScreenGuard, Key, RawModeGuard,
+    self, char_width, is_tty_stdin, term_size, truncate_pad, truncate_width, write_out,
+    AltScreenGuard, Key, RawModeGuard,
 };
+use crate::ui::{LineInput, RESET, REV};
+
+const TAB: usize = 8;
+const UNDO_LIMIT: usize = 200;
+
+const HELP: &str = "\
+ MooRust nano help
+
+ Control (^) is the Ctrl key, Meta (M-) is Alt (or press Esc first).
+
+ ^G  F1     This help                 ^X  F2     Close (asks to save)
+ ^O  F3     Write out (save as)       ^S         Save
+ ^R         Insert another file       ^C         Show cursor position
+ ^W  F6     Search forward            M-W        Repeat search
+ ^\\  M-R    Search and replace        M-B        Search backward
+ ^/  M-G    Go to line,column         M-C        Toggle case-sensitive search
+
+ ^6  M-A    Set/unset mark            ^K         Cut line or marked text
+ M-6        Copy line or marked text  ^U         Paste
+ M-U        Undo                      M-E        Redo
+
+ ^A  Home   Start of line             ^E  End    End of line
+ ^Y  PgUp   Page up                   ^V  PgDn   Page down
+ M-\\        First line                M-/        Last line
+ Ctrl+Left / Ctrl+Right               Previous / next word
+
+ M-#        Toggle line numbers       M-I        Toggle auto-indent
+ M-X        Toggle the shortcut lines
+
+ Press any key to return.";
+
+type Line = Vec<char>;
+type Pos = (usize, usize);
+
+#[derive(Clone)]
+struct Snapshot {
+    lines: Vec<Line>,
+    cur: Pos,
+    revision: u64,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Edit {
+    None,
+    Typing,
+    Erasing,
+    Cutting,
+    Other,
+}
 
 struct Editor {
-    filename: Option<String>,
-    lines: Vec<String>,
+    name: Option<String>,
+    lines: Vec<Line>,
     cy: usize,
-    cx: usize, // character index (not byte index)
-    row_off: usize,
-    col_off: usize,
-    dirty: bool,
+    cx: usize,
+    want: usize,
+    top: usize,
+    left: usize,
+    mark: Option<Pos>,
+    cutbuf: Vec<Line>,
+    cut_whole_lines: bool,
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
+    revision: u64,
+    saved_revision: u64,
+    next_revision: u64,
+    last_edit: Edit,
     status: String,
-    clipboard: Option<String>,
-    last_search: String,
+    search: String,
+    replace: String,
+    case_sensitive: bool,
+    backward: bool,
+    numbers: bool,
+    help_bar: bool,
+    autoindent: bool,
+    crlf: bool,
+    final_newline: bool,
 }
 
-fn char_to_byte(s: &str, char_idx: usize) -> usize {
-    s.char_indices()
-        .nth(char_idx)
-        .map(|(i, _)| i)
-        .unwrap_or(s.len())
+/// Display column of character index `cx`.
+fn column(line: &[char], cx: usize) -> usize {
+    line.iter().take(cx).fold(0, |col, &c| col + cell_width(c, col))
 }
 
-fn char_len(s: &str) -> usize {
-    s.chars().count()
+fn cell_width(c: char, col: usize) -> usize {
+    match c {
+        '\t' => TAB - col % TAB,
+        c if c.is_control() => 2,
+        c => char_width(c),
+    }
+}
+
+/// Character index closest to display column `want` without passing it.
+fn index_at(line: &[char], want: usize) -> usize {
+    let mut col = 0;
+    for (i, &c) in line.iter().enumerate() {
+        col += cell_width(c, col);
+        if col > want {
+            return i;
+        }
+    }
+    line.len()
+}
+
+fn fold(c: char, case_sensitive: bool) -> char {
+    if case_sensitive {
+        c
+    } else {
+        c.to_lowercase().next().unwrap_or(c)
+    }
+}
+
+/// Find `needle` in `line` starting at or after `from` (or the last start before `from`).
+fn find_in(line: &[char], needle: &[char], from: usize, backward: bool, cs: bool) -> Option<usize> {
+    if needle.is_empty() || needle.len() > line.len() {
+        return None;
+    }
+    let matches = |i: &usize| {
+        line[*i..*i + needle.len()]
+            .iter()
+            .zip(needle)
+            .all(|(&a, &b)| fold(a, cs) == fold(b, cs))
+    };
+    let last = line.len() - needle.len();
+    if backward {
+        (0..from.min(last + 1)).rev().find(matches)
+    } else {
+        (from..=last).find(matches)
+    }
 }
 
 impl Editor {
-    fn open(path: Option<&str>) -> Self {
-        let mut lines = Vec::new();
-        let mut status = String::from("Ctrl+S Save | Ctrl+X Exit | Ctrl+W Search | Ctrl+K Cut");
-        if let Some(p) = path {
-            match fs::read_to_string(p) {
-                Ok(content) => {
-                    for line in content.split('\n') {
-                        lines.push(line.trim_end_matches('\r').to_string());
-                    }
-                    if lines.last().map(|l| l.is_empty()).unwrap_or(false) && lines.len() > 1 {
-                        lines.pop();
-                    }
-                    status = format!("Read {} line(s) from {}", lines.len(), p);
-                }
-                Err(_) => {
-                    status = format!("New file: {}", p);
-                }
-            }
-        }
-        if lines.is_empty() {
-            lines.push(String::new());
-        }
-
-        Self {
-            filename: path.map(|s| s.to_string()),
-            lines,
+    fn new() -> Editor {
+        Editor {
+            name: None,
+            lines: vec![Vec::new()],
             cy: 0,
             cx: 0,
-            row_off: 0,
-            col_off: 0,
-            dirty: false,
-            status,
-            clipboard: None,
-            last_search: String::new(),
+            want: 0,
+            top: 0,
+            left: 0,
+            mark: None,
+            cutbuf: Vec::new(),
+            cut_whole_lines: false,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            revision: 0,
+            saved_revision: 0,
+            next_revision: 1,
+            last_edit: Edit::None,
+            status: String::new(),
+            search: String::new(),
+            replace: String::new(),
+            case_sensitive: false,
+            backward: false,
+            numbers: false,
+            help_bar: true,
+            autoindent: false,
+            crlf: false,
+            final_newline: true,
         }
     }
 
-    fn clamp_cursor(&mut self) {
-        if self.cy >= self.lines.len() {
-            self.cy = self.lines.len().saturating_sub(1);
-        }
-        let max_cx = char_len(&self.lines[self.cy]);
-        if self.cx > max_cx {
-            self.cx = max_cx;
-        }
-    }
-
-    fn scroll(&mut self, view_rows: usize, view_cols: usize) {
-        if self.cy < self.row_off {
-            self.row_off = self.cy;
-        }
-        if self.cy >= self.row_off + view_rows {
-            self.row_off = self.cy - view_rows + 1;
-        }
-        if self.cx < self.col_off {
-            self.col_off = self.cx;
-        }
-        if self.cx >= self.col_off + view_cols {
-            self.col_off = self.cx - view_cols + 1;
-        }
-    }
-
-    fn draw(&mut self) {
-        let (cols, rows) = term_size();
-        let view_rows = rows.saturating_sub(3).max(1);
-        let gutter = 5usize; // "1234 "
-        let text_cols = cols.saturating_sub(gutter).max(1);
-        self.clamp_cursor();
-        self.scroll(view_rows, text_cols);
-
-        let mut buf = String::with_capacity(cols * rows + 256);
-        buf.push_str("\x1b[?25l\x1b[H");
-
-        // Header bar (inverted)
-        let title_name = self.filename.as_deref().unwrap_or("[New Buffer]");
-        let mod_tag = if self.dirty { " [Modified]" } else { "" };
-        let pos_info = format!("Ln {}, Col {} ", self.cy + 1, self.cx + 1);
-        let left = format!("  MooRust Nano 0.4  |  {}{}", title_name, mod_tag);
-        let pad_w = cols.saturating_sub(pos_info.len());
-        buf.push_str("\x1b[7m");
-        buf.push_str(&truncate_pad(&left, pad_w));
-        buf.push_str(&truncate_pad(&pos_info, cols - pad_w));
-        buf.push_str("\x1b[0m\r\n");
-
-        // Text viewport
-        for r in 0..view_rows {
-            let file_row = self.row_off + r;
-            buf.push_str("\x1b[2K");
-            if file_row < self.lines.len() {
-                buf.push_str(&format!("\x1b[90m{:>4}\x1b[0m ", file_row + 1));
-                let line = &self.lines[file_row];
-                let visible: String = line
-                    .chars()
-                    .skip(self.col_off)
-                    .take(text_cols)
-                    .collect();
-                buf.push_str(&visible);
-            } else {
-                buf.push_str("\x1b[90m   ~\x1b[0m");
+    /// A missing file is a new buffer; any other failure is reported so nothing gets overwritten.
+    fn open(&mut self, path: &str) -> Result<(), String> {
+        self.name = Some(path.to_string());
+        match fs::read(path) {
+            Ok(bytes) => {
+                if bytes.contains(&0) {
+                    return Err(format!("{}: is a binary file", path));
+                }
+                let text =
+                    String::from_utf8(bytes).map_err(|_| format!("{}: not valid UTF-8", path))?;
+                self.set_text(&text);
+                self.status = format!("[ Read {} lines ]", self.lines.len());
+                Ok(())
             }
-            buf.push_str("\r\n");
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.status = "[ New File ]".into();
+                Ok(())
+            }
+            Err(e) => Err(format!("{}: {}", path, e)),
         }
-
-        // Status message row
-        buf.push_str("\x1b[2K\x1b[33m ");
-        buf.push_str(&truncate_pad(&self.status, cols.saturating_sub(1)));
-        buf.push_str("\x1b[0m\r\n");
-
-        // Bottom shortcut bar
-        let help = " ^S Save   ^X Exit   ^W WhereIs   ^K CutLine   ^U Paste   ^G Help";
-        buf.push_str("\x1b[2K\x1b[7m");
-        buf.push_str(&truncate_pad(help, cols));
-        buf.push_str("\x1b[0m");
-
-        // Position cursor
-        let screen_y = (self.cy - self.row_off) + 2;
-        let screen_x = gutter + (self.cx - self.col_off) + 1;
-        buf.push_str(&format!("\x1b[{};{}H\x1b[?25h", screen_y, screen_x));
-
-        let mut out = io::stdout();
-        let _ = out.write_all(buf.as_bytes());
-        let _ = out.flush();
     }
 
-    fn prompt(&mut self, label: &str, initial: &str) -> Option<String> {
-        let (cols, rows) = term_size();
-        let mut input = initial.to_string();
-        loop {
-            let mut out = io::stdout();
-            let line = format!(" {}: {}", label, input);
-            let _ = write!(
-                out,
-                "\x1b[{};1H\x1b[2K\x1b[7m{}\x1b[0m\x1b[{};{}H\x1b[?25h",
-                rows - 1,
-                truncate_pad(&line, cols),
-                rows - 1,
-                (label.len() + 3 + input.chars().count()).min(cols) + 1
-            );
-            let _ = out.flush();
+    fn set_text(&mut self, text: &str) {
+        // Treat as DOS format only if every line ends in CRLF, so saving changes nothing else.
+        let newlines = text.matches('\n').count();
+        self.crlf = newlines > 0 && text.matches("\r\n").count() == newlines;
+        self.final_newline = text.is_empty() || text.ends_with('\n');
+        self.lines = text
+            .split('\n')
+            .map(|l| {
+                let l = if self.crlf {
+                    l.strip_suffix('\r').unwrap_or(l)
+                } else {
+                    l
+                };
+                l.chars().collect()
+            })
+            .collect();
+        if text.ends_with('\n') {
+            self.lines.pop();
+        }
+        if self.lines.is_empty() {
+            self.lines.push(Vec::new());
+        }
+    }
 
-            let Some(key) = read_key_timeout(-1) else {
-                continue;
+    fn text(&self) -> String {
+        let eol = if self.crlf { "\r\n" } else { "\n" };
+        let mut out = self
+            .lines
+            .iter()
+            .map(|l| l.iter().collect::<String>())
+            .collect::<Vec<_>>()
+            .join(eol);
+        let empty = self.lines.len() == 1 && self.lines[0].is_empty();
+        if self.final_newline && !empty {
+            out.push_str(eol);
+        }
+        out
+    }
+
+    fn modified(&self) -> bool {
+        self.revision != self.saved_revision
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            lines: self.lines.clone(),
+            cur: (self.cy, self.cx),
+            revision: self.revision,
+        }
+    }
+
+    /// Call before changing the buffer. Runs of the same kind share one undo step.
+    fn begin(&mut self, kind: Edit) {
+        if kind == Edit::Other || kind != self.last_edit {
+            if self.undo.len() == UNDO_LIMIT {
+                self.undo.remove(0);
+            }
+            let s = self.snapshot();
+            self.undo.push(s);
+        }
+        self.last_edit = kind;
+        self.redo.clear();
+        self.revision = self.next_revision;
+        self.next_revision += 1;
+    }
+
+    fn history(&mut self, redo: bool) {
+        let popped = if redo {
+            self.redo.pop()
+        } else {
+            self.undo.pop()
+        };
+        let Some(s) = popped else {
+            self.status = format!("[ Nothing to {} ]", if redo { "redo" } else { "undo" });
+            return;
+        };
+        let current = self.snapshot();
+        if redo {
+            self.undo.push(current);
+        } else {
+            self.redo.push(current);
+        }
+        self.lines = s.lines;
+        (self.cy, self.cx) = s.cur;
+        self.revision = s.revision;
+        self.mark = None;
+        self.last_edit = Edit::None;
+        self.status = if redo { "[ Redone ]" } else { "[ Undone ]" }.into();
+    }
+
+    fn insert_char(&mut self, c: char) {
+        self.begin(Edit::Typing);
+        self.lines[self.cy].insert(self.cx, c);
+        self.cx += 1;
+    }
+
+    fn newline(&mut self) {
+        self.begin(Edit::Other);
+        let mut rest = self.lines[self.cy].split_off(self.cx);
+        let mut indent = 0;
+        if self.autoindent {
+            let lead: Line = self.lines[self.cy]
+                .iter()
+                .take_while(|c| **c == ' ' || **c == '\t')
+                .copied()
+                .collect();
+            indent = lead.len();
+            rest.splice(0..0, lead);
+        }
+        self.cy += 1;
+        self.cx = indent;
+        self.lines.insert(self.cy, rest);
+    }
+
+    fn delete_forward(&mut self) {
+        if self.cx < self.lines[self.cy].len() {
+            self.begin(Edit::Erasing);
+            self.lines[self.cy].remove(self.cx);
+        } else if self.cy + 1 < self.lines.len() {
+            self.begin(Edit::Erasing);
+            let next = self.lines.remove(self.cy + 1);
+            self.lines[self.cy].extend(next);
+        }
+    }
+
+    fn backspace(&mut self) {
+        if self.cx > 0 {
+            self.cx -= 1;
+            self.delete_forward();
+        } else if self.cy > 0 {
+            self.cy -= 1;
+            self.cx = self.lines[self.cy].len();
+            self.delete_forward();
+        }
+    }
+
+    /// The marked region as an ordered pair of positions.
+    fn region(&self) -> Option<(Pos, Pos)> {
+        let m = self.mark?;
+        let c = (self.cy, self.cx);
+        Some((m.min(c), m.max(c)))
+    }
+
+    fn extract(&self, (a, b): (Pos, Pos)) -> Vec<Line> {
+        if a.0 == b.0 {
+            return vec![self.lines[a.0][a.1..b.1].to_vec()];
+        }
+        let mut out = vec![self.lines[a.0][a.1..].to_vec()];
+        out.extend_from_slice(&self.lines[a.0 + 1..b.0]);
+        out.push(self.lines[b.0][..b.1].to_vec());
+        out
+    }
+
+    fn cut(&mut self) {
+        if let Some((a, b)) = self.region() {
+            self.cutbuf = self.extract((a, b));
+            self.cut_whole_lines = false;
+            self.begin(Edit::Other);
+            let tail = self.lines[b.0][b.1..].to_vec();
+            self.lines[a.0].truncate(a.1);
+            self.lines[a.0].extend(tail);
+            self.lines.drain(a.0 + 1..=b.0);
+            (self.cy, self.cx) = a;
+            self.mark = None;
+            return;
+        }
+        // Consecutive ^K collects several lines into one cut buffer.
+        if self.last_edit != Edit::Cutting {
+            self.cutbuf.clear();
+        }
+        self.cut_whole_lines = true;
+        self.begin(Edit::Cutting);
+        if self.cy + 1 < self.lines.len() {
+            self.cutbuf.push(self.lines.remove(self.cy));
+        } else {
+            let last = std::mem::take(&mut self.lines[self.cy]);
+            self.cutbuf.push(last);
+        }
+        self.cx = 0;
+    }
+
+    fn copy(&mut self) {
+        if let Some(r) = self.region() {
+            self.cutbuf = self.extract(r);
+            self.cut_whole_lines = false;
+            self.mark = None;
+        } else {
+            self.cutbuf = vec![self.lines[self.cy].clone()];
+            self.cut_whole_lines = true;
+            self.cy = (self.cy + 1).min(self.lines.len() - 1);
+            self.cx = 0;
+        }
+        self.status = "[ Copied ]".into();
+    }
+
+    fn insert_block(&mut self, block: &[Line], whole_lines: bool) {
+        if block.is_empty() {
+            return;
+        }
+        self.begin(Edit::Other);
+        // Whole lines carry their final newline, so they also land at the cursor.
+        let mut block = block.to_vec();
+        if whole_lines {
+            block.push(Vec::new());
+        }
+        let tail = self.lines[self.cy].split_off(self.cx);
+        self.lines[self.cy].extend_from_slice(&block[0]);
+        for (i, l) in block.iter().enumerate().skip(1) {
+            self.lines.insert(self.cy + i, l.clone());
+        }
+        self.cy += block.len() - 1;
+        self.cx = self.lines[self.cy].len();
+        self.lines[self.cy].extend(tail);
+    }
+
+    fn word_move(&mut self, forward: bool) {
+        let is_word = |c: &char| c.is_alphanumeric() || *c == '_';
+        if forward {
+            let line = &self.lines[self.cy];
+            while self.cx < line.len() && is_word(&line[self.cx]) {
+                self.cx += 1;
+            }
+            while self.cx < line.len() && !is_word(&line[self.cx]) {
+                self.cx += 1;
+            }
+            if self.cx == line.len() && self.cy + 1 < self.lines.len() {
+                self.cy += 1;
+                self.cx = 0;
+            }
+        } else {
+            if self.cx == 0 && self.cy > 0 {
+                self.cy -= 1;
+                self.cx = self.lines[self.cy].len();
+            }
+            let line = &self.lines[self.cy];
+            while self.cx > 0 && !is_word(&line[self.cx - 1]) {
+                self.cx -= 1;
+            }
+            while self.cx > 0 && is_word(&line[self.cx - 1]) {
+                self.cx -= 1;
+            }
+        }
+    }
+
+    /// Next occurrence from the cursor, wrapping around. `inclusive` allows a hit at the cursor.
+    fn find_next(&self, inclusive: bool) -> Option<(Pos, bool)> {
+        let needle: Line = self.search.chars().collect();
+        let n = self.lines.len();
+        for step in 0..=n {
+            let y = if self.backward {
+                (self.cy + n - step % n) % n
+            } else {
+                (self.cy + step) % n
             };
-            match key {
-                Key::Enter => return Some(input),
+            let from = match (step, self.backward) {
+                (0, false) => self.cx + !inclusive as usize,
+                (0, true) => self.cx,
+                (_, false) => 0,
+                (_, true) => usize::MAX,
+            };
+            if let Some(x) = find_in(&self.lines[y], &needle, from, self.backward, self.case_sensitive)
+            {
+                let wrapped = if self.backward {
+                    (y, x) >= (self.cy, self.cx)
+                } else {
+                    (y, x) < (self.cy, self.cx)
+                };
+                return Some(((y, x), wrapped));
+            }
+        }
+        None
+    }
+
+    fn repeat_search(&mut self) {
+        if self.search.is_empty() {
+            self.status = "[ No current search pattern ]".into();
+            return;
+        }
+        match self.find_next(false) {
+            Some((p, wrapped)) => {
+                (self.cy, self.cx) = p;
+                if wrapped {
+                    self.status = "[ Search Wrapped ]".into();
+                }
+            }
+            None => self.status = format!("[ \"{}\" not found ]", self.search),
+        }
+    }
+
+    // ───────────── screen ─────────────
+
+    fn gutter(&self) -> usize {
+        if self.numbers {
+            self.lines.len().to_string().len() + 1
+        } else {
+            0
+        }
+    }
+
+    /// Rows available for text.
+    fn text_rows(&self) -> usize {
+        let rows = term_size().1;
+        rows.saturating_sub(if self.help_bar { 5 } else { 3 }).max(1)
+    }
+
+    fn render_line(&self, y: usize, left: usize, width: usize, region: Option<(Pos, Pos)>) -> String {
+        let mut out = String::new();
+        let mut col = 0;
+        let mut inverted = false;
+        for (x, &c) in self.lines[y].iter().enumerate() {
+            let w = cell_width(c, col);
+            let selected = region.is_some_and(|(a, b)| (y, x) >= a && (y, x) < b);
+            if col >= left + width {
+                break;
+            }
+            if col + w > left {
+                if selected != inverted {
+                    out.push_str(if selected { REV } else { RESET });
+                    inverted = selected;
+                }
+                let visible = (col + w).min(left + width) - col.max(left);
+                match c {
+                    '\t' => out.push_str(&" ".repeat(visible)),
+                    c if visible < w => out.push_str(&" ".repeat(visible.min(char_width(c)))),
+                    c if c.is_control() => {
+                        out.push('^');
+                        out.push(((c as u8) ^ 0x40) as char);
+                    }
+                    c => out.push(c),
+                }
+            }
+            col += w;
+        }
+        if inverted {
+            out.push_str(RESET);
+        }
+        out
+    }
+
+    /// Draw the whole screen; `prompt` replaces the status line while asking something.
+    fn draw(&mut self, prompt: Option<(&str, &LineInput)>, keys: &[(&str, &str)]) {
+        let (cols, rows) = term_size();
+        let height = self.text_rows();
+        let gutter = self.gutter();
+        let width = cols.saturating_sub(gutter).max(1);
+        self.cy = self.cy.min(self.lines.len() - 1);
+        self.cx = self.cx.min(self.lines[self.cy].len());
+        if self.cy < self.top {
+            self.top = self.cy;
+        }
+        if self.cy >= self.top + height {
+            self.top = self.cy + 1 - height;
+        }
+        let col = column(&self.lines[self.cy], self.cx);
+        if col < self.left {
+            self.left = col.saturating_sub(width / 2);
+        }
+        if col >= self.left + width {
+            self.left = col + 1 - width / 2;
+        }
+
+        let mut f = String::from("\x1b[?25l\x1b[H");
+        let name = self.name.as_deref().unwrap_or("New Buffer");
+        let title = format!(
+            "  MooRust nano    {}{}",
+            name,
+            if self.modified() { "  Modified" } else { "" }
+        );
+        f.push_str(REV);
+        f.push_str(&truncate_pad(&title, cols));
+        f.push_str(RESET);
+        f.push_str("\r\n\x1b[2K\r\n");
+
+        let region = self.region();
+        for r in 0..height {
+            f.push_str("\x1b[2K");
+            let y = self.top + r;
+            if y < self.lines.len() {
+                if gutter > 0 {
+                    f.push_str(&format!("\x1b[90m{:>w$}\x1b[0m ", y + 1, w = gutter - 1));
+                }
+                // Only the cursor line scrolls sideways, as in nano.
+                let left = if y == self.cy { self.left } else { 0 };
+                f.push_str(&self.render_line(y, left, width, region));
+            }
+            f.push_str("\r\n");
+        }
+
+        // Row `rows - 2` (or the last one without help): status or prompt.
+        f.push_str("\x1b[2K");
+        let mut cursor = (self.cy - self.top + 3, gutter + col.saturating_sub(self.left) + 1);
+        let status_row = if self.help_bar { rows - 2 } else { rows };
+        if let Some((label, input)) = prompt {
+            let label = truncate_width(label, cols.saturating_sub(12));
+            let used = term::str_width(&label) + 2;
+            let (view, at) = input.view(cols.saturating_sub(used).max(1));
+            f.push_str(REV);
+            f.push_str(&truncate_pad(&format!("{}: {}", label, view), cols));
+            f.push_str(RESET);
+            cursor = (status_row, used + at + 1);
+        } else if !self.status.is_empty() {
+            let s = truncate_width(&self.status, cols);
+            let pad = (cols - term::str_width(&s)) / 2;
+            f.push_str(&format!("{}{}{}{}", " ".repeat(pad), REV, s, RESET));
+        }
+
+        if self.help_bar {
+            let per = keys.len().div_ceil(2);
+            let cell = (cols / per.max(1)).max(10);
+            for row in 0..2 {
+                f.push_str("\r\n\x1b[2K");
+                let mut used = 0;
+                for pair in keys.chunks(2) {
+                    if used + cell > cols {
+                        break;
+                    }
+                    let (k, label) = pair.get(row).copied().unwrap_or(("", ""));
+                    let rest = cell - k.len().min(cell);
+                    f.push_str(&format!(
+                        "{}{}{}{}",
+                        REV,
+                        k,
+                        RESET,
+                        truncate_pad(&format!(" {}", label), rest)
+                    ));
+                    used += cell;
+                }
+            }
+        }
+        f.push_str(&format!("\x1b[{};{}H\x1b[?25h", cursor.0, cursor.1));
+        write_out(&f);
+    }
+
+    fn main_keys() -> &'static [(&'static str, &'static str)] {
+        &[
+            ("^G", "Help"),
+            ("^X", "Exit"),
+            ("^O", "Write Out"),
+            ("^R", "Read File"),
+            ("^W", "Where Is"),
+            ("^\\", "Replace"),
+            ("^K", "Cut"),
+            ("^U", "Paste"),
+            ("^C", "Location"),
+            ("^/", "Go To Line"),
+            ("M-U", "Undo"),
+            ("M-E", "Redo"),
+        ]
+    }
+
+    /// Ask for a line of text. `None` means the user cancelled.
+    fn ask(&mut self, label: &str, initial: &str) -> Option<String> {
+        let mut input = LineInput::new(initial);
+        loop {
+            self.draw(
+                Some((label, &input)),
+                &[("^C", "Cancel"), ("", ""), ("M-C", "Case Sens"), ("M-B", "Backwards")],
+            );
+            match term::wait_key() {
+                Key::Enter => return Some(input.text()),
                 Key::Esc | Key::Ctrl('c') => {
-                    self.status = "Cancelled.".to_string();
+                    self.status = "[ Cancelled ]".into();
                     return None;
                 }
-                Key::Backspace => {
-                    input.pop();
+                Key::Alt('c') => self.case_sensitive = !self.case_sensitive,
+                Key::Alt('b') => self.backward = !self.backward,
+                k => {
+                    input.handle(k);
                 }
-                Key::Char(c) => input.push(c),
+            }
+        }
+    }
+
+    /// Yes/No/(All)/Cancel question. Returns 'y', 'n', 'a' or `None`.
+    fn confirm(&mut self, label: &str, all: bool) -> Option<char> {
+        let keys: &[(&str, &str)] = if all {
+            &[("Y", "Yes"), ("N", "No"), ("A", "All"), ("^C", "Cancel")]
+        } else {
+            &[("Y", "Yes"), ("N", "No"), ("^C", "Cancel"), ("", "")]
+        };
+        loop {
+            self.draw(Some((label, &LineInput::default())), keys);
+            match term::wait_key() {
+                Key::Char('y' | 'Y') => return Some('y'),
+                Key::Char('n' | 'N') => return Some('n'),
+                Key::Char('a' | 'A') if all => return Some('a'),
+                Key::Ctrl('c') | Key::Esc => {
+                    self.status = "[ Cancelled ]".into();
+                    return None;
+                }
                 _ => {}
             }
         }
     }
 
-    fn save(&mut self) -> bool {
-        if self.filename.is_none() {
-            match self.prompt("File Name to Write", "") {
-                Some(name) if !name.trim().is_empty() => {
-                    self.filename = Some(name.trim().to_string());
-                }
-                _ => return false,
-            }
-        }
-        let Some(ref path) = self.filename else {
-            return false;
-        };
-        if let Some(parent) = Path::new(path).parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = fs::create_dir_all(parent);
-            }
-        }
-        let mut content = self.lines.join("\n");
-        content.push('\n');
-        match fs::write(path, content.as_bytes()) {
+    // ───────────── commands ─────────────
+
+    fn write_file(&mut self, path: &str) -> bool {
+        match fs::write(path, self.text()) {
             Ok(()) => {
-                self.dirty = false;
-                self.status = format!("Wrote {} line(s) to {}", self.lines.len(), path);
+                self.name = Some(path.to_string());
+                self.saved_revision = self.revision;
+                self.last_edit = Edit::None;
+                self.status = format!("[ Wrote {} lines ]", self.lines.len());
                 true
             }
             Err(e) => {
-                self.status = format!("Error saving {}: {}", path, e);
+                self.status = format!("[ Error writing {}: {} ]", path, e);
                 false
             }
         }
     }
 
-    fn search(&mut self) {
-        let init = self.last_search.clone();
-        let Some(query) = self.prompt("Search", &init) else {
-            return;
+    fn write_out_prompt(&mut self) -> bool {
+        let current = self.name.clone().unwrap_or_default();
+        let Some(path) = self.ask("File Name to Write", &current) else {
+            return false;
         };
-        if query.is_empty() {
-            return;
+        if path.is_empty() {
+            self.status = "[ Cancelled ]".into();
+            return false;
         }
-        self.last_search = query.clone();
-        let q_low = query.to_lowercase();
-
-        let total = self.lines.len();
-        for offset in 0..=total {
-            let row = (self.cy + offset) % total;
-            let line_low = self.lines[row].to_lowercase();
-            let start_char = if offset == 0 { self.cx + 1 } else { 0 };
-            let start_byte = char_to_byte(&line_low, start_char);
-            if start_byte <= line_low.len() {
-                if let Some(rel_b) = line_low[start_byte..].find(&q_low) {
-                    let match_b = start_byte + rel_b;
-                    self.cy = row;
-                    self.cx = line_low[..match_b].chars().count();
-                    self.status = format!("Found '{}'", query);
-                    return;
-                }
+        if path != current && fs::metadata(&path).is_ok() {
+            let q = format!("File \"{}\" exists; OVERWRITE?", path);
+            if self.confirm(&q, false) != Some('y') {
+                return false;
             }
         }
-        self.status = format!("'{}' not found", query);
+        self.write_file(&path)
     }
 
-    fn insert_char(&mut self, ch: char) {
-        let b = char_to_byte(&self.lines[self.cy], self.cx);
-        self.lines[self.cy].insert(b, ch);
-        self.cx += 1;
-        self.dirty = true;
-    }
-
-    fn insert_newline(&mut self) {
-        let b = char_to_byte(&self.lines[self.cy], self.cx);
-        let rest = self.lines[self.cy].split_off(b);
-        self.cy += 1;
-        self.cx = 0;
-        self.lines.insert(self.cy, rest);
-        self.dirty = true;
-    }
-
-    fn backspace(&mut self) {
-        if self.cx > 0 {
-            let b_end = char_to_byte(&self.lines[self.cy], self.cx);
-            let b_start = char_to_byte(&self.lines[self.cy], self.cx - 1);
-            self.lines[self.cy].drain(b_start..b_end);
-            self.cx -= 1;
-            self.dirty = true;
-        } else if self.cy > 0 {
-            let current = self.lines.remove(self.cy);
-            self.cy -= 1;
-            self.cx = char_len(&self.lines[self.cy]);
-            self.lines[self.cy].push_str(&current);
-            self.dirty = true;
+    fn save(&mut self) -> bool {
+        match self.name.clone() {
+            Some(n) => self.write_file(&n),
+            None => self.write_out_prompt(),
         }
     }
 
-    fn delete_char(&mut self) {
-        let len = char_len(&self.lines[self.cy]);
-        if self.cx < len {
-            let b_start = char_to_byte(&self.lines[self.cy], self.cx);
-            let b_end = char_to_byte(&self.lines[self.cy], self.cx + 1);
-            self.lines[self.cy].drain(b_start..b_end);
-            self.dirty = true;
-        } else if self.cy + 1 < self.lines.len() {
-            let next = self.lines.remove(self.cy + 1);
-            self.lines[self.cy].push_str(&next);
-            self.dirty = true;
-        }
-    }
-
-    fn confirm_quit(&mut self) -> bool {
-        if !self.dirty {
+    /// True when the editor should close.
+    fn exit(&mut self) -> bool {
+        if !self.modified() {
             return true;
         }
-        let (cols, rows) = term_size();
-        let mut out = io::stdout();
-        let msg = " Save modified buffer before exit? (Y = Yes, N = No, Esc = Cancel) ";
-        let _ = write!(
-            out,
-            "\x1b[{};1H\x1b[2K\x1b[7m{}\x1b[0m",
-            rows - 1,
-            truncate_pad(msg, cols)
-        );
-        let _ = out.flush();
-        loop {
-            if let Some(k) = read_key_timeout(-1) {
-                match k {
-                    Key::Char('y') | Key::Char('Y') => return self.save(),
-                    Key::Char('n') | Key::Char('N') => return true,
-                    Key::Esc | Key::Ctrl('c') => {
-                        self.status = "Exit cancelled.".to_string();
-                        return false;
-                    }
-                    _ => {}
+        match self.confirm("Save modified buffer?", false) {
+            Some('y') => self.write_out_prompt(),
+            Some('n') => true,
+            _ => false,
+        }
+    }
+
+    fn insert_file(&mut self) {
+        let Some(path) = self.ask("File to insert", "") else {
+            return;
+        };
+        match fs::read_to_string(&path) {
+            Ok(text) => {
+                let block: Vec<Line> = text.lines().map(|l| l.chars().collect()).collect();
+                let n = block.len();
+                self.insert_block(&block, true);
+                self.status = format!("[ Inserted {} lines ]", n);
+            }
+            Err(e) => self.status = format!("[ Error reading {}: {} ]", path, e),
+        }
+    }
+
+    fn search_prompt(&mut self) {
+        let label = if self.search.is_empty() {
+            "Search".to_string()
+        } else {
+            format!("Search [{}]", self.search)
+        };
+        let Some(q) = self.ask(&label, "") else {
+            return;
+        };
+        if !q.is_empty() {
+            self.search = q;
+        }
+        self.repeat_search();
+    }
+
+    fn replace_prompt(&mut self) {
+        let label = if self.search.is_empty() {
+            "Search (to replace)".to_string()
+        } else {
+            format!("Search (to replace) [{}]", self.search)
+        };
+        let Some(q) = self.ask(&label, "") else {
+            return;
+        };
+        if !q.is_empty() {
+            self.search = q;
+        }
+        if self.search.is_empty() {
+            return;
+        }
+        let Some(with) = self.ask("Replace with", "") else {
+            return;
+        };
+        self.replace = with;
+        let with: Line = self.replace.chars().collect();
+        let len = self.search.chars().count();
+        let backward = std::mem::replace(&mut self.backward, false);
+        let start = (self.cy, self.cx);
+        let (mut all, mut count, mut inclusive, mut wrapped) = (false, 0, true, false);
+        // One pass over the buffer: stop once the search comes back round to the start.
+        while let Some((p, w)) = self.find_next(inclusive) {
+            wrapped |= w;
+            if wrapped && p >= start {
+                break;
+            }
+            (self.cy, self.cx) = p;
+            let answer = if all {
+                Some('y')
+            } else {
+                self.mark = Some((p.0, p.1 + len));
+                let a = self.confirm("Replace this instance?", true);
+                self.mark = None;
+                a
+            };
+            match answer {
+                Some(a @ ('y' | 'a')) => {
+                    all |= a == 'a';
+                    self.begin(Edit::Other);
+                    self.lines[p.0].splice(p.1..p.1 + len, with.iter().copied());
+                    count += 1;
+                    self.cx = p.1 + with.len();
+                    inclusive = true;
                 }
+                Some(_) => inclusive = false,
+                None => break,
             }
         }
+        self.backward = backward;
+        self.status = format!(
+            "[ Replaced {} occurrence{} ]",
+            count,
+            if count == 1 { "" } else { "s" }
+        );
+    }
+
+    fn goto_prompt(&mut self) {
+        let Some(s) = self.ask("Enter line number, column number", "") else {
+            return;
+        };
+        let mut parts = s.split([',', ' ', ':']).filter(|p| !p.is_empty());
+        let line = parts.next().and_then(|p| p.parse::<i64>().ok());
+        let col = parts.next().and_then(|p| p.parse::<usize>().ok());
+        match line {
+            Some(l) => self.goto(l, col.unwrap_or(1)),
+            None => self.status = "[ Invalid line or column number ]".into(),
+        }
+    }
+
+    /// 1-based; a negative line counts from the end.
+    fn goto(&mut self, line: i64, col: usize) {
+        let n = self.lines.len() as i64;
+        let l = if line < 0 { n + line + 1 } else { line };
+        self.cy = (l.clamp(1, n) - 1) as usize;
+        self.cx = col.saturating_sub(1).min(self.lines[self.cy].len());
+    }
+
+    fn location(&mut self) {
+        let before: usize = self.lines[..self.cy].iter().map(|l| l.len() + 1).sum();
+        let total: usize = self.lines.iter().map(|l| l.len() + 1).sum();
+        self.status = format!(
+            "[ line {}/{} ({}%), col {}/{}, char {}/{} ]",
+            self.cy + 1,
+            self.lines.len(),
+            (self.cy + 1) * 100 / self.lines.len(),
+            column(&self.lines[self.cy], self.cx) + 1,
+            column(&self.lines[self.cy], self.lines[self.cy].len()) + 1,
+            before + self.cx,
+            total
+        );
+    }
+
+    fn show_help(&self) {
+        let rows = term_size().1;
+        let mut f = String::from("\x1b[?25l\x1b[H\x1b[2J");
+        for line in HELP.lines().take(rows) {
+            f.push_str(line);
+            f.push_str("\r\n");
+        }
+        write_out(f.trim_end());
+        term::wait_key();
+    }
+
+    /// Handle one key. Returns true when the editor should close.
+    fn key(&mut self, key: Key) -> bool {
+        let page = self.text_rows().saturating_sub(1).max(1);
+        let vertical = matches!(
+            key,
+            Key::Up
+                | Key::Down
+                | Key::PageUp
+                | Key::PageDown
+                | Key::Ctrl('p' | 'n' | 'y' | 'v')
+        );
+        self.status.clear();
+        let edit_before = self.revision;
+        match key {
+            Key::Ctrl('x') | Key::F(2) => return self.exit(),
+            Key::Ctrl('g') | Key::F(1) => self.show_help(),
+            Key::Ctrl('o') | Key::F(3) => {
+                self.write_out_prompt();
+            }
+            Key::Ctrl('s') => {
+                self.save();
+            }
+            Key::Ctrl('r') | Key::F(5) => self.insert_file(),
+            Key::Ctrl('w') | Key::F(6) => self.search_prompt(),
+            Key::Alt('w') => self.repeat_search(),
+            Key::Ctrl('q') => {
+                self.backward = true;
+                self.search_prompt();
+                self.backward = false;
+            }
+            Key::CtrlBackslash | Key::Alt('r') => self.replace_prompt(),
+            Key::CtrlUnderscore | Key::Alt('g') => self.goto_prompt(),
+            Key::Ctrl('c') => self.location(),
+
+            Key::CtrlCaret | Key::CtrlSpace | Key::Alt('a') => {
+                if self.mark.take().is_none() {
+                    self.mark = Some((self.cy, self.cx));
+                    self.status = "[ Mark Set ]".into();
+                } else {
+                    self.status = "[ Mark Unset ]".into();
+                }
+            }
+            Key::Ctrl('k') => self.cut(),
+            Key::Alt('6') => self.copy(),
+            Key::Ctrl('u') => {
+                let (block, whole) = (self.cutbuf.clone(), self.cut_whole_lines);
+                self.insert_block(&block, whole);
+                self.mark = None;
+            }
+            Key::Alt('u') => self.history(false),
+            Key::Alt('e') => self.history(true),
+
+            Key::Up | Key::Ctrl('p') => self.cy = self.cy.saturating_sub(1),
+            Key::Down | Key::Ctrl('n') => self.cy = (self.cy + 1).min(self.lines.len() - 1),
+            Key::PageUp | Key::Ctrl('y') => self.cy = self.cy.saturating_sub(page),
+            Key::PageDown | Key::Ctrl('v') => {
+                self.cy = (self.cy + page).min(self.lines.len() - 1)
+            }
+            Key::Left | Key::Ctrl('b') => {
+                if self.cx > 0 {
+                    self.cx -= 1;
+                } else if self.cy > 0 {
+                    self.cy -= 1;
+                    self.cx = self.lines[self.cy].len();
+                }
+            }
+            Key::Right | Key::Ctrl('f') => {
+                if self.cx < self.lines[self.cy].len() {
+                    self.cx += 1;
+                } else if self.cy + 1 < self.lines.len() {
+                    self.cy += 1;
+                    self.cx = 0;
+                }
+            }
+            Key::CtrlLeft => self.word_move(false),
+            Key::CtrlRight => self.word_move(true),
+            Key::Home | Key::Ctrl('a') => self.cx = 0,
+            Key::End | Key::Ctrl('e') => self.cx = self.lines[self.cy].len(),
+            Key::Alt('\\') | Key::CtrlHome => (self.cy, self.cx) = (0, 0),
+            Key::Alt('/') | Key::CtrlEnd => {
+                self.cy = self.lines.len() - 1;
+                self.cx = self.lines[self.cy].len();
+            }
+
+            Key::Enter => self.newline(),
+            Key::Backspace => self.backspace(),
+            Key::Delete | Key::Ctrl('d') => self.delete_forward(),
+            Key::Tab => self.insert_char('\t'),
+            Key::Char(c) => self.insert_char(c),
+
+            Key::Alt('#' | 'n') => self.numbers = !self.numbers,
+            Key::Alt('x') => self.help_bar = !self.help_bar,
+            Key::Alt('i') => {
+                self.autoindent = !self.autoindent;
+                self.status = format!(
+                    "[ Auto indent {} ]",
+                    if self.autoindent { "enabled" } else { "disabled" }
+                );
+            }
+            Key::Alt('c') => self.case_sensitive = !self.case_sensitive,
+            Key::Esc => {}
+            _ => self.status = "[ Unknown command ]".into(),
+        }
+        // Moving the cursor ends the current run of typing / cutting.
+        if self.revision == edit_before && !matches!(key, Key::Alt('u' | 'e')) {
+            self.last_edit = Edit::None;
+        }
+        // Any edit while marking invalidates positions that may no longer exist.
+        if self.revision != edit_before {
+            self.mark = None;
+        }
+        self.cy = self.cy.min(self.lines.len() - 1);
+        if vertical {
+            self.cx = index_at(&self.lines[self.cy], self.want);
+        } else {
+            self.cx = self.cx.min(self.lines[self.cy].len());
+            self.want = column(&self.lines[self.cy], self.cx);
+        }
+        false
     }
 }
 
-pub fn run_nano(path: Option<&str>) -> i32 {
-    if !is_tty_stdin() {
-        eprintln!("nano: standard input is not a TTY");
-        return 1;
-    }
+fn run(mut ed: Editor, line: Option<(i64, usize)>) -> i32 {
     let Ok(_raw) = RawModeGuard::acquire() else {
         eprintln!("nano: failed to enter raw terminal mode");
         return 1;
     };
     let _alt = AltScreenGuard::enter();
-    let mut ed = Editor::open(path);
-
+    if let Some((l, c)) = line {
+        ed.goto(l, c);
+        ed.want = column(&ed.lines[ed.cy], ed.cx);
+    }
     loop {
-        ed.draw();
-        let Some(key) = read_key_timeout(-1) else {
-            continue;
-        };
-        let (_, rows) = term_size();
-        let page = rows.saturating_sub(4).max(1);
-
-        match key {
-            Key::Ctrl('s') | Key::Ctrl('o') => {
-                ed.save();
-            }
-            Key::Ctrl('x') | Key::Ctrl('q') => {
-                if ed.confirm_quit() {
-                    break;
-                }
-            }
-            Key::Ctrl('g') | Key::F(1) => {
-                ed.status =
-                    "Help: ^S Save | ^X Exit | ^W Search | ^K Cut | ^U Paste | ^A Home | ^E End"
-                        .to_string();
-            }
-            Key::Ctrl('w') => ed.search(),
-            Key::Ctrl('k') => {
-                let cut = if ed.lines.len() > 1 {
-                    ed.lines.remove(ed.cy)
-                } else {
-                    std::mem::take(&mut ed.lines[0])
-                };
-                ed.clipboard = Some(cut);
-                ed.clamp_cursor();
-                ed.dirty = true;
-                ed.status = "Cut 1 line.".to_string();
-            }
-            Key::Ctrl('u') => {
-                if let Some(ref clip) = ed.clipboard.clone() {
-                    ed.lines.insert(ed.cy, clip.clone());
-                    ed.cy += 1;
-                    ed.dirty = true;
-                    ed.status = "Pasted 1 line.".to_string();
-                }
-            }
-            Key::Up => {
-                if ed.cy > 0 {
-                    ed.cy -= 1;
-                    ed.clamp_cursor();
-                }
-            }
-            Key::Down => {
-                if ed.cy + 1 < ed.lines.len() {
-                    ed.cy += 1;
-                    ed.clamp_cursor();
-                }
-            }
-            Key::Left => {
-                if ed.cx > 0 {
-                    ed.cx -= 1;
-                } else if ed.cy > 0 {
-                    ed.cy -= 1;
-                    ed.cx = char_len(&ed.lines[ed.cy]);
-                }
-            }
-            Key::Right => {
-                let len = char_len(&ed.lines[ed.cy]);
-                if ed.cx < len {
-                    ed.cx += 1;
-                } else if ed.cy + 1 < ed.lines.len() {
-                    ed.cy += 1;
-                    ed.cx = 0;
-                }
-            }
-            Key::Home | Key::Ctrl('a') => ed.cx = 0,
-            Key::End | Key::Ctrl('e') => ed.cx = char_len(&ed.lines[ed.cy]),
-            Key::PageUp => {
-                ed.cy = ed.cy.saturating_sub(page);
-                ed.clamp_cursor();
-            }
-            Key::PageDown => {
-                ed.cy = (ed.cy + page).min(ed.lines.len().saturating_sub(1));
-                ed.clamp_cursor();
-            }
-            Key::Enter => ed.insert_newline(),
-            Key::Tab => {
-                for _ in 0..4 {
-                    ed.insert_char(' ');
-                }
-            }
-            Key::Backspace => ed.backspace(),
-            Key::Delete => ed.delete_char(),
-            Key::Char(ch) => ed.insert_char(ch),
-            _ => {}
+        ed.draw(None, Editor::main_keys());
+        let key = term::wait_key();
+        // The terminal went away: leave without touching any file.
+        if term::eof() || ed.key(key) {
+            return 0;
         }
     }
-    0
+}
+
+/// `nano [-l] [-i] [+LINE[,COL]] [FILE]`
+pub fn run_nano_args(args: &[&str]) -> i32 {
+    let mut ed = Editor::new();
+    let (mut file, mut line) = (None, None);
+    for &a in args {
+        if let Some(pos) = a.strip_prefix('+') {
+            let (l, c) = pos.split_once(',').unwrap_or((pos, "1"));
+            line = l.parse().ok().map(|l| (l, c.parse().unwrap_or(1)));
+        } else if a == "-l" || a == "--linenumbers" {
+            ed.numbers = true;
+        } else if a == "-i" || a == "--autoindent" {
+            ed.autoindent = true;
+        } else if a.starts_with('-') && a.len() > 1 {
+            eprintln!("nano: unknown option '{}'", a);
+            eprintln!("usage: nano [-l] [-i] [+LINE[,COL]] [FILE]");
+            return 1;
+        } else {
+            file = Some(a);
+        }
+    }
+    if !is_tty_stdin() {
+        eprintln!("nano: standard input is not a TTY");
+        return 1;
+    }
+    if let Some(path) = file {
+        if let Err(e) = ed.open(path) {
+            eprintln!("nano: {}", e);
+            return 1;
+        }
+    }
+    run(ed, line)
+}
+
+pub fn run_nano(path: Option<&str>) -> i32 {
+    match path {
+        Some(p) => run_nano_args(&[p]),
+        None => run_nano_args(&[]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn buffer(text: &str) -> Editor {
+        let mut e = Editor::new();
+        e.set_text(text);
+        e
+    }
+
+    #[test]
+    fn text_roundtrip() {
+        for t in ["", "a\n", "a", "a\n\n", "\ta\r\nb\r\n", "a\r\nb\n", "\n"] {
+            let e = buffer(t);
+            let want = if t == "\n" { "" } else { t };
+            assert_eq!(e.text(), want, "{:?}", t);
+        }
+    }
+
+    #[test]
+    fn cut_paste_undo() {
+        let mut e = buffer("one\ntwo\nthree\n");
+        e.cut();
+        e.cut();
+        assert_eq!(e.text(), "three\n");
+        let block = e.cutbuf.clone();
+        e.insert_block(&block, true);
+        assert_eq!(e.text(), "one\ntwo\nthree\n");
+        e.history(false);
+        assert_eq!(e.text(), "three\n");
+        e.history(false);
+        assert_eq!(e.text(), "one\ntwo\nthree\n");
+        assert!(!e.modified());
+        e.history(true);
+        assert_eq!(e.text(), "three\n");
+    }
+
+    #[test]
+    fn marked_region() {
+        let mut e = buffer("hello\nworld\n");
+        e.cx = 2;
+        e.mark = Some((0, 2));
+        (e.cy, e.cx) = (1, 3);
+        e.cut();
+        assert_eq!(e.text(), "held\n");
+        let block = e.cutbuf.clone();
+        e.insert_block(&block, false);
+        assert_eq!(e.text(), "hello\nworld\n");
+    }
+
+    #[test]
+    fn search_wraps() {
+        let mut e = buffer("abc\nxx Abc\n");
+        e.search = "abc".into();
+        assert_eq!(e.find_next(false), Some(((1, 3), false)));
+        e.cy = 1;
+        e.cx = 3;
+        assert_eq!(e.find_next(false), Some(((0, 0), true)));
+        e.case_sensitive = true;
+        assert_eq!(e.find_next(false), Some(((0, 0), true)));
+    }
+
+    #[test]
+    fn tab_columns() {
+        let line: Vec<char> = "\tab".chars().collect();
+        assert_eq!(column(&line, 1), 8);
+        assert_eq!(index_at(&line, 7), 0);
+        assert_eq!(index_at(&line, 9), 2);
+    }
 }

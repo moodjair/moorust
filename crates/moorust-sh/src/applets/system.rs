@@ -17,9 +17,9 @@ type Res = Result<i32, String>;
 pub fn run(name: &str, args: &[String]) -> Option<Res> {
     let strs: Vec<&str> = args.iter().map(String::as_str).collect();
     Some(match name {
-        "nano" | "edit" => Ok(crate::nano::run_nano(strs.first().copied())),
+        "nano" | "edit" => Ok(crate::nano::run_nano_args(&strs)),
         "mc" => Ok(crate::mc::run_mc(strs.first().copied())),
-        "top" | "htop" => Ok(crate::top::run_top()),
+        "top" | "htop" => Ok(crate::top::run_top_args(&strs)),
         "less" | "more" => Ok(crate::pager::run_pager(&strs)),
         "pwd" => std::env::current_dir()
             .map(|p| {

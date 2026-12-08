@@ -4,6 +4,8 @@ mod files;
 mod system;
 mod text;
 
+pub use system::user_name;
+
 use std::io::{self, BufRead, BufReader, Write};
 
 /// Names that get a `/bin` symlink. Keep in sync with `scripts/build-initramfs.sh`.

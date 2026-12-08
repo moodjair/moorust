@@ -2,7 +2,7 @@
 
 Minimalist `x86_64` Linux operating system / network appliance with a **100% pure-Rust userspace** built from scratch.
 
-> **Current Status:** v0.5.0 — POSIX-style shell with core commands, Linux-style networking tools, and `nano` / `mc` / `top` work-alikes, plus `sshd` and an `ssh` client. All userspace is static `musl` Rust and boot-tested in QEMU. See [ARCHITECTURE.md](./ARCHITECTURE.md) for the design and [AGENTS.md](./AGENTS.md) / [CLAUDE.md](./CLAUDE.md) for AI assistant handoff instructions.
+> **Current Status:** v0.6.0 — NAT router with DHCP and DNS, persistent storage, bootable BIOS/UEFI ISO, key-only SSH by default, POSIX-style shell with core commands, Linux-style networking tools, and `nano` / `mc` / `top` work-alikes, plus `sshd` and an `ssh` client. All userspace is static `musl` Rust and boot-tested in QEMU. See [ARCHITECTURE.md](./ARCHITECTURE.md) for the design and [AGENTS.md](./AGENTS.md) / [CLAUDE.md](./CLAUDE.md) for AI assistant handoff instructions.
 
 ---
 
@@ -45,6 +45,23 @@ sudo dd if=build/moorust-lts.iso of=/dev/sdX bs=4M oflag=sync   # this ERASES /d
 ```
 
 Needs `grub-pc-bin`, `grub-efi-amd64-bin`, `xorriso` and `mtools` on the build host. Secure Boot must be off. Only `eth0` is configured by DHCP at boot; use `netctl set-dhcp ethN` for another port. The ISO is tested in QEMU (BIOS and UEFI, USB, NVMe, SATA, Intel NICs), not yet on physical hardware. Network cards that need firmware files may not work.
+
+---
+
+## Router
+
+With two network ports MooRust is a small NAT router with DHCP and DNS for the LAN, written in Rust (nftables rules are sent over netlink; no `nft`, `iptables` or `dnsmasq`).
+
+```bash
+router setup eth0 eth1                  # WAN, LAN; LAN becomes 192.168.10.1/24
+router setup eth0 eth1 10.1.0.1/24      # another subnet
+router status                           # settings and DHCP leases
+router stop                             # and: router start
+```
+
+- New connections from the WAN side are refused, **including SSH**. Add `--ssh-from-wan` only if you need it. Running `router setup` through a WAN-side SSH session cuts that session.
+- Settings are in `/etc/router.conf`; with a persistent disk the router starts by itself at boot.
+- IPv4 only. Not yet: port forwarding, static DHCP leases, DNS cache, IPv6, VLAN, PPPoE.
 
 ---
 
@@ -159,8 +176,8 @@ moorust/
 - [x] **Phase 1: Toolchain & Minimal Boot** — Installed `rustup` + `x86_64-unknown-linux-musl`, built static `moorust-init` (`/init`), fetched `bzImage` (`linux-virt`), and verified boot + clean `poweroff` in `qemu-system-x86_64`.
 - [x] **Phase 2: Interactive Shell, Core CLI & TUI Apps** — Built `crates/moorust-sh` (`/bin/sh` with arrow-key history, `Tab` completion, `ls -la`, `mkdir`, `rm`, `cp`, `mv`, `touch`, `grep`, `df`, `dmesg`, `ps`, `free`, `uptime`) plus multi-call TUI apps `/bin/nano` (editor), `/bin/mc` (dual-pane file manager), and `/bin/top` (live CPU/RAM/NIC/process monitor).
 - [x] **Phase 3: Pure-Rust Networking, DHCPv4, Diagnostics & SSH Server/Client** — Built `crates/moorust-net` (`/bin/netctl` via `rtnetlink` + DHCPv4 client + multi-call `/bin/ping`, `/bin/dns`, `/bin/http`, `/bin/telnet`, `/bin/nc`) and `crates/moorust-sshd` (`/bin/sshd` + multi-call outbound `/bin/ssh` client & `/bin/ssh-keygen` via pure-Rust `nordisk-russh`).
-- [ ] **Phase 4: Router & Appliance Services** — Netfilter/nftables NAT via Netlink, DHCPv4 server (LAN), and local DNS forwarder.
-- [ ] **Phase 5: Bare-Metal Deployment** — Packaging `bzImage` + `initramfs.cpio.gz` into a bootable ISO/USB image with Limine or GRUB for real `x86_64` hardware.
+- [x] **Phase 4: Router** — nftables NAT and firewall over netlink, DHCPv4 server and DNS forwarder (`router`), persistent storage and bootable ISO.
+- [ ] **Phase 5: Bare-Metal Deployment** — the GRUB ISO (`scripts/make-iso.sh`) is done and tested in QEMU; verification on physical `x86_64` hardware is still open.
 
 ---
 

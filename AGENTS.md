@@ -5,7 +5,7 @@ This file provides shared context and rules for **any AI coding agent** (Claude 
 ## Project Identity
 - **Name:** MooRust OS
 - **Goal:** Build a minimalist `x86_64` Linux OS / router appliance where **100% of userspace is written in pure Rust** from scratch.
-- **Current Phase:** v0.5.0 Complete (POSIX-style shell + coreutils, Linux-style net tools with `/etc/network.conf`, `nano`/`mc`/`top` work-alikes, `sshd` + `ssh` client). Ready for Phase 4 (nftables NAT, LAN DHCP server, DNS forwarder).
+- **Current Phase:** v0.6.0 Complete (Phase 4 router, persistent storage, bootable ISO, tests + CI). Next ideas: port forwarding, static leases, DNS cache, time sync, A/B updates.
 
 ## Non-Negotiable Invariants
 1. **Pure Rust Userspace Only:** Never add BusyBox, GNU Coreutils, glibc, `iproute2`, `iptables`, or shell scripts inside `initramfs`. All target-side binaries must be Rust crates compiled for `x86_64-unknown-linux-musl`.
@@ -34,7 +34,7 @@ When asked to continue:
 3. Add LAN DHCPv4 server and lightweight UDP/TCP DNS forwarder for dual-NIC router mode (`eth0` WAN, `eth1` LAN).
 
 ## Verification & Git Standard
-- Run unit tests with `cargo test --workspace --target x86_64-unknown-linux-musl`.
+- Run `./tests/run.sh` (unit, host terminal, QEMU and ISO tests) before committing.
 - After any Rust code change, verify compilation with `cargo build --release --target x86_64-unknown-linux-musl` and confirm static linking with `file` or `ldd` (expect `statically linked` / `static-pie linked`).
 - After any `initramfs` or `init` change, boot-test in `qemu-system-x86_64` and verify no kernel panic occurs.
 - Once verified and working, always commit clean source changes and `git push` to `origin main` (`https://github.com/moodjair/moorust.git`).

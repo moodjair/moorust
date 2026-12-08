@@ -31,6 +31,7 @@ def initrd_with(directory, files):
     `files` maps a path inside the guest to its bytes; the real image is not touched.
     """
     tree = directory + '/extra'
+    os.makedirs(tree, exist_ok=True)
     for path, data in files.items():
         full = tree + '/' + path.lstrip('/')
         os.makedirs(os.path.dirname(full), exist_ok=True)

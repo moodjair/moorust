@@ -3,12 +3,14 @@
 
 Usage: qemu.py [group ...]    (default: every group)
 """
+import http.server
 import os
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 from common import ANSI, ROOT, check, finish
@@ -211,7 +213,107 @@ def iso():
             vm.kill()
 
 
-GROUPS = {'basic': basic, 'storage': storage, 'iso': iso}
+class Hello(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'halo-dari-internet\n')
+
+    def log_message(self, *args):
+        pass
+
+
+def router():
+    """One VM routes for another: DHCP, DNS, NAT, and a closed WAN side."""
+    web = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Hello)
+    threading.Thread(target=web.serve_forever, daemon=True).start()
+    url = 'wget -qO- http://10.0.2.2:%d/' % web.server_address[1]
+    disk = WORK + '/router.img'
+    subprocess.run([ROOT + '/scripts/make-disk.sh', disk, '64M'], check=True, capture_output=True)
+    drive = ['-drive', 'file=%s,format=raw,if=virtio' % disk]
+    key = WORK + '/router-id'
+    subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', key], check=True)
+    with open(key + '.pub', 'rb') as f:
+        initrd = initrd_with(WORK + '/router', {'etc/ssh/authorized_keys': f.read()})
+    ssh_port, lan_port = free_port(), free_port()
+
+    def lan(mode, mac):
+        return ['-netdev', 'socket,id=lan,%s=127.0.0.1:%d' % (mode, lan_port),
+                '-device', 'virtio-net-pci,netdev=lan,mac=' + mac]
+
+    gateway = VM(nics=user_nic(ssh_port=ssh_port) + lan('listen', '52:54:00:aa:00:01'),
+                 initrd=initrd, extra=drive)
+    client = None
+    try:
+        if not check('router boots', gateway.wait_boot(), gateway.log):
+            return
+        r = ssh_run(ssh_port, 'echo wan', key=key)
+        check('before setup, SSH on the WAN side answers', r.stdout.strip() == 'wan', r.stderr)
+        out = gateway.run('router setup eth0 eth1', 40)
+        check('router setup', 'going out through eth0' in out, out)
+        try:
+            blocked = ssh_run(ssh_port, 'echo wan', key=key).returncode != 0
+        except subprocess.TimeoutExpired:
+            blocked = True
+        check('firewall refuses new connections from WAN', blocked)
+        check('the router itself still reaches out', gateway.run(url) == 'halo-dari-internet')
+        gateway.send('passwd\r', 10, r'password for root: ')
+        gateway.send('sandi-dari-lan\r', 10, r'Retype new password: ')
+        gateway.send('sandi-dari-lan\r', 60)
+
+        client = VM(nics=lan('connect', '52:54:00:bb:00:02'))
+        if not check('client boots', client.wait_boot(), client.log):
+            return
+        out = client.run('ifconfig eth0; route -n; cat /etc/resolv.conf')
+        check('client gets an address, gateway and DNS by DHCP',
+              'inet 192.168.10.' in out and '192.168.10.1' in out.split('inet', 1)[-1], out)
+        out = client.run('ping -c 2 -i 0.2 192.168.10.1')
+        check('client reaches the router', '2 received' in out, out)
+        out = client.run('nslookup localhost')
+        check('DNS is forwarded', '127.0.0.1' in out.split('Address', 1)[-1], out)
+        out = client.run(url)
+        check('client reaches the internet through NAT', out == 'halo-dari-internet', out)
+        out = gateway.run('router status')
+        check('status lists the lease', 'state: running' in out and '52:54:00:bb:00:02' in out, out)
+
+        out = client.run('ssh -w sandi-dari-lan root@192.168.10.1 echo dari-lan', 60)
+        check('SSH from the LAN side is allowed', 'dari-lan' in out.split('\n'), out)
+        ping = 'ping -c 2 -i 0.2 -W 1 10.0.2.2'
+        out = client.run(ping)
+        check('client can ping beyond the router', '2 received' in out, out)
+
+        gateway.run('router stop')
+        out = client.run(ping)
+        check('after router stop the client is cut off', ' 0 received' in out, out)
+        out = gateway.run('router start; router status', 40)
+        check('router start brings it back', 'state: running' in out, out)
+        check('client works again', client.run(url) == 'halo-dari-internet')
+        check('router poweroff', gateway.poweroff())
+    finally:
+        if client:
+            client.kill()
+        gateway.kill()
+
+    gateway = VM(nics=user_nic(ssh_port=ssh_port) + lan('listen', '52:54:00:aa:00:01'),
+                 initrd=initrd, extra=drive)
+    try:
+        if not check('router boots again', gateway.wait_boot(), gateway.log):
+            return
+        out = gateway.run('router status; ifconfig eth1')
+        check('router comes back by itself after reboot',
+              'state: running' in out and 'inet 192.168.10.1' in out, out)
+        try:
+            blocked = ssh_run(ssh_port, 'echo wan', key=key).returncode != 0
+        except subprocess.TimeoutExpired:
+            blocked = True
+        check('firewall is active after reboot', blocked)
+        gateway.poweroff()
+    finally:
+        gateway.kill()
+        web.shutdown()
+
+
+GROUPS = {'basic': basic, 'storage': storage, 'router': router, 'iso': iso}
 
 if __name__ == '__main__':
     try:

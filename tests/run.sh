@@ -8,7 +8,7 @@ cargo test --workspace --target x86_64-unknown-linux-musl
 ./scripts/build-initramfs.sh
 [ -f build/bzImage ] || ./scripts/fetch-kernel.sh
 python3 tests/host.py
-python3 tests/qemu.py basic storage
+python3 tests/qemu.py basic storage router
 if command -v grub-mkrescue >/dev/null 2>&1; then
     [ -f build/lts/bzImage ] || KERNEL_FLAVOR=lts ./scripts/fetch-kernel.sh
     KERNEL_FLAVOR=lts ./scripts/make-iso.sh

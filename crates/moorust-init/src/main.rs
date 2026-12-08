@@ -91,7 +91,7 @@ fn print_banner() {
 
     println!();
     println!("================================================");
-    println!("  MooRust OS v0.5.0 (Pure Rust Userspace)");
+    println!("  MooRust OS v0.6.0 (Pure Rust Userspace)");
     println!("  Kernel : Linux {} ({})", release, machine);
     println!("  Apps   : sh, nano, mc, top, ifconfig, ip, ssh");
     println!("================================================");
@@ -222,7 +222,27 @@ fn shutdown(signal: i32) -> ! {
     }
 }
 
+/// `router setup` only writes this file; init runs the service while it exists.
+const ROUTER_CONF: &str = "/etc/router.conf";
+
+fn spawn_router() -> Option<Child> {
+    Command::new("/bin/netctl")
+        .args(["router", "daemon"])
+        .env("PATH", "/bin")
+        .spawn()
+        .map_err(|e| eprintln!("[init] failed to start router: {}", e))
+        .ok()
+}
+
 fn supervise_forever() -> ! {
+    // The firewall must be in place before sshd starts listening.
+    if fs::metadata(ROUTER_CONF).is_ok() {
+        match Command::new("/bin/netctl").args(["router", "firewall"]).status() {
+            Ok(s) if s.success() => {}
+            _ => eprintln!("[init] WARNING: router firewall is not active"),
+        }
+    }
+    let mut router: Option<Child> = None;
     let mut sshd: Option<Child> = spawn_service("/bin/sshd");
     let mut shell: Option<Child> = spawn_console_shell();
 
@@ -231,20 +251,24 @@ fn supervise_forever() -> ! {
         if signal != 0 {
             shutdown(signal);
         }
-        if let Some(child) = sshd.as_mut() {
-            if let Ok(Some(_status)) = child.try_wait() {
-                eprintln!("[init] sshd exited, restarting...");
-                sshd = None;
-            }
+        // An error means reap_zombies() already collected the child, so it has exited too.
+        if sshd.as_mut().is_some_and(|c| !matches!(c.try_wait(), Ok(None))) {
+            eprintln!("[init] sshd exited, restarting...");
+            sshd = None;
         }
-        if let Some(child) = shell.as_mut() {
-            if let Ok(Some(_status)) = child.try_wait() {
-                shell = None;
-            }
+        if shell.as_mut().is_some_and(|c| !matches!(c.try_wait(), Ok(None))) {
+            shell = None;
+        }
+
+        if router.as_mut().is_some_and(|c| !matches!(c.try_wait(), Ok(None))) {
+            router = None;
         }
 
         reap_zombies();
 
+        if router.is_none() && fs::metadata(ROUTER_CONF).is_ok() {
+            router = spawn_router();
+        }
         if sshd.is_none() {
             thread::sleep(Duration::from_millis(500));
             sshd = spawn_service("/bin/sshd");

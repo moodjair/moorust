@@ -1,10 +1,14 @@
 mod dhcp;
+mod dhcpd;
+mod dnsfwd;
 mod diag;
 mod ifconfig;
 mod ip;
 mod netconf;
+mod nft;
 mod nl;
 mod route;
+mod router;
 mod sockets;
 mod telnet;
 mod tools;
@@ -70,6 +74,8 @@ MooRust network tools (run as `netctl <cmd>` or directly by name)
              netctl save | apply              store live config / re-apply the file
              ifup <if> | ifdown <if>
              dhclient [-r] [if]               (netctl dhcp [renew|release] [if])
+  router     router setup <wan> <lan> [cidr]    NAT + DHCP + DNS for the LAN
+             router status | stop | start
   diagnose   ping [-c N] [-i S] host   traceroute [-n] [-m N] host    nslookup name
              wget [-q] [-O file] url    http url    telnet host [port]    nc ...
 
@@ -111,6 +117,7 @@ async fn run_netlink(h: &Handle, cmd: &str, args: &[String]) -> Result<(), Strin
     match cmd {
         "ifconfig" => ifconfig::run(h, args).await,
         "ip" => ip::run(h, args).await,
+        "router" => router::run(h, args).await,
         "route" => route::run(h, args).await,
         "addr" => ip::run(h, &["addr".to_string()]).await,
         "init" | "apply" => netconf::apply_all(h).await,

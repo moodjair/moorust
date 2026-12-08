@@ -18,7 +18,9 @@ Refer to:
 - **Auto-push after verification:** Once changes compile cleanly and pass QEMU verification, commit and `git push` directly to `origin main` on GitHub.
 
 ## Current Status
-v0.5.0 Complete (POSIX-style shell + coreutils applets, Linux-style net tools, nano/mc/top rewrite). Ready for Phase 4.
+v0.6.0 Complete: Phase 4 router, persistent storage, BIOS/UEFI ISO, key-only SSH by default, shell/coreutils, net tools, nano/mc/top.
+- Run `./tests/run.sh` before committing; add a test for every new behaviour (`tests/host.py`, `tests/qemu.py`).
+- Never add a default password or expose guest ports beyond loopback by default.
 - Workspace crates:
   - `moorust-init` (`/init`)
   - `moorust-sh` (`/bin/sh` with history & Tab-complete + coreutils and `nano`/`mc`/`top`/`less` applets linked into `/bin`)

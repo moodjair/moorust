@@ -66,6 +66,10 @@ menuentry "$TITLE $VERSION (ignore the persistent disk)" {
     linux /boot/bzImage console=ttyS0,115200 console=tty0 moorust.nopersist
     initrd /boot/initramfs.cpio.gz
 }
+menuentry "$TITLE $VERSION (serial console, ignore the persistent disk)" {
+    linux /boot/bzImage console=tty0 console=ttyS0,115200 moorust.nopersist
+    initrd /boot/initramfs.cpio.gz
+}
 CFG
 
 if [ "$EDITION" = gui ]; then

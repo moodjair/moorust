@@ -177,12 +177,14 @@ def monitor(path, *commands):
             time.sleep(0.15)
 
 
-def serial_entry(vm):
-    """Pick the second GRUB entry (shell on the serial port)."""
+def serial_entry(vm, entry=1):
+    """Pick a GRUB entry with the shell on the serial port: the second, or with 3 the one
+    that also ignores the persistent disk."""
     seen = vm.term.read(90, until=r'serial console', idle=0.2)
     if 'serial console' not in ANSI.sub('', seen):
         return False
-    vm.keys('\x1b[B', 0.5)
+    for _ in range(entry):
+        vm.keys('\x1b[B', 0.5)
     vm.keys('\r', 0.5)
     return vm.wait_boot()
 
@@ -1036,11 +1038,11 @@ def datadisk():
             f.truncate(2 << 30)
         disks += ['-drive', 'file=%s,format=raw,if=virtio' % path]
 
-    def live(install, wanted):
+    def live(install, wanted, entry=1):
         # The CD first: after the first install the disk is bootable too.
         vm = VM(boot=['-cdrom', iso_image, '-boot', 'd'], extra=disks)
         try:
-            if not check('live system boots', serial_entry(vm), vm.term.screen()):
+            if not check('live system boots', serial_entry(vm, entry), vm.term.screen()):
                 return False
             out = vm.run(install, 240)
             ok = check(wanted, '[install] done' in out, out)
@@ -1052,9 +1054,11 @@ def datadisk():
     def disk_boot(command):
         vm = VM(boot=[], extra=disks)
         try:
-            if not check('boots from the system disk', booted(vm), vm.term.screen()):
+            # With a second account the console asks who is there.
+            seen = ANSI.sub('', vm.term.read(240, until=r'moorust login:|Perintah yang sering', idle=3.0))
+            if not check('boots from the system disk', 'moorust login:' in seen or 'Perintah yang sering' in seen, seen):
                 return ''
-            vm.send('\r')
+            vm.send('root\r' if 'moorust login:' in seen else '\r')
             out = vm.run(command, 60)
             vm.poweroff()
             return out
@@ -1065,7 +1069,7 @@ def datadisk():
         return
     out = disk_boot('adduser tono; echo disimpan > /data/f; grep " /persist " /proc/mounts')
     check('data lives on the second disk', '/dev/vdb1' in out, out)
-    if not live('moorust install /dev/vda --data /dev/vdb --keep-data --serial --yes', 'installs again keeping the data'):
+    if not live('moorust install /dev/vda --data /dev/vdb --keep-data --serial --yes', 'installs again keeping the data', entry=3):
         return
     out = disk_boot('cat /data/f; grep -c ^tono: /etc/passwd')
     check('files and accounts survive', out.split() == ['disimpan', '1'], out)

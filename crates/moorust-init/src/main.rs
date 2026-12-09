@@ -135,9 +135,7 @@ fn load_kernel_modules() -> Option<Child> {
 }
 
 fn spawn_watcher() -> Option<Child> {
-    Command::new("/bin/modprobe")
-        .arg("--watch")
-        .env("PATH", "/bin")
+    quiet(Command::new("/bin/modprobe").arg("--watch").env("PATH", "/bin"), "modprobe")
         .spawn()
         .map_err(|e| eprintln!("[init] failed to start modprobe: {}", e))
         .ok()
@@ -161,12 +159,47 @@ fn init_network() {
     }
 }
 
+/// Background programs write to /var/log/NAME.log, not over what is on the screen.
+fn quiet<'a>(cmd: &'a mut Command, name: &str) -> &'a mut Command {
+    let _ = fs::create_dir_all("/var/log");
+    match fs::OpenOptions::new().create(true).append(true).open(format!("/var/log/{}.log", name)) {
+        Ok(log) => match log.try_clone() {
+            Ok(copy) => cmd.stdout(log).stderr(copy),
+            Err(_) => cmd,
+        },
+        Err(_) => cmd,
+    }
+}
+
 fn spawn_service(path: &str) -> Option<Child> {
-    match Command::new(path).env("PATH", "/bin").spawn() {
+    let name = path.rsplit('/').next().unwrap_or("service");
+    match quiet(Command::new(path).env("PATH", "/bin"), name).spawn() {
         Ok(child) => Some(child),
         Err(err) => {
             eprintln!("[init] failed to spawn {}: {}", path, err);
             None
+        }
+    }
+}
+
+/// Turn NumLock on for the text consoles, as most people expect on a PC keyboard.
+fn numlock_on() {
+    const KDGKBLED: libc::c_ulong = 0x4B64;
+    const KDSKBLED: libc::c_ulong = 0x4B65;
+    for vt in 1..=6 {
+        let Ok(tty) = fs::OpenOptions::new().read(true).open(format!("/dev/tty{}", vt)) else {
+            continue;
+        };
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&tty);
+        let mut flags: u8 = 0;
+        // SAFETY: KDGKBLED writes one byte; KDSKBLED takes the flags by value.
+        unsafe {
+            if libc::ioctl(fd, KDGKBLED as _, &mut flags as *mut u8) == 0 {
+                // Low nibble: the lock state now; high nibble: the default for this console.
+                let on = (flags & 0x07) | 0x02;
+                let default = ((flags >> 4) & 0x07) | 0x02;
+                libc::ioctl(fd, KDSKBLED as _, ((default << 4) | on) as libc::c_ulong);
+            }
         }
     }
 }
@@ -193,6 +226,10 @@ fn spawn_console_shell() -> Option<Child> {
     let Some(tty) = tty else {
         return spawn_service("/bin/login");
     };
+    if term == "linux" {
+        // Start from a clean screen: no boot messages above the welcome text.
+        let _ = std::io::Write::write_all(&mut &tty, b"\x1b[3J\x1b[H\x1b[2J");
+    }
     let (Ok(input), Ok(output)) = (tty.try_clone(), tty.try_clone()) else {
         return spawn_service("/bin/login");
     };
@@ -259,9 +296,7 @@ fn shutdown(signal: i32) -> ! {
 const ROUTER_CONF: &str = "/etc/router.conf";
 
 fn spawn_router() -> Option<Child> {
-    Command::new("/bin/netctl")
-        .args(["router", "daemon"])
-        .env("PATH", "/bin")
+    quiet(Command::new("/bin/netctl").args(["router", "daemon"]).env("PATH", "/bin"), "router")
         .spawn()
         .map_err(|e| eprintln!("[init] failed to start router: {}", e))
         .ok()
@@ -284,6 +319,7 @@ fn supervise_forever() -> ! {
     let mut confirming = false;
     let mut wireless: Option<Child> = None;
     let mut sshd: Option<Child> = spawn_service("/bin/sshd");
+    numlock_on();
     let mut shell: Option<Child> = spawn_console_shell();
 
     loop {
@@ -316,9 +352,7 @@ fn supervise_forever() -> ! {
 
         // `wifi` saves networks here; the daemon connects while the file exists.
         if wireless.is_none() && fs::metadata("/etc/wifi.conf").is_ok() {
-            wireless = Command::new("/bin/wifi")
-                .arg("daemon")
-                .env("PATH", "/bin")
+            wireless = quiet(Command::new("/bin/wifi").arg("daemon").env("PATH", "/bin"), "wifi")
                 .spawn()
                 .map_err(|e| eprintln!("[init] failed to start wifi: {}", e))
                 .ok();

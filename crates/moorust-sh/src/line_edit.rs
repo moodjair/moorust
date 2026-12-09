@@ -233,7 +233,7 @@ pub fn read_command_line(prompt: &str, history: &mut Vec<String>) -> ReadOutcome
                     redraw_prompt(prompt, &buf, cursor);
                 }
             }
-            Key::Up => {
+            Key::Up | Key::Ctrl('p') => {
                 if hist_idx > 0 {
                     if hist_idx == history.len() {
                         saved_draft = buf.clone();
@@ -244,7 +244,7 @@ pub fn read_command_line(prompt: &str, history: &mut Vec<String>) -> ReadOutcome
                     redraw_prompt(prompt, &buf, cursor);
                 }
             }
-            Key::Down => {
+            Key::Down | Key::Ctrl('n') => {
                 if hist_idx < history.len() {
                     hist_idx += 1;
                     if hist_idx == history.len() {

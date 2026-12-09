@@ -318,3 +318,9 @@ moorust/
 Checked on initial setup:
 - **Available on host:** `qemu-system-x86_64`, `cpio`, `gzip`
 - **To be installed before Phase 1:** `rustup`, `cargo`, `rustc`, and target `x86_64-unknown-linux-musl`
+
+## Program tambahan: `moorust pkg`
+Satu binary statis per program, diunduh dari rilis resminya dan **dicek SHA-256** yang tertanam (file yang berubah ditolak).
+`moorust pkg list` · `install NAME...` · `remove NAME` · `info NAME`. Terpasang di `/data/bin` (ada di PATH).
+Tambahan sendiri di `/etc/pkg.list`: `NAME VERSION SHA256 FILE-DI-ARSIP URL deskripsi`.
+Built-in baru: `tar`, `gzip`, `gunzip`, `zcat`, `diff -u`, `patch`, `cksum`, `curl` (HTTPS).

@@ -444,8 +444,33 @@ def box():
     subprocess.run([ROOT + '/scripts/make-disk.sh', disk, '256M'], check=True, capture_output=True)
     key = WORK + '/boxid'
     subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', key], check=True)
+    # A tiny web server on the host stands in for the internet: one package, one page.
+    import http.server, io, tarfile, threading
+    www = WORK + '/www'
+    os.makedirs(www, exist_ok=True)
+    program = b'#!/bin/sh\necho halo-dari-paket "$@"\n'
+    with tarfile.open(www + '/hola.tar.gz', 'w:gz') as tf:
+        info = tarfile.TarInfo('hola-1.0/hola')
+        info.size, info.mode = len(program), 0o755
+        tf.addfile(info, io.BytesIO(program))
+    with open(www + '/index.html', 'w') as f:
+        f.write('halaman-uji\n')
+    pkg_hash = hashlib.sha256(open(www + '/hola.tar.gz', 'rb').read()).hexdigest()
+
+    class Quiet(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *a, **k):
+            super().__init__(*a, directory=www, **k)
+
+        def log_message(self, *a):
+            pass
+
+    web = http.server.ThreadingHTTPServer(('0.0.0.0', 0), Quiet)
+    web_port = web.server_address[1]
+    threading.Thread(target=web.serve_forever, daemon=True).start()
+    pkg_list = ('hola 1.0 %s hola http://10.0.2.2:%d/hola.tar.gz program uji\n'
+                'palsu 1.0 %s hola http://10.0.2.2:%d/hola.tar.gz hash salah\n') % (pkg_hash, web_port, 'b' * 64, web_port)
     with open(key + '.pub', 'rb') as f:
-        initrd = initrd_with(WORK, {'etc/ssh/authorized_keys': f.read()})
+        initrd = initrd_with(WORK, {'etc/ssh/authorized_keys': f.read(), 'etc/pkg.list': pkg_list.encode()})
     port = free_port()
     vm = VM(nics=user_nic(ssh_port=port), initrd=initrd,
             extra=['-drive', 'file=%s,format=raw,if=virtio' % disk])
@@ -518,11 +543,26 @@ def box():
         check('the accepted host key is remembered', 'again' in out and 'not known' not in out, out)
         out = vm.run("sed -i 's/ AAAA/ AAAB/' /root/.ssh/known_hosts; MOORUST_SSH_BATCH=1 ssh nick echo x 2>&1; echo rc=$?")
         check('a changed host key is refused', 'HAS CHANGED' in out and 'rc=255' in out, out)
+        out = vm.run('moorust pkg list | grep -c "yes"; moorust pkg install hola; hola a b; echo rc=$?', 60)
+        check('pkg installs a program and it runs', 'installed' in out and 'halo-dari-paket a b' in out, out)
+        out = vm.run('moorust pkg list | grep hola; ls /data/pkg; cat /data/pkg/hola')
+        check('pkg remembers what is installed', 'hola' in out and '1.0' in out, out)
+        out = vm.run('moorust pkg install palsu; echo rc=$?; ls /data/bin', 60)
+        check('pkg refuses a file with the wrong SHA-256', 'NOT installed' in out and 'rc=1' in out and 'palsu' not in out.split('rc=1')[-1], out)
+        out = vm.run('moorust pkg remove hola; ls /data/bin | grep -c hola')
+        check('pkg remove', 'removed' in out and out.split()[-1] == '0', out)
+        out = vm.run('curl -s http://10.0.2.2:%d/index.html; curl -sI http://10.0.2.2:%d/ | head -1' % (web_port, web_port))
+        check('curl fetches a page and headers', 'halaman-uji' in out and '200' in out, out)
+        out = vm.run('curl -sL -o /tmp/p.tgz http://10.0.2.2:%d/hola.tar.gz; tar tzf /tmp/p.tgz; cksum /tmp/index 2>&1 | head -1; mkdir /tmp/ex; tar xzf /tmp/p.tgz -C /tmp/ex; /tmp/ex/hola-1.0/hola ok' % web_port)
+        check('tar lists and extracts', 'hola-1.0/hola' in out and 'halo-dari-paket ok' in out, out)
+        out = vm.run('cd /tmp; printf "1\\n2\\n3\\n" > a; printf "1\\nX\\n3\\n" > b; diff -u a b > d.diff; cat d.diff | tail -4; cp a c; patch c < d.diff; diff b c && echo SAMA; echo abc | gzip | zcat; printf abc | cksum')
+        check('diff, patch, gzip and cksum', '-2' in out and '+X' in out and 'SAMA' in out and 'abc' in out and '1219131554 3' in out, out)
         out = vm.run('box list; box remove kecil; box list')
         check('list and remove', out.split() == ['kecil'], out)
         check('no kernel errors', 'Call Trace' not in vm.log and 'Kernel panic' not in vm.log, vm.log)
         check('poweroff', vm.poweroff())
     finally:
+        web.shutdown()
         vm.kill()
 
 

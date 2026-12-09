@@ -182,7 +182,10 @@ impl SshHandler {
         let slave_raw = slave_file.as_raw_fd();
 
         let mut cmd = Command::new("/bin/sh");
+        let _ = fs::create_dir_all("/root");
         cmd.arg("-l")
+            .current_dir("/root")
+            .env("HOME", "/root")
             .env("TERM", "xterm-256color")
             .env("PATH", "/bin")
             .stdin(Stdio::from(rustix::io::dup(&slave_file).unwrap()))
@@ -369,6 +372,7 @@ impl russh::server::Handler for SshHandler {
             .args(["-c", &cmd_str])
             .env("PATH", "/bin:/data/bin")
             .env("HOME", "/root")
+            .current_dir("/root")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -465,11 +469,16 @@ async fn main() {
     });
 
     let key_count = load_authorized_keys().len();
-    println!(
-        "[sshd] listening on 0.0.0.0:22 (user=root, authorized_keys={}, password login {})",
-        key_count,
-        if password::is_set() { "on" } else { "off" }
-    );
+    // To the log, not the screen: the console may already show a prompt.
+    if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open("/var/log/sshd.log") {
+        use std::io::Write;
+        let _ = writeln!(
+            log,
+            "[sshd] listening on 0.0.0.0:22 (user=root, authorized_keys={}, password login {})",
+            key_count,
+            if password::is_set() { "on" } else { "off" }
+        );
+    }
     let mut server = SshServer;
     if let Err(e) = server.run_on_address(config, ("0.0.0.0", 22)).await {
         eprintln!("[sshd] server error: {}", e);

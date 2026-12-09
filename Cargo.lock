@@ -1207,6 +1207,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "moorust-fetch"
+version = "0.1.0"
+dependencies = [
+ "rustls",
+ "rustls-pki-types",
+ "rustls-rustcrypto",
+ "webpki-roots 0.26.11",
+]
+
+[[package]]
 name = "moorust-init"
 version = "0.1.0"
 dependencies = [
@@ -1233,6 +1243,7 @@ dependencies = [
  "fatfs",
  "flate2",
  "libc",
+ "moorust-fetch",
  "sha2 0.10.9",
  "tar",
 ]
@@ -1245,6 +1256,7 @@ dependencies = [
  "libc",
  "rustix",
  "sha2 0.11.3",
+ "tar",
 ]
 
 [[package]]

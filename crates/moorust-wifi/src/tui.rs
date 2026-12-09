@@ -120,16 +120,21 @@ fn key() -> Key {
     }
 }
 
-fn width() -> usize {
+/// Columns and rows of the screen. A serial console often reports no size.
+fn screen_size() -> (usize, usize) {
     // SAFETY: TIOCGWINSZ fills a winsize.
     let mut size: libc::winsize = unsafe { std::mem::zeroed() };
     let ok = unsafe { libc::ioctl(1, libc::TIOCGWINSZ as _, &mut size) } == 0;
-    // A serial console often reports no size.
-    if ok && size.ws_col >= 40 {
-        (size.ws_col as usize).min(78)
+    if ok && size.ws_col >= 40 && size.ws_row >= 12 {
+        (size.ws_col as usize, size.ws_row as usize)
     } else {
-        78
+        (80, 25)
     }
+}
+
+/// Width of the big window.
+fn width() -> usize {
+    screen_size().0.saturating_sub(6).clamp(40, 76)
 }
 
 fn fit(text: &str, width: usize) -> String {
@@ -139,17 +144,64 @@ fn fit(text: &str, width: usize) -> String {
     out
 }
 
-fn header(title: &str) -> String {
-    format!("\x1b[H\x1b[2J\x1b[1;44;37m{}\x1b[0m\r\n\r\n", fit(&format!("  MooRust WiFi  -  {}", title), width()))
-}
-
-fn footer(text: &str) -> String {
-    format!("\r\n\x1b[7m{}\x1b[0m", fit(&format!("  {}", text), width()))
-}
-
 fn draw(text: &str) {
     print!("{}", text);
     let _ = io::stdout().flush();
+}
+
+/// Visible length: escape sequences do not take room.
+fn visible(text: &str) -> usize {
+    let (mut n, mut escape) = (0, false);
+    for c in text.chars() {
+        if escape {
+            escape = !c.is_ascii_alphabetic();
+        } else if c == '\x1b' {
+            escape = true;
+        } else {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// The window colours: black on light grey, like nmtui.
+const WIN: &str = "\x1b[0;30;47m";
+
+/// A key shown as a small blue button.
+fn cap(key: &str, label: &str) -> String {
+    format!("\x1b[1;37;44m {} \x1b[0m {}", key, label)
+}
+
+/// A whole screen in the style of nmtui: blue background, a grey window with a shadow in the
+/// middle, a title bar above and the keys below. `wide` uses the full window width.
+fn screen(title: &str, lines: &[String], hint: &str, wide: bool) -> String {
+    let (cols, rows) = screen_size();
+    let longest = lines.iter().map(|l| visible(l)).max().unwrap_or(0).max(title.chars().count() + 4);
+    let w = if wide { width() } else { (longest + 4).clamp(36, width()) };
+    let h = lines.len() + 2;
+    let col = cols.saturating_sub(w) / 2 + 1;
+    let row = (rows.saturating_sub(h + 1) / 2).max(3);
+    let mut o = String::from("\x1b[0;37;44m\x1b[2J");
+    o.push_str(&format!("\x1b[1;1H\x1b[1;37;44m{}", fit(" MooRust WiFi", cols)));
+    o.push_str(&format!("\x1b[{};1H\x1b[0;30;46m{}\x1b[0m", rows, fit(&format!(" {}", hint), cols)));
+    let label = format!(" {} ", title);
+    let room = w - 2;
+    let left = room.saturating_sub(label.chars().count()) / 2;
+    let right = room.saturating_sub(label.chars().count() + left);
+    let at = |r: usize, c: usize| format!("\x1b[{};{}H", r, c);
+    o.push_str(&format!("{}{}┌{}\x1b[1m{}\x1b[0m{}{}┐", at(row, col), WIN, "─".repeat(left), label, WIN, "─".repeat(right)));
+    for (i, l) in lines.iter().enumerate() {
+        let l = l.replace("\x1b[0m", WIN);
+        let pad = (w - 4).saturating_sub(visible(&l));
+        o.push_str(&format!("{}{}│ {}{} │", at(row + 1 + i, col), WIN, l, " ".repeat(pad)));
+    }
+    o.push_str(&format!("{}{}└{}┘", at(row + h - 1, col), WIN, "─".repeat(w - 2)));
+    // The shadow: two columns to the right, one row below, in black.
+    for i in 1..h {
+        o.push_str(&format!("{}\x1b[0;40m  ", at(row + i, col + w)));
+    }
+    o.push_str(&format!("{}\x1b[0;40m{}\x1b[0m", at(row + h, col + 2), " ".repeat(w)));
+    o
 }
 
 fn bars(signal: i32) -> &'static str {
@@ -162,30 +214,35 @@ fn bars(signal: i32) -> &'static str {
 }
 
 fn list(adapter: &str, networks: &[Network], selected: usize, saved: &Config) {
-    let mut out = header(adapter);
+    let inner = width() - 4;
     let status = crate::status_text();
     let good = status.starts_with("connected") && !status.contains("no IP");
-    let color = if good { "32" } else { "33" };
-    out.push_str(&format!("  Status: \x1b[{}m{}\x1b[0m\r\n\r\n", color, fit(&status, width() - 10).trim_end()));
-    out.push_str(&format!("\x1b[1m  Sinyal  {}  {}\x1b[0m\r\n", fit("Nama jaringan", 32), "Keamanan"));
-    let top = selected.saturating_sub(11);
-    for (i, n) in networks.iter().enumerate().skip(top).take(12) {
+    let color = if good { "1;32" } else { "1;31" };
+    let mut lines = vec![
+        format!("Status: \x1b[{}m{}\x1b[0m", color, fit(&status, inner - 8).trim_end()),
+        "─".repeat(inner),
+        format!("\x1b[1mSinyal  {}  {}\x1b[0m", fit("Nama jaringan", 32), "Keamanan"),
+    ];
+    let top = selected.saturating_sub(9);
+    for (i, n) in networks.iter().enumerate().skip(top).take(10) {
         let mark = if saved.profiles.iter().any(|p| p.ssid == n.ssid) { "*" } else { " " };
-        let line = format!("  {}    {} {}  {}", bars(n.signal), mark, fit(&n.ssid, 30), n.security.label());
+        let line = format!("{}   {} {}  {}", bars(n.signal), mark, fit(&n.ssid, 30), n.security.label());
         if i == selected {
-            out.push_str(&format!("\x1b[7m{}\x1b[0m\r\n", fit(&line, width())));
+            lines.push(format!("\x1b[7m{}\x1b[0m", fit(&line, inner)));
         } else if n.security == Security::Unsupported {
-            out.push_str(&format!("\x1b[2m{}\x1b[0m\r\n", line));
+            lines.push(format!("\x1b[2m{}\x1b[0m", line));
         } else {
-            out.push_str(&format!("{}\r\n", line));
+            lines.push(line);
         }
     }
     if networks.is_empty() {
-        out.push_str("  (tidak ada jaringan terlihat; tekan r untuk mencari lagi)\r\n");
+        lines.push("(tidak ada jaringan terlihat; tekan r untuk mencari lagi, h untuk jaringan tersembunyi)".chars().take(inner).collect());
     }
-    out.push_str("\r\n  * = tersimpan\r\n");
-    out.push_str(&footer("Panah pilih   Enter sambung   r cari lagi   f lupakan   q keluar"));
-    draw(&out);
+    lines.push(String::new());
+    lines.push("* = tersimpan".to_string());
+    lines.push("─".repeat(inner));
+    lines.push(format!("{}  {}  {}  {}  {}", cap("Enter", "Sambung"), cap("h", "Tersembunyi"), cap("r", "Cari"), cap("f", "Lupakan"), cap("q", "Keluar")));
+    draw(&screen(&format!("Jaringan WiFi ({})", adapter), &lines, "Panah atas/bawah pilih jaringan", true));
 }
 
 struct Field {
@@ -199,14 +256,18 @@ fn form(title: &str, note: &str, fields: &mut [Field]) -> bool {
     let mut at = fields.iter().position(|f| f.value.is_empty()).unwrap_or(0);
     let mut show = false;
     loop {
-        let mut out = header(title);
-        out.push_str(&format!("  {}\r\n\r\n", note.replace('\n', "\r\n  ")));
+        let mut lines: Vec<String> = note.split('\n').map(str::to_string).collect();
+        lines.push(String::new());
         for (i, f) in fields.iter().enumerate() {
             let value = if f.secret && !show { "*".repeat(f.value.chars().count()) } else { f.value.clone() };
-            let mark = if i == at { "\x1b[1;32m>\x1b[0m" } else { " " };
-            out.push_str(&format!("  {} {:<22} \x1b[4m{}\x1b[0m\r\n", mark, f.label, fit(&value, 40)));
+            let shown: String = value.chars().rev().take(36).collect::<Vec<_>>().into_iter().rev().collect();
+            // The field being typed in is black; the others are blue.
+            let (mark, colour) = if i == at { ("\x1b[1;31m>\x1b[0m", "\x1b[1;37;40m") } else { (" ", "\x1b[1;37;44m") };
+            lines.push(format!("{} {:<22} {} {} \x1b[0m", mark, f.label, colour, fit(&shown, 36)));
         }
-        out.push_str(&footer("Enter lanjut   Tab pindah   Ctrl+R tampilkan sandi   Esc batal"));
+        lines.push(String::new());
+        lines.push(format!("{}  {}  {}  {}", cap("Enter", "Lanjut"), cap("Tab", "Pindah"), cap("^R", "Tampilkan sandi"), cap("Esc", "Batal")));
+        let out = screen(title, &lines, "Ketik isian di baris yang bertanda >", false);
         draw(&out);
         match key() {
             Key::Reveal => show = !show,
@@ -224,15 +285,16 @@ fn form(title: &str, note: &str, fields: &mut [Field]) -> bool {
 }
 
 fn message(title: &str, text: &str) {
-    let mut out = header(title);
-    out.push_str(&format!("  {}\r\n", text.replace('\n', "\r\n  ")));
-    out.push_str(&footer("tekan tombol apa saja"));
-    draw(&out);
+    let lines: Vec<String> = text.split('\n').map(str::to_string).collect();
+    let mut lines = lines;
+    lines.push(String::new());
+    lines.push(cap("Enter", "OK"));
+    draw(&screen(title, &lines, "tekan tombol apa saja", false));
     key();
 }
 
 fn working(title: &str, text: &str) {
-    draw(&format!("{}  {}\r\n", header(title), text));
+    draw(&screen(title, &[text.to_string()], "mohon tunggu", false));
 }
 
 /// Ask for what this network needs. None when cancelled.
@@ -344,6 +406,24 @@ fn scan(wifi: &mut Wireless) -> Vec<Network> {
     }
 }
 
+/// A network that does not announce its name: ask for the name, look for it by name, join.
+fn hidden(wifi: &mut Wireless) {
+    let mut name = [Field { label: "Nama jaringan (SSID)", value: String::new(), secret: false }];
+    let note = "Jaringan tersembunyi tidak menyiarkan namanya.\nKetik nama persis seperti aslinya (huruf besar/kecil berpengaruh).";
+    if !form("Jaringan tersembunyi", note, &mut name) || name[0].value.is_empty() {
+        return;
+    }
+    let ssid = name[0].value.clone();
+    working(&ssid, "Mencari jaringan itu...");
+    match wifi.scan(Some(&ssid)) {
+        Ok(found) => match found.into_iter().find(|n| n.ssid == ssid) {
+            Some(network) => join(wifi, &network),
+            None => message(&ssid, "Tidak ditemukan. Periksa namanya dan dekatkan perangkat ke access point."),
+        },
+        Err(e) => message(&ssid, &e),
+    }
+}
+
 pub fn run() -> Result<(), String> {
     let mut wifi = crate::open_adapter()?;
     let _raw = Raw::enter()?;
@@ -367,6 +447,7 @@ pub fn run() -> Result<(), String> {
                 }
             }
             Key::Char('r') => networks = scan(&mut wifi),
+            Key::Char('h') => hidden(&mut wifi),
             Key::Char('f') => {
                 if let Some(n) = networks.get(selected) {
                     match crate::forget(&n.ssid) {

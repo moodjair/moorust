@@ -1,5 +1,6 @@
 //! Multi-call applets: every command here is reachable as `/bin/<name>` (symlink to `sh`).
 
+mod archive;
 mod files;
 mod modules;
 mod system;
@@ -11,7 +12,7 @@ use std::io::{self, BufRead, BufReader, Write};
 
 /// Names that get a `/bin` symlink. Keep in sync with `scripts/build-initramfs.sh`.
 pub const APPLETS: &[&str] = &[
-    "[", "basename", "cat", "chmod", "chown", "clear", "cp", "cut", "date", "df", "dirname",
+    "[", "basename", "cat", "cksum", "diff", "gunzip", "gzip", "patch", "tar", "zcat", "chmod", "chown", "clear", "cp", "cut", "date", "df", "dirname",
     "dmesg", "du", "echo", "edit", "env", "false", "find", "free", "grep", "halt", "head",
     "htop", "id", "insmod", "kill", "killall", "less", "ln", "ls", "lsmod", "mc", "mkdir",
     "modprobe",
@@ -135,6 +136,7 @@ pub fn run(name: &str, args: &[String]) -> Option<i32> {
     }
     let res = files::run(name, args)
         .or_else(|| text::run(name, args))
+        .or_else(|| archive::run(name, args))
         .or_else(|| system::run(name, args))?;
     let _ = io::stdout().flush();
     Some(res.unwrap_or_else(|e| {

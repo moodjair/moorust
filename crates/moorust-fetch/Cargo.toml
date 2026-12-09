@@ -1,0 +1,11 @@
+[package]
+name = "moorust-fetch"
+version = "0.1.0"
+edition = "2021"
+description = "A small HTTP and HTTPS client for MooRust OS (curl, wget, moorust pkg)"
+
+[dependencies]
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "logging"] }
+rustls-pki-types = { version = "1", features = ["std"] }
+rustls-rustcrypto = "0.0.2-alpha"
+webpki-roots = "0.26"

@@ -114,7 +114,14 @@ pub fn run_login() -> i32 {
         // SAFETY: restoring the default before exec.
         unsafe { libc::signal(signal, libc::SIG_DFL) };
     }
-    let error = std::process::Command::new("/bin/sh").arg0("sh").arg("-l").exec();
+    // Start in the home directory, as on any Linux login.
+    let _ = fs::create_dir_all("/root");
+    let error = std::process::Command::new("/bin/sh")
+        .arg0("sh")
+        .arg("-l")
+        .env("HOME", "/root")
+        .current_dir("/root")
+        .exec();
     eprintln!("login: /bin/sh: {}", error);
     1
 }

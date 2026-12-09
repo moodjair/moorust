@@ -2,7 +2,9 @@
 
 mod disk;
 mod gpt;
+mod curl;
 mod install;
+mod pkg;
 mod slots;
 mod usb;
 
@@ -10,17 +12,30 @@ const USAGE: &str = "usage:
   moorust install DISK [--serial] [--from DIR|BUNDLE] [--yes]   ERASES the disk
   moorust update BUNDLE|- [--reboot]     install a new version in the unused slot
   moorust usb-data [DISK] [--yes]        live USB: use the free space for persistent data
+  moorust pkg list|install|remove|info  extra programs (rg, fd, bat, ...)
   moorust status
   moorust rollback                       boot the other slot from now on";
 
 fn main() {
     // SAFETY: restoring the default disposition before any other thread exists.
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    // Also run as `curl` through a link to this program.
+    let name = std::env::args().next().unwrap_or_default();
+    if name.rsplit('/').next() == Some("curl") {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if let Err(e) = curl::run(&args) {
+            eprintln!("{}", e.strip_prefix("curl: ").map_or(e.clone(), |m| format!("curl: {}", m)));
+            std::process::exit(1);
+        }
+        return;
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let rest = args.get(1..).unwrap_or(&[]);
     let result = match args.first().map(String::as_str) {
         Some("install") => install::run(rest),
         Some("update") => slots::update(rest),
+        Some("pkg") => pkg::run(rest),
+        Some("curl") => curl::run(rest),
         Some("status") => slots::status(),
         Some("usb-data") => usb::run(rest),
         Some("rollback") => slots::rollback(),

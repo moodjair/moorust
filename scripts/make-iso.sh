@@ -45,7 +45,7 @@ if serial --unit=0 --speed=115200; then
 fi
 
 menuentry "MooRust CLI $VERSION (screen and keyboard)" {
-    linux /boot/bzImage console=ttyS0,115200 console=tty0 quiet moorust.wait=5
+    linux /boot/bzImage console=ttyS0,115200 console=tty0 moorust.wait=5
     initrd /boot/initramfs.cpio.gz
 }
 menuentry "MooRust CLI $VERSION (serial console, 115200)" {

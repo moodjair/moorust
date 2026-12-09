@@ -185,7 +185,7 @@ fn menu(serial: bool) -> String {
     let console = if serial {
         "console=tty0 console=ttyS0,115200"
     } else {
-        "console=ttyS0,115200 console=tty0 quiet"
+        "console=ttyS0,115200 console=tty0"
     };
     let entry = |title: &str, slot: &str, extra: &str| {
         format!(

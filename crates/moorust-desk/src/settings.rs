@@ -46,6 +46,9 @@ enum Do {
     Zone(String),
     Background(usize),
     LockAfter(u32),
+    Mode(String),
+    Scale(u32),
+    Keyboard(&'static str),
     Interface(String),
     Dhcp,
     Static,
@@ -190,6 +193,19 @@ impl Settings {
                     button(&mut out, LEFT + i as i32 * 76, 212, 70, label, Do::LockAfter(minutes), ui::BUTTON);
                 }
                 text(&mut out, 244, "Super+L locks at once.".into());
+                text(&mut out, 272, "Keyboard".into());
+                for (i, name) in crate::keys::LAYOUTS.into_iter().enumerate() {
+                    button(&mut out, LEFT + i as i32 * 96, 292, 90, name, Do::Keyboard(name), ui::BUTTON);
+                }
+                text(&mut out, 328, "Size of everything (200% needs a wide screen)".into());
+                for (i, n) in [1, 2].into_iter().enumerate() {
+                    button(&mut out, LEFT + i as i32 * 96, 348, 90, ["100%", "200%"][i], Do::Scale(n), ui::BUTTON);
+                }
+                text(&mut out, 384, "Resolution".into());
+                let modes = fs::read_to_string("/run/desk/modes").unwrap_or_default();
+                for (i, size) in modes.lines().take(8).enumerate() {
+                    button(&mut out, LEFT + (i % 4) as i32 * 126, 404 + (i / 4) as i32 * 28, 118, size, Do::Mode(size.into()), ui::BUTTON);
+                }
                 text(&mut out, 16, "Desktop colour".into());
                 for (i, (name, _)) in BACKGROUNDS.iter().enumerate() {
                     button(&mut out, LEFT, 40 + i as i32 * 28, 260, name, Do::Background(i), ui::BUTTON);
@@ -307,6 +323,12 @@ impl Settings {
             }
             Do::LockAfter(minutes) => {
                 self.message = save_setting("lock", &minutes.to_string()).map_or_else(|e| e, |()| "saved".into());
+            }
+            Do::Mode(size) => self.message = save_setting("mode", &size).map_or_else(|e| e, |()| "changes in a few seconds".into()),
+            Do::Scale(n) => self.message = save_setting("scale", &n.to_string()).map_or_else(|e| e, |()| "changes in a few seconds".into()),
+            Do::Keyboard(name) => {
+                crate::keys::set_layout(name);
+                self.message = save_setting("keyboard", name).map_or_else(|e| e, |()| "saved: applies to windows opened from now".into());
             }
             Do::Interface(name) => self.interface = name,
             Do::Dhcp => {

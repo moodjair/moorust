@@ -340,6 +340,20 @@ impl State {
         self.dirty = true;
     }
 
+    /// The screen changed size: keep windows and pointer on it.
+    fn resized(&mut self, screen: (i32, i32)) {
+        self.screen = screen;
+        self.pointer = (self.pointer.0.min(screen.0 - 1), self.pointer.1.min(screen.1 - 1));
+        for i in 0..self.windows.len() {
+            let w = &mut self.windows[i];
+            (w.x, w.y) = (w.x.clamp(0, (screen.0 - 80).max(0)), w.y.clamp(TITLE_H, (screen.1 - PANEL_H - 40).max(TITLE_H)));
+            if w.restore.take().is_some() {
+                self.ask_size(i, MIN_W.max(screen.0 * 2 / 3), MIN_H.max(screen.1 / 2));
+            }
+        }
+        self.dirty = true;
+    }
+
     fn log_in(&mut self, user: moorust_users::User) {
         let name = user.name.clone();
         match Session::open(user) {
@@ -1252,7 +1266,7 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
     dh.create_global::<State, wl_seat::WlSeat, _>(5, ());
     dh.create_global::<State, xdg_wm_base::XdgWmBase, _>(1, ());
 
-    let screen = (output.width, output.height);
+    let mut screen = (output.width, output.height);
     let mut state = State {
         screen,
         windows: Vec::new(),
@@ -1301,6 +1315,8 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
     }
     let mut back = vec![0u32; (screen.0 * screen.1) as usize];
     let mut lock_after: Option<u64> = Some(10);
+    // For Settings to list.
+    let _ = std::fs::write("/run/desk/modes", output.sizes().join("\n"));
     let mut media_looked = Instant::now();
     let mut asked = Instant::now();
     let mut scanned = Instant::now();
@@ -1374,6 +1390,14 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
             state.dirty = true;
             state.clock = now;
             state.link = link();
+            let home = state.session.as_ref().map(|s| s.user.home.clone());
+            let value = |key| setting(home.as_deref(), key).unwrap_or_default();
+            crate::keys::set_layout(&value("keyboard="));
+            if output.configure(&value("mode="), value("scale=").parse().unwrap_or(1)) {
+                screen = (output.width, output.height);
+                back = vec![0; (screen.0 * screen.1) as usize];
+                state.resized(screen);
+            }
             lock_after = setting(state.session.as_ref().map(|s| s.user.home.as_str()), "lock=").and_then(|v| v.parse().ok()).or(Some(10));
         }
         if state.dirty {

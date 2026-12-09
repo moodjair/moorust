@@ -253,6 +253,9 @@ impl Drop for Pixels {
 /// Reach the desktop. A program that loads libraries which may use the connection it was
 /// handed for themselves (the browser) calls this before them.
 pub fn connect() -> Result<Connection, String> {
+    // The user's keyboard layout, as the settings have it now.
+    let config = std::env::var("HOME").ok().and_then(|h| std::fs::read_to_string(format!("{}/.desk.conf", h)).ok()).unwrap_or_default();
+    crate::keys::set_layout(config.lines().find_map(|l| l.strip_prefix("keyboard=")).unwrap_or("us"));
     Connection::connect_to_env().map_err(|x| format!("no desktop to open a window on: {}", x))
 }
 

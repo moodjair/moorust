@@ -1,6 +1,42 @@
-//! The US keyboard: from key codes to what programs read.
+//! The keyboard: from key codes to what programs read. US, Dvorak or Colemak.
 
-/// What a key sends to the program, on a US keyboard.
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+pub const LAYOUTS: [&str; 3] = ["us", "dvorak", "colemak"];
+static LAYOUT: AtomicUsize = AtomicUsize::new(0);
+
+pub fn set_layout(name: &str) {
+    LAYOUT.store(LAYOUTS.iter().position(|&l| l == name).unwrap_or(0), Ordering::Relaxed);
+}
+
+type Rows = [(u32, &'static str, &'static str); 5];
+
+/// Rows of the keyboard by key code, plain and shifted, for each layout.
+const ROWS: [Rows; 3] = [
+    [
+        (2, "1234567890-=", "!@#$%^&*()_+"),
+        (16, "qwertyuiop[]", "QWERTYUIOP{}"),
+        (30, "asdfghjkl;'`", "ASDFGHJKL:\"~"),
+        (43, "\\zxcvbnm,./", "|ZXCVBNM<>?"),
+        (57, " ", " "),
+    ],
+    [
+        (2, "1234567890[]", "!@#$%^&*(){}"),
+        (16, "',.pyfgcrl/=", "\"<>PYFGCRL?+"),
+        (30, "aoeuidhtns-`", "AOEUIDHTNS_~"),
+        (43, "\\;qjkxbmwvz", "|:QJKXBMWVZ"),
+        (57, " ", " "),
+    ],
+    [
+        (2, "1234567890-=", "!@#$%^&*()_+"),
+        (16, "qwfpgjluy;[]", "QWFPGJLUY:{}"),
+        (30, "arstdhneio'`", "ARSTDHNEIO\"~"),
+        (43, "\\zxcvbkm,./", "|ZXCVBKM<>?"),
+        (57, " ", " "),
+    ],
+];
+
+/// What a key sends to the program.
 pub fn bytes_for(code: u32, mods: u32, locked: u32, app_cursor: bool) -> Vec<u8> {
     let (shift, ctrl, alt) = (mods & 1 != 0, mods & 4 != 0, mods & 8 != 0);
     let special: Option<&str> = match code {
@@ -33,14 +69,7 @@ pub fn bytes_for(code: u32, mods: u32, locked: u32, app_cursor: bool) -> Vec<u8>
     if let Some(s) = special {
         return s.as_bytes().to_vec();
     }
-    // Rows of the keyboard by key code, plain and shifted.
-    let rows: [(u32, &str, &str); 5] = [
-        (2, "1234567890-=", "!@#$%^&*()_+"),
-        (16, "qwertyuiop[]", "QWERTYUIOP{}"),
-        (30, "asdfghjkl;'`", "ASDFGHJKL:\"~"),
-        (43, "\\zxcvbnm,./", "|ZXCVBNM<>?"),
-        (57, " ", " "),
-    ];
+    let rows = ROWS[LAYOUT.load(Ordering::Relaxed)];
     for (first, plain, shifted) in rows {
         let Some(mut c) = code.checked_sub(first).and_then(|i| plain.chars().nth(i as usize)) else { continue };
         let upper = shift != (locked & 2 != 0 && c.is_ascii_lowercase());

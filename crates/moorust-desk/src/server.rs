@@ -34,7 +34,7 @@ const MIN_W: i32 = 360;
 const MIN_H: i32 = 200;
 const GRIP: i32 = 14;
 /// Menu entries: label and the arguments `desk` is started with.
-const MENU: [(&str, &[&str]); 11] = [
+const MENU: [(&str, &[&str]); 13] = [
     ("Web browser", &["browser"]),
     ("File explorer", &["files"]),
     ("Text editor", &["edit"]),
@@ -42,9 +42,11 @@ const MENU: [(&str, &[&str]); 11] = [
     ("Terminal", &["term"]),
     ("Calculator", &["calc"]),
     ("Software", &["store"]),
+    ("Task manager", &["tasks"]),
     ("Settings", &["settings"]),
     ("System monitor", &["term", "top"]),
     ("Midnight Commander", &["term", "mc"]),
+    ("Lock screen", &["lock"]),
     ("Log out", &["logout"]),
 ];
 /// Shortcuts on the panel, and the icons on the desktop.
@@ -162,6 +164,13 @@ struct State {
     /// Where the next release of a dragged window would snap it: 0 left, 1 top, 2 right.
     snap: Option<u8>,
     clicked_icon: Option<(usize, Instant)>,
+    /// The screen is locked: the greeter is shown over a session that goes on.
+    screen_locked: bool,
+    last_input: Instant,
+    /// Picking the part of the screen to save: where the button went down.
+    selecting: Option<Option<(i32, i32)>>,
+    /// Save this part of the next picture drawn.
+    shot: Option<ui::Rect>,
 }
 
 struct Quiet;
@@ -305,6 +314,10 @@ impl State {
             self.log_out();
             return;
         }
+        if args == ["lock"] {
+            self.lock_screen();
+            return;
+        }
         let Some(session) = &self.session else { return };
         match session.launch(args) {
             Ok(child) => self.children.push(child),
@@ -332,12 +345,52 @@ impl State {
         self.dirty = true;
     }
 
+    fn lock_screen(&mut self) {
+        let Some(user) = self.session.as_ref().map(|s| s.user.clone()) else { return };
+        if !moorust_users::has_password(&user.name) {
+            self.notify(format!("{} has no password: nothing would be locked (passwd {})", user.name, user.name));
+            return;
+        }
+        self.greeter = Greeter::lock(user);
+        self.focus_on(None);
+        (self.screen_locked, self.menu, self.drag, self.resize, self.held, self.selecting, self.shot, self.dirty) = (true, false, None, None, false, None, None, true);
+        self.notes.clear();
+    }
+
+    /// Whether the login screen or the lock has the keyboard and mouse.
+    fn greeting(&self) -> bool {
+        self.session.is_none() || self.screen_locked
+    }
+
+    /// Hand the picture to a helper of the user's, which writes it into their folder.
+    fn save_shot(&mut self, c: &Canvas, r: ui::Rect) {
+        let Some(session) = &self.session else { return };
+        let (x, y) = (r.x.clamp(0, c.w - 1), r.y.clamp(0, c.h - 1));
+        let (w, h) = (r.w.min(c.w - x).max(1), r.h.min(c.h - y).max(1));
+        let mut data = Vec::with_capacity((w * h * 4) as usize);
+        for row in y..y + h {
+            for p in &c.px[(row * c.w + x) as usize..(row * c.w + x + w) as usize] {
+                data.extend_from_slice(&p.to_le_bytes());
+            }
+        }
+        match session.command(&["save-png", &w.to_string(), &h.to_string()]).stdin(std::process::Stdio::piped()).spawn() {
+            Ok(mut child) => {
+                if let Some(mut pipe) = child.stdin.take() {
+                    std::thread::spawn(move || std::io::Write::write_all(&mut pipe, &data));
+                }
+                self.children.push(child);
+            }
+            Err(e) => self.notify(format!("screenshot: {}", e)),
+        }
+    }
+
     fn log_out(&mut self) {
         for mut child in self.children.drain(..) {
             let _ = child.kill();
             let _ = child.wait();
         }
         self.session = None;
+        self.screen_locked = false;
         self.notes.clear();
         (self.menu, self.drag, self.resize, self.held, self.dirty) = (false, None, None, false, true);
         // With only an open root account there is nothing to log in to.
@@ -352,6 +405,14 @@ impl State {
         self.dirty = true;
         match choice {
             Choice::None => {}
+            Choice::Login(user) if self.screen_locked => {
+                // Only the one who locked it opens it again.
+                if self.session.as_ref().is_some_and(|s| s.user.uid == user.uid) {
+                    (self.screen_locked, self.last_input) = (false, Instant::now());
+                    let top = self.windows.iter().rev().find(|w| !w.minimized).map(|w| w.surface.clone());
+                    self.focus_on(top);
+                }
+            }
             Choice::Login(user) => self.log_in(user),
             Choice::Restart => drop(Command::new("/bin/reboot").spawn()),
             Choice::ShutDown => drop(Command::new("/bin/poweroff").spawn()),
@@ -447,10 +508,19 @@ impl State {
     fn button(&mut self, code: u32, down: bool) {
         let (x, y) = self.pointer;
         self.dirty = true;
-        if self.session.is_none() {
+        if self.greeting() {
             if down && code == 0x110 {
                 let choice = self.greeter.click(self.screen, x, y);
                 self.choose(choice);
+            }
+            return;
+        }
+        if let Some(start) = self.selecting {
+            if down && code == 0x110 {
+                self.selecting = Some(Some((x, y)));
+            } else if let (false, Some((sx, sy))) = (down, start) {
+                self.selecting = None;
+                self.shot = Some(ui::Rect { x: x.min(sx), y: y.min(sy), w: (x - sx).abs(), h: (y - sy).abs() });
             }
             return;
         }
@@ -575,13 +645,14 @@ impl State {
             _ => 0,
         };
         let before = (self.mods, self.locked);
-        if self.session.is_none() {
+        if self.greeting() {
             if code == 42 || code == 54 {
                 self.mods = if down { self.mods | 1 } else { self.mods & !1 };
             } else if code == 58 && down {
                 self.locked ^= 2;
             } else if down {
-                if code == 14 && self.mods & 12 == 12 {
+                // Leaving for the console is for the login screen only, never past a lock.
+                if code == 14 && self.mods & 12 == 12 && !self.screen_locked {
                     self.quit = true;
                     return;
                 }
@@ -614,6 +685,26 @@ impl State {
                 if let Some(w) = self.windows.iter().find(|w| self.focus.as_ref() == Some(&w.surface)) {
                     w.toplevel.close();
                 }
+                return;
+            }
+            // Super+L locks, PrintScreen saves the screen, with Shift a part of it.
+            if code == 38 && self.mods & 64 != 0 {
+                self.lock_screen();
+                self.mods = 0;
+                return;
+            }
+            if code == 99 {
+                if self.mods & 1 != 0 {
+                    self.selecting = Some(None);
+                    self.notify("Drag over the part to save (Esc cancels)".into());
+                } else {
+                    self.shot = Some(ui::Rect { x: 0, y: 0, w: self.screen.0, h: self.screen.1 });
+                    self.dirty = true;
+                }
+                return;
+            }
+            if code == 1 && self.selecting.is_some() {
+                (self.selecting, self.dirty) = (None, true);
                 return;
             }
             if code == 125 {
@@ -682,7 +773,7 @@ impl State {
             let lift = |shift: u32, by: u32| (((base >> shift) & 255) + t / by).min(255) << shift;
             c.fill(0, y, w, 1, lift(16, 12) | lift(8, 9) | lift(0, 6));
         }
-        if self.session.is_none() {
+        if self.greeting() {
             self.greeter.draw(c);
             self.draw_notes(c);
             self.draw_pointer(c);
@@ -757,6 +848,13 @@ impl State {
                 c.text(14, y + (ITEM_H - GLYPH_H) / 2, label, 0xffffff);
             }
         }
+        if let Some(Some((sx, sy))) = self.selecting {
+            let (x, y) = self.pointer;
+            let (l, t, w, h) = (x.min(sx), y.min(sy), (x - sx).abs(), (y - sy).abs());
+            for (a, b, cw, ch) in [(l, t, w, 1), (l, t + h, w, 1), (l, t, 1, h), (l + w, t, 1, h)] {
+                c.fill(a, b, cw.max(1), ch.max(1), 0xffd75f);
+            }
+        }
         self.draw_notes(c);
         self.draw_pointer(c);
     }
@@ -810,13 +908,17 @@ fn clock() -> String {
         .unwrap_or_default()
 }
 
-/// The user's own choice, else the one for everybody.
-fn wallpaper(home: Option<&str>) -> u32 {
+/// A `key=value` line of the user's own settings, else of those for everybody.
+fn setting(home: Option<&str>, key: &str) -> Option<String> {
     // Only an ordinary small file: reading a pipe would stall the whole desktop.
     let read = |p: String| std::fs::metadata(&p).ok().filter(|m| m.is_file() && m.len() < 4096).and_then(|_| std::fs::read_to_string(p).ok());
-    let chosen = home.and_then(|h| read(format!("{}/.desk.conf", h))).or_else(|| read(settings::CONFIG.into())).unwrap_or_default();
-    let name = chosen.lines().find_map(|l| l.strip_prefix("background="));
-    settings::BACKGROUNDS.iter().find(|b| Some(b.0) == name).unwrap_or(&settings::BACKGROUNDS[0]).1
+    let find = |text: String| text.lines().find_map(|l| l.strip_prefix(key).map(String::from));
+    home.and_then(|h| read(format!("{}/.desk.conf", h))).and_then(find).or_else(|| read(settings::CONFIG.into()).and_then(find))
+}
+
+fn wallpaper(home: Option<&str>) -> u32 {
+    let name = setting(home, "background=").unwrap_or_default();
+    settings::BACKGROUNDS.iter().find(|b| b.0 == name).unwrap_or(&settings::BACKGROUNDS[0]).1
 }
 
 macro_rules! global {
@@ -1144,6 +1246,10 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
         notes: Vec::new(),
         snap: None,
         clicked_icon: None,
+        screen_locked: false,
+        last_input: Instant::now(),
+        selecting: None,
+        shot: None,
     };
     // Typed at the console, it is the console's root. At boot, ask who is there, unless
     // there is only an open root account.
@@ -1157,6 +1263,7 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
         state.launch(&["term", command]);
     }
     let mut back = vec![0u32; (screen.0 * screen.1) as usize];
+    let mut lock_after: Option<u64> = Some(10);
     let mut asked = Instant::now();
     let mut scanned = Instant::now();
     state.clock = clock();
@@ -1186,7 +1293,15 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
             input::scan(&mut devices);
         }
         for e in events.drain(..) {
+            state.last_input = Instant::now();
             state.input(e);
+        }
+        if let (Some(minutes), false) = (lock_after, state.screen_locked) {
+            if minutes > 0 && state.session.is_some() && state.last_input.elapsed().as_secs() >= minutes * 60 {
+                state.lock_screen();
+                // Without a password there is nothing to lock; do not ask again at once.
+                state.last_input = Instant::now();
+            }
         }
         let mut message = [0u8; 4096];
         let mut requests = Vec::new();
@@ -1212,10 +1327,15 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
             // Also picks up a new background.
             state.dirty = true;
             state.clock = now;
+            lock_after = setting(state.session.as_ref().map(|s| s.user.home.as_str()), "lock=").and_then(|v| v.parse().ok()).or(Some(10));
         }
         if state.dirty {
             state.dirty = false;
-            state.draw(&mut Canvas { px: &mut back, w: screen.0, h: screen.1 });
+            let mut canvas = Canvas { px: &mut back, w: screen.0, h: screen.1 };
+            state.draw(&mut canvas);
+            if let Some(area) = state.shot.take() {
+                state.save_shot(&canvas, area);
+            }
             output.present(&back);
             state.send_frames();
         }

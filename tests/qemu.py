@@ -1023,8 +1023,9 @@ def datadisk():
     def disk_boot(command):
         vm = VM(boot=[], extra=disks)
         try:
-            if not check('boots from the system disk', serial_entry(vm), vm.term.screen()):
+            if not check('boots from the system disk', booted(vm), vm.term.screen()):
                 return ''
+            vm.send('\r')
             out = vm.run(command, 60)
             vm.poweroff()
             return out

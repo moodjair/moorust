@@ -13,7 +13,7 @@ use crate::ui::{self, Rect};
 
 pub const SOCKET: &str = "/run/desk/wayland-0";
 /// The applications that may be asked for.
-pub const APPS: [&str; 8] = ["term", "files", "edit", "calc", "settings", "browser", "view", "store"];
+pub const APPS: [&str; 9] = ["term", "files", "edit", "calc", "settings", "browser", "view", "store", "tasks"];
 
 pub struct Session {
     pub user: User,
@@ -44,6 +44,11 @@ impl Session {
     /// Start `desk ARGS` for this account. The browser starts as root, because it has to
     /// set up its own view of the file system, and drops its rights itself.
     pub fn launch(&self, args: &[&str]) -> std::io::Result<Child> {
+        self.command(args).spawn()
+    }
+
+    /// `desk ARGS` set up for this account, not yet started.
+    pub fn command(&self, args: &[&str]) -> Command {
         let u = &self.user;
         let mut c = Command::new("/proc/self/exe");
         c.args(args)
@@ -68,7 +73,7 @@ impl Session {
                 });
             }
         }
-        c.spawn()
+        c
     }
 }
 
@@ -87,6 +92,8 @@ pub struct Greeter {
     chosen: usize,
     password: String,
     message: String,
+    /// The screen lock of one account: only its password, and no way round it.
+    lock: bool,
 }
 
 const BOX_W: i32 = 360;
@@ -94,6 +101,18 @@ const BOX_W: i32 = 360;
 impl Greeter {
     pub fn new() -> Greeter {
         Greeter { users: users::all(), ..Greeter::default() }
+    }
+
+    pub fn lock(user: User) -> Greeter {
+        Greeter { users: vec![user], lock: true, ..Greeter::default() }
+    }
+
+    fn buttons(&self) -> &'static [&'static str] {
+        if self.lock {
+            &["Restart", "Shut down"]
+        } else {
+            &["Restart", "Shut down", "Text console"]
+        }
     }
 
     fn layout(&self, screen: (i32, i32)) -> (Rect, Vec<Rect>, Rect, Rect, Vec<Rect>) {
@@ -104,7 +123,8 @@ impl Greeter {
         let field = Rect { x: b.x + 24, y: b.y + 56 + rows * 32, w: BOX_W - 48, h: 28 };
         let enter = Rect { x: b.x + 24, y: field.y + 40, w: BOX_W - 48, h: 30 };
         let mut at = 16;
-        let power = ["Restart", "Shut down", "Text console"]
+        let power = self
+            .buttons()
             .iter()
             .map(|l| {
                 let r = Rect { x: at, y: screen.1 - 40, w: l.len() as i32 * glyph_w() + 24, h: 26 };
@@ -118,7 +138,8 @@ impl Greeter {
     pub fn draw(&self, c: &mut Canvas) {
         let (b, names, field, enter, power) = self.layout((c.w, c.h));
         c.fill(b.x, b.y, b.w, b.h, ui::BACK);
-        c.text(b.x + (b.w - 7 * glyph_w()) / 2, b.y + 16, "MooRust", ui::TEXT);
+        let heading = if self.lock { "Locked" } else { "MooRust" };
+        c.text(b.x + (b.w - heading.len() as i32 * glyph_w()) / 2, b.y + 16, heading, ui::TEXT);
         let first = self.chosen.saturating_sub(5);
         for (r, (i, u)) in names.into_iter().zip(self.users.iter().enumerate().skip(first)) {
             ui::button(c, r, &u.name, if i == self.chosen { ui::ACCENT } else { ui::BUTTON });
@@ -126,9 +147,9 @@ impl Greeter {
         c.fill(field.x, field.y, field.w, field.h, ui::FIELD);
         let stars: String = "*".repeat(self.password.chars().count().min(40));
         c.text(field.x + 8, field.y + 6, &format!("{}_", stars), ui::TEXT);
-        ui::button(c, enter, "Log in", ui::ACCENT);
+        ui::button(c, enter, if self.lock { "Unlock" } else { "Log in" }, ui::ACCENT);
         c.text(b.x + 24, enter.y + 40, &ui::clip(&self.message, ((b.w - 48) / glyph_w()) as usize), 0xe8a0a0);
-        for (r, label) in power.into_iter().zip(["Restart", "Shut down", "Text console"]) {
+        for (r, label) in power.into_iter().zip(self.buttons()) {
             ui::button(c, r, label, ui::BUTTON);
         }
     }

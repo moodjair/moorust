@@ -3,6 +3,14 @@
 use std::fs::File;
 use std::io::Read;
 
+/// An RGB picture as a PNG file.
+pub fn encode_png(out: impl std::io::Write, width: u32, height: u32, rgb: &[u8]) -> Result<(), String> {
+    let mut encoder = png::Encoder::new(out, width, height);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.write_header().and_then(|mut w| w.write_image_data(rgb)).map_err(|e| e.to_string())
+}
+
 /// Nothing larger is decoded (in pixels), so that a small file cannot eat the memory.
 const MAX_PIXELS: usize = 40_000_000;
 

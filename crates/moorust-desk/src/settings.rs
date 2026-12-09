@@ -14,7 +14,7 @@ const W: i32 = 660;
 const H: i32 = 480;
 const SIDE: i32 = 130;
 const LEFT: i32 = SIDE + 16;
-const PAGES: [&str; 6] = ["About", "Time", "Background", "Network", "Users", "Power"];
+const PAGES: [&str; 6] = ["About", "Time", "Screen", "Network", "Users", "Power"];
 /// For everybody; each user's own choice is in `~/.desk.conf`.
 pub const CONFIG: &str = "/etc/desk.conf";
 pub const BACKGROUNDS: [(&str, u32); 5] = [("Blue", 0x1d2b3a), ("Green", 0x1c3326), ("Purple", 0x2c2140), ("Red", 0x3a1d22), ("Grey", 0x2a2c30)];
@@ -30,10 +30,20 @@ const CHANGE: usize = 6;
 const CHANGE_AGAIN: usize = 7;
 const FIELDS: usize = 8;
 
+/// Change one `key=value` of the user's settings, keeping the others.
+pub fn save_setting(key: &str, value: &str) -> Result<(), String> {
+    let path = format!("{}/.desk.conf", std::env::var("HOME").unwrap_or_default());
+    let old = fs::read_to_string(&path).unwrap_or_default();
+    let mut text: String = old.lines().filter(|l| l.split_once('=').is_none_or(|p| p.0 != key)).map(|l| format!("{}\n", l)).collect();
+    text += &format!("{}={}\n", key, value);
+    fs::write(&path, text).map_err(|e| e.to_string())
+}
+
 #[derive(Clone, PartialEq)]
 enum Do {
     Zone(String),
     Background(usize),
+    LockAfter(u32),
     Interface(String),
     Dhcp,
     Static,
@@ -159,10 +169,15 @@ impl Settings {
                     button(&mut out, LEFT, 44 + i as i32 * 28, 260, zone, Do::Zone(zone.clone()), ui::BUTTON);
                 }
             }
-            "Background" => {
-                text(&mut out, 16, "Pick your desktop colour".into());
+            "Screen" => {
+                text(&mut out, 190, "Lock the screen when left alone for".into());
+                for (i, (label, minutes)) in [("never", 0), ("5 min", 5), ("10 min", 10), ("30 min", 30)].into_iter().enumerate() {
+                    button(&mut out, LEFT + i as i32 * 76, 212, 70, label, Do::LockAfter(minutes), ui::BUTTON);
+                }
+                text(&mut out, 244, "Super+L locks at once.".into());
+                text(&mut out, 16, "Desktop colour".into());
                 for (i, (name, _)) in BACKGROUNDS.iter().enumerate() {
-                    button(&mut out, LEFT, 44 + i as i32 * 28, 260, name, Do::Background(i), ui::BUTTON);
+                    button(&mut out, LEFT, 40 + i as i32 * 28, 260, name, Do::Background(i), ui::BUTTON);
                 }
             }
             "Network" => {
@@ -240,8 +255,10 @@ impl Settings {
                 self.report(r, "time zone set");
             }
             Do::Background(i) => {
-                let path = format!("{}/.desk.conf", std::env::var("HOME").unwrap_or_default());
-                self.message = fs::write(path, format!("background={}\n", BACKGROUNDS[i].0)).map_or_else(|e| e.to_string(), |()| "changed".into());
+                self.message = save_setting("background", BACKGROUNDS[i].0).map_or_else(|e| e, |()| "changed".into());
+            }
+            Do::LockAfter(minutes) => {
+                self.message = save_setting("lock", &minutes.to_string()).map_or_else(|e| e, |()| "saved".into());
             }
             Do::Interface(name) => self.interface = name,
             Do::Dhcp => {

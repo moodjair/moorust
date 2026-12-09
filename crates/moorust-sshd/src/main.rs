@@ -181,7 +181,8 @@ impl SshHandler {
         let slave_raw = slave_file.as_raw_fd();
 
         let mut cmd = Command::new("/bin/sh");
-        cmd.env("TERM", "xterm-256color")
+        cmd.arg("-l")
+            .env("TERM", "xterm-256color")
             .env("PATH", "/bin")
             .stdin(Stdio::from(rustix::io::dup(&slave_file).unwrap()))
             .stdout(Stdio::from(rustix::io::dup(&slave_file).unwrap()))

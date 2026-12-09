@@ -64,6 +64,12 @@ def basic():
     try:
         if not check('boots to a shell', vm.wait_boot(), vm.log):
             return
+        raw = vm.keys('\r', 1.5)
+        check('the prompt is coloured', '\x1b[1;32mroot@' in raw and '\x1b[1;34m' in raw, repr(raw))
+        check('the login introduction is shown',
+              'Selamat datang' in vm.log and 'Perintah yang sering dipakai' in vm.log, vm.log[-2000:])
+        out = vm.run('ll /etc/motd; alias la')
+        check('ll and la exist', '/etc/motd' in out and 'ls -A' in out, out)
         out = vm.run('ifconfig eth0')
         check('DHCP gave eth0 an address', 'inet 10.0.2.15' in out, out)
         out = vm.run('ping -c 2 -i 0.2 10.0.2.2')

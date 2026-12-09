@@ -19,6 +19,8 @@ MooRust OS pairs a minimal mainline Linux kernel (`bzImage`) with a static, pure
 
 ## Shell and core commands
 
+Interactive shells have an Ubuntu-like coloured prompt and the aliases `ll`, `la`, `..` (`/etc/profile`; your own go in `/root/.shrc`). Login shells (console and SSH) show `/etc/motd` with the address, storage state and common commands.
+
 `/bin/sh` is a POSIX-style shell written for this project: pipelines, redirections, here-documents, `&&`/`||`, `$VAR`/`${VAR:-x}`, `$(...)`, `$((...))`, globs, `if`/`for`/`while`/`case`, functions, aliases, background jobs, scripts and `Ctrl+C`.
 
 Core commands (`ls`, `cp`, `find`, `grep`, `sed`, `sort`, `ps`, `kill`, `mount`, ...) are applets inside the same binary, linked into `/bin`. Run `help` for the list. They cover the common options, not the full GNU set.

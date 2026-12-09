@@ -68,6 +68,8 @@ for applet in service svcd ntp; do
 done
 
 cp "$ROOT_DIR/scripts/sysctl.conf" "$ROOTFS_DIR/etc/sysctl.conf"
+cp "$ROOT_DIR/scripts/motd" "$ROOTFS_DIR/etc/motd"
+cp "$ROOT_DIR/scripts/profile" "$ROOTFS_DIR/etc/profile"
 
 # Installer support: bootloader images and an empty data filesystem (needs GRUB and
 # e2fsprogs on the build host).

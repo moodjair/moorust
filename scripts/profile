@@ -1,0 +1,6 @@
+# Loaded by interactive shells. Your own additions go in /root/.shrc.
+alias ll='ls -alh'
+alias la='ls -A'
+alias l='ls'
+alias ..='cd ..'
+alias ...='cd ../..'

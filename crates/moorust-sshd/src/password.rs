@@ -114,7 +114,7 @@ pub fn run_login() -> i32 {
         // SAFETY: restoring the default before exec.
         unsafe { libc::signal(signal, libc::SIG_DFL) };
     }
-    let error = std::process::Command::new("/bin/sh").arg0("sh").exec();
+    let error = std::process::Command::new("/bin/sh").arg0("sh").arg("-l").exec();
     eprintln!("login: /bin/sh: {}", error);
     1
 }

@@ -1010,7 +1010,8 @@ impl Shell {
             ("LOGNAME", "root"),
             ("SHELL", "/bin/sh"),
             ("TERM", "linux"),
-            ("PS1", "\\u@\\h:\\w\\$ "),
+            // Colours as in Ubuntu: user@host green, directory blue.
+            ("PS1", "\\[\\e[1;32m\\]\\u@\\h\\[\\e[0m\\]:\\[\\e[1;34m\\]\\w\\[\\e[0m\\]\\$ "),
             ("PS2", "> "),
             ("IFS", " \t\n"),
             ("UID", "0"),

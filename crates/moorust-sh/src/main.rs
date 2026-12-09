@@ -2,6 +2,7 @@ mod applets;
 mod cmds;
 mod line_edit;
 mod mc;
+mod motd;
 mod nano;
 mod pager;
 mod regex;
@@ -74,13 +75,15 @@ fn interactive(sh: &mut Shell) -> i32 {
 fn shell_main(args: &[String]) -> i32 {
     let mut i = 0;
     let mut command = false;
+    let mut login = false;
     let mut flags = Vec::new();
     while let Some(a) = args.get(i).filter(|a| a.len() > 1 && a.starts_with('-')) {
         i += 1;
         match a.as_str() {
             "--" => break,
             "-c" => command = true,
-            "-l" | "-i" | "--login" => {}
+            "-l" | "--login" => login = true,
+            "-i" => {}
             other => flags.push(other.to_string()),
         }
         if command {
@@ -125,7 +128,12 @@ fn shell_main(args: &[String]) -> i32 {
             let st = sh.run_str(&text);
             sh.exit_requested().unwrap_or(st)
         }
-        None => interactive(&mut sh),
+        None => {
+            if login && term::is_tty_stdin() {
+                motd::show();
+            }
+            interactive(&mut sh)
+        }
     };
     sh.run_exit_trap();
     status

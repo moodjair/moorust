@@ -1,0 +1,8 @@
+Perintah yang sering dipakai (ketik `help` untuk daftar lengkap):
+
+  Berkas     ll  cd  cp  mv  rm  mkdir  grep  find        nano berkas   mc (file manager)
+  Sistem     top  free  df -h  ps  dmesg                  poweroff  reboot
+  Jaringan   ifconfig  ip addr  ping  netctl help         ssh user@host
+  Server     service list     box list     firewall status
+  Keamanan   passwd (kunci console & SSH)                 firewall on
+  Disk       moorust usb-data (data permanen di USB)      moorust install /dev/sdX

@@ -32,6 +32,7 @@ pub fn run(name: &str, args: &[String]) -> Option<Res> {
         "xargs" => xargs(args),
         "sleep" => sleep(args),
         "date" => date(args),
+        "timezone" => timezone(args),
         "uname" => cmd_uname(args),
         "whoami" => {
             println!("{}", user_name(rustix::process::getuid().as_raw()));
@@ -99,6 +100,7 @@ pub fn user_name(id: u32) -> String {
 
 /// `strftime` through libc, which also honours `TZ`.
 pub fn fmt_time(secs: i64, format: &str) -> String {
+    load_zone();
     let Ok(f) = CString::new(format) else {
         return String::new();
     };
@@ -121,16 +123,156 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
+/// Zone names and the POSIX rule they stand for (the image has no zoneinfo files).
+const ZONES: &[(&str, &str)] = &[
+    ("UTC", "UTC0"),
+    ("Asia/Jakarta", "WIB-7"),
+    ("WIB", "WIB-7"),
+    ("Asia/Makassar", "WITA-8"),
+    ("WITA", "WITA-8"),
+    ("Asia/Jayapura", "WIT-9"),
+    ("WIT", "WIT-9"),
+    ("Asia/Singapore", "SGT-8"),
+    ("Asia/Kuala_Lumpur", "MYT-8"),
+    ("Asia/Bangkok", "ICT-7"),
+    ("Asia/Manila", "PST-8"),
+    ("Asia/Tokyo", "JST-9"),
+    ("Asia/Seoul", "KST-9"),
+    ("Asia/Shanghai", "CST-8"),
+    ("Asia/Hong_Kong", "HKT-8"),
+    ("Asia/Kolkata", "IST-5:30"),
+    ("Asia/Dubai", "GST-4"),
+    ("Asia/Riyadh", "AST-3"),
+    ("Australia/Perth", "AWST-8"),
+    ("Australia/Sydney", "AEST-10AEDT,M10.1.0,M4.1.0/3"),
+    ("Europe/London", "GMT0BST,M3.5.0/1,M10.5.0"),
+    ("Europe/Paris", "CET-1CEST,M3.5.0,M10.5.0/3"),
+    ("Europe/Berlin", "CET-1CEST,M3.5.0,M10.5.0/3"),
+    ("Europe/Amsterdam", "CET-1CEST,M3.5.0,M10.5.0/3"),
+    ("Europe/Moscow", "MSK-3"),
+    ("America/New_York", "EST5EDT,M3.2.0,M11.1.0"),
+    ("America/Chicago", "CST6CDT,M3.2.0,M11.1.0"),
+    ("America/Denver", "MST7MDT,M3.2.0,M11.1.0"),
+    ("America/Los_Angeles", "PST8PDT,M3.2.0,M11.1.0"),
+    ("America/Sao_Paulo", "BRT3"),
+];
+const ZONE_FILE: &str = "/etc/TZ";
+
+/// Use the zone in /etc/TZ unless TZ is already set (done once per process).
+fn load_zone() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if std::env::var_os("TZ").is_some() {
+            return;
+        }
+        if let Ok(text) = fs::read_to_string(ZONE_FILE) {
+            let name = text.trim();
+            if !name.is_empty() {
+                let rule = ZONES.iter().find(|z| z.0.eq_ignore_ascii_case(name)).map_or(name, |z| z.1);
+                // SAFETY: runs once, before the time is formatted; the applets are single-threaded.
+                unsafe { std::env::set_var("TZ", rule) };
+            }
+        }
+    });
+}
+
+fn timezone(args: &[String]) -> Res {
+    match args.first().map(String::as_str) {
+        None => {
+            let current = fs::read_to_string(ZONE_FILE).map(|t| t.trim().to_string()).unwrap_or_default();
+            println!("{}", if current.is_empty() { "UTC" } else { &current });
+            Ok(0)
+        }
+        Some("list") => {
+            for (n, r) in ZONES {
+                println!("{:<22} {}", n, r);
+            }
+            Ok(0)
+        }
+        Some(name) => {
+            // A name from the list, or a POSIX rule such as UTC-7.
+            let known = ZONES.iter().any(|z| z.0.eq_ignore_ascii_case(name));
+            if !known && !name.chars().any(|c| c.is_ascii_digit()) {
+                return Err(format!("timezone: unknown zone '{}' (timezone list, or a POSIX rule like WIB-7)", name));
+            }
+            fs::write(ZONE_FILE, format!("{}\n", name)).map_err(|e| format!("timezone: {}: {}", ZONE_FILE, e))?;
+            // SAFETY: single-threaded process.
+            unsafe { std::env::remove_var("TZ") };
+            println!("{}", fmt_time(now_secs(), "%Y-%m-%d %H:%M:%S %Z"));
+            Ok(0)
+        }
+    }
+}
+
+/// "2026-12-09 14:30[:05]", "2026-12-09", "14:30" or "@epoch" in the local zone.
+fn parse_when(text: &str, now: i64) -> Result<i64, String> {
+    load_zone();
+    if let Some(e) = text.strip_prefix('@') {
+        return e.parse().map_err(|_| format!("bad time '{}'", text));
+    }
+    let bad = || format!("date: cannot read '{}' (use 'YYYY-MM-DD HH:MM[:SS]')", text);
+    // SAFETY: tm is plain data; localtime_r/mktime only touch it.
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&now, &mut tm);
+        let mut date = None;
+        let mut clock = None;
+        for part in text.split(|c: char| c == ' ' || c == 'T').filter(|p| !p.is_empty()) {
+            if part.contains('-') {
+                let n: Vec<i32> = part.split('-').map(|x| x.parse().map_err(|_| bad())).collect::<Result<_, _>>()?;
+                if n.len() != 3 { return Err(bad()); }
+                date = Some((n[0], n[1], n[2]));
+            } else if part.contains(':') {
+                let n: Vec<i32> = part.split(':').map(|x| x.parse().map_err(|_| bad())).collect::<Result<_, _>>()?;
+                if n.len() < 2 || n.len() > 3 { return Err(bad()); }
+                clock = Some((n[0], n[1], *n.get(2).unwrap_or(&0)));
+            } else {
+                return Err(bad());
+            }
+        }
+        if date.is_none() && clock.is_none() { return Err(bad()); }
+        if let Some((y, m, d)) = date {
+            tm.tm_year = y - 1900;
+            tm.tm_mon = m - 1;
+            tm.tm_mday = d;
+            if clock.is_none() { tm.tm_hour = 0; tm.tm_min = 0; tm.tm_sec = 0; }
+        }
+        if let Some((h, mi, s)) = clock {
+            tm.tm_hour = h;
+            tm.tm_min = mi;
+            tm.tm_sec = s;
+        }
+        tm.tm_isdst = -1;
+        let t = libc::mktime(&mut tm);
+        if t == -1 { return Err(bad()); }
+        Ok(t as i64)
+    }
+}
+
 fn date(args: &[String]) -> Res {
     let mut format = "%a %b %e %H:%M:%S %Z %Y".to_string();
-    for a in args {
+    let mut set = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
         if a == "-u" {
             // SAFETY: single-threaded process.
             unsafe { std::env::set_var("TZ", "UTC0") };
+        } else if a == "-s" || a == "--set" {
+            set = Some(it.next().ok_or("date: -s needs a time")?.clone());
+        } else if let Some(v) = a.strip_prefix("--set=") {
+            set = Some(v.to_string());
         } else if let Some(f) = a.strip_prefix('+') {
             format = f.to_string();
         } else {
-            return Err("usage: date [-u] [+FORMAT]".into());
+            return Err("usage: date [-u] [+FORMAT] | date -s 'YYYY-MM-DD HH:MM[:SS]'".into());
+        }
+    }
+    if let Some(text) = set {
+        let when = parse_when(&text, now_secs())?;
+        let ts = libc::timespec { tv_sec: when as _, tv_nsec: 0 };
+        // SAFETY: passes a pointer to a live timespec.
+        if unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &ts) } != 0 {
+            return Err(format!("date: cannot set the clock: {}", io::Error::last_os_error()));
         }
     }
     println!("{}", fmt_time(now_secs(), &format));

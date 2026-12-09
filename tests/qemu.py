@@ -557,6 +557,8 @@ def box():
         check('tar lists and extracts', 'hola-1.0/hola' in out and 'halo-dari-paket ok' in out, out)
         out = vm.run('cd /tmp; printf "1\\n2\\n3\\n" > a; printf "1\\nX\\n3\\n" > b; diff -u a b > d.diff; cat d.diff | tail -4; cp a c; patch c < d.diff; diff b c && echo SAMA; echo abc | gzip | zcat; printf abc | cksum')
         check('diff, patch, gzip and cksum', '-2' in out and '+X' in out and 'SAMA' in out and 'abc' in out and '1219131554 3' in out, out)
+        out = vm.run('timezone Asia/Jakarta >/dev/null; date +%Z; date -s "2030-01-02 03:04:05" >/dev/null; date +%Y-%m-%d_%H:%M; date -u +%H; timezone; ntp status')
+        check('timezone and date -s', 'WIB' in out and '2030-01-02_03:04' in out and out.count('20') >= 1 and '\n20\n' in out and 'Asia/Jakarta' in out, out)
         out = vm.run('box list; box remove kecil; box list')
         check('list and remove', out.split() == ['kecil'], out)
         check('no kernel errors', 'Call Trace' not in vm.log and 'Kernel panic' not in vm.log, vm.log)

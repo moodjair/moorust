@@ -324,3 +324,6 @@ Satu binary statis per program, diunduh dari rilis resminya dan **dicek SHA-256*
 `moorust pkg list` · `install NAME...` · `remove NAME` · `info NAME`. Terpasang di `/data/bin` (ada di PATH).
 Tambahan sendiri di `/etc/pkg.list`: `NAME VERSION SHA256 FILE-DI-ARSIP URL deskripsi`.
 Built-in baru: `tar`, `gzip`, `gunzip`, `zcat`, `diff -u`, `patch`, `cksum`, `curl` (HTTPS).
+
+## Jam dan zona waktu
+Jam disetel otomatis oleh SNTP (`ntp status`, `ntp sync`). Manual: `date -s '2026-12-09 14:30'`. Zona waktu: `timezone list`, `timezone Asia/Jakarta` (disimpan di `/etc/TZ`; nama tak dikenal boleh berupa aturan POSIX seperti `WIB-7`).

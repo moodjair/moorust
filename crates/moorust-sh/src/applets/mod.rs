@@ -18,7 +18,7 @@ pub const APPLETS: &[&str] = &[
     "modprobe",
     "more", "mount", "mv", "nano", "poweroff", "printf", "ps", "pwd", "readlink", "realpath",
     "reboot", "rm", "rmdir", "rmmod", "sed", "seq", "sha256sum", "sleep", "sort", "stat",
-    "sync", "tail", "tee", "test", "top", "touch", "tr", "true", "umount", "uname", "uniq",
+    "sync", "tail", "tee", "test", "timezone", "top", "touch", "tr", "true", "umount", "uname", "uniq",
     "uptime", "wc", "which", "whoami", "xargs", "yes",
 ];
 

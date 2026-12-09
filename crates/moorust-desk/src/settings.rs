@@ -14,7 +14,7 @@ const W: i32 = 660;
 const H: i32 = 480;
 const SIDE: i32 = 130;
 const LEFT: i32 = SIDE + 16;
-const PAGES: [&str; 6] = ["About", "Time", "Screen", "Network", "Users", "Power"];
+const PAGES: [&str; 7] = ["About", "Time", "Screen", "Network", "Users", "Update", "Power"];
 /// For everybody; each user's own choice is in `~/.desk.conf`.
 pub const CONFIG: &str = "/etc/desk.conf";
 pub const BACKGROUNDS: [(&str, u32); 5] = [("Blue", 0x1d2b3a), ("Green", 0x1c3326), ("Purple", 0x2c2140), ("Red", 0x3a1d22), ("Grey", 0x2a2c30)];
@@ -28,7 +28,8 @@ const NEW_NAME: usize = 4;
 const NEW_PASS: usize = 5;
 const CHANGE: usize = 6;
 const CHANGE_AGAIN: usize = 7;
-const FIELDS: usize = 8;
+const SOURCE: usize = 8;
+const FIELDS: usize = 9;
 
 /// Change one `key=value` of the user's settings, keeping the others.
 pub fn save_setting(key: &str, value: &str) -> Result<(), String> {
@@ -54,6 +55,7 @@ enum Do {
     AddUser,
     DeleteUser,
     ChangePassword,
+    Update,
     Power(&'static str),
 }
 
@@ -142,6 +144,7 @@ impl Settings {
                 }
                 output("/bin/ip", &["-br", "addr"]).lines().map(String::from).collect()
             }
+            "Update" => output("/bin/moorust", &["status"]).lines().map(String::from).collect(),
             _ => Vec::new(),
         };
     }
@@ -220,6 +223,16 @@ impl Settings {
                 field(&mut out, 250, "Once more", CHANGE_AGAIN, true);
                 button(&mut out, LEFT + 156, 280, 180, "Change password", Do::ChangePassword, ui::BUTTON);
             }
+            "Update" => {
+                for (i, l) in self.lines.iter().take(6).enumerate() {
+                    text(&mut out, 16 + i as i32 * 18, l.clone());
+                }
+                text(&mut out, 140, "A signed bundle: a file path or a web address".into());
+                out.push((Rect { x: LEFT, y: 162, w: W - LEFT - 16, h: 24 }, Widget::Field(SOURCE, false)));
+                button(&mut out, LEFT, 194, 200, "Install and restart", Do::Update, ui::ACCENT);
+                text(&mut out, 228, "If the new version does not start,".into());
+                text(&mut out, 246, "the old one comes back by itself.".into());
+            }
             _ => {
                 text(&mut out, 16, "Press a button twice to confirm.".into());
                 for (i, (label, what)) in [("Restart", "restart"), ("Shut down", "off")].into_iter().enumerate() {
@@ -286,8 +299,7 @@ impl Settings {
                 self.report(r, "DNS set");
             }
             Do::Wifi => {
-                let command = if admin::am_root() { "wifi" } else { "sudo wifi" };
-                if let Err(e) = ipc::open(&["term", command]) {
+                if let Err(e) = ipc::open(&["network"]) {
                     self.message = e;
                 }
             }
@@ -345,6 +357,20 @@ impl Settings {
                     }
                 }
                 self.report(r, "password changed");
+            }
+            Do::Update => {
+                let source = self.fields[SOURCE].trim().to_string();
+                if source.is_empty() {
+                    self.message = "give the bundle first".into();
+                    return;
+                }
+                // In a terminal, to watch it and to type the password there.
+                let quoted = format!("'{}'", source.replace('\'', "'\\''"));
+                let sudo = if admin::am_root() { "" } else { "sudo " };
+                let command = format!("{}moorust update {} --reboot; echo; echo Press Enter to close; read answer", sudo, quoted);
+                if let Err(e) = ipc::open(&["term", &command]) {
+                    self.message = e;
+                }
             }
             Do::Power(how) => {
                 if self.armed.as_deref() != Some(how) {

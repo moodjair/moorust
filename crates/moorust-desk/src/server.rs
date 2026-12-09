@@ -35,13 +35,14 @@ const MIN_W: i32 = 360;
 const MIN_H: i32 = 200;
 const GRIP: i32 = 14;
 /// Menu entries: label and the arguments `desk` is started with.
-const MENU: [(&str, &[&str]); 13] = [
+const MENU: [(&str, &[&str]); 14] = [
     ("Web browser", &["browser"]),
     ("File explorer", &["files"]),
     ("Text editor", &["edit"]),
     ("Image viewer", &["view"]),
     ("Terminal", &["term"]),
     ("Calculator", &["calc"]),
+    ("Network", &["network"]),
     ("Software", &["store"]),
     ("Task manager", &["tasks"]),
     ("Settings", &["settings"]),
@@ -60,6 +61,8 @@ const ICONS: [(&str, &[&str], u32); 5] = [
     ("Settings", &["settings"], 0x7a5bb0),
 ];
 const QUICK_W: i32 = 34;
+/// Room at the right end of the panel for the network and the clock.
+const LINK_W: i32 = 116;
 const ICON_W: i32 = 84;
 const ICON_H: i32 = 76;
 
@@ -166,6 +169,8 @@ struct State {
     snap: Option<u8>,
     clicked_icon: Option<(usize, Instant)>,
     media: Media,
+    /// What the panel says about the network.
+    link: &'static str,
     /// The screen is locked: the greeter is shown over a session that goes on.
     screen_locked: bool,
     last_input: Instant,
@@ -294,7 +299,7 @@ impl State {
     }
 
     fn task_width(&self) -> i32 {
-        TASK_W.min((self.screen.0 - self.tasks_left() - 90) / (self.windows.len() as i32).max(1))
+        TASK_W.min((self.screen.0 - self.tasks_left() - LINK_W - 10) / (self.windows.len() as i32).max(1))
     }
 
     fn tasks_left(&self) -> i32 {
@@ -560,6 +565,10 @@ impl State {
             if x < BUTTON_W {
                 self.menu = true;
             } else {
+                if x >= self.screen.0 - LINK_W - 6 && x < self.screen.0 - 50 {
+                    self.launch(&["network"]);
+                    return;
+                }
                 if x < self.tasks_left() {
                     let k = (x - BUTTON_W - 8) / QUICK_W;
                     if let Some(q) = QUICK.get(k as usize) {
@@ -843,6 +852,8 @@ impl State {
             c.text(x + 8, top + 9, &title, if win.minimized { 0x8f96a3 } else { 0xe6e6e6 });
         }
         c.text(w - 10 - self.clock.len() as i32 * glyph_w(), top + 9, &self.clock, 0xe6e6e6);
+        let colour = if self.link == "offline" { 0xd08770 } else { 0x9fd38f };
+        c.text(w - LINK_W, top + 9, self.link, colour);
         if self.menu {
             let mt = self.menu_top();
             c.fill(0, mt - 1, MENU_W + 1, top - mt + 1, 0x14161a);
@@ -913,6 +924,23 @@ fn clock() -> String {
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default()
+}
+
+/// "WiFi" or "LAN" when an interface of that kind is up.
+fn link() -> &'static str {
+    let mut found = "offline";
+    for e in std::fs::read_dir("/sys/class/net").into_iter().flatten().flatten() {
+        let path = e.path();
+        // Real devices only: no loopback, bridges or container links.
+        if !path.join("device").exists() || !std::fs::read_to_string(path.join("operstate")).is_ok_and(|s| s.trim() == "up") {
+            continue;
+        }
+        if path.join("wireless").exists() || path.join("phy80211").exists() {
+            return "WiFi";
+        }
+        found = "LAN";
+    }
+    found
 }
 
 /// A `key=value` line of the user's own settings, else of those for everybody.
@@ -1254,6 +1282,7 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
         snap: None,
         clicked_icon: None,
         media: Media::default(),
+        link: link(),
         screen_locked: false,
         last_input: Instant::now(),
         selecting: None,
@@ -1344,6 +1373,7 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
             // Also picks up a new background.
             state.dirty = true;
             state.clock = now;
+            state.link = link();
             lock_after = setting(state.session.as_ref().map(|s| s.user.home.as_str()), "lock=").and_then(|v| v.parse().ok()).or(Some(10));
         }
         if state.dirty {

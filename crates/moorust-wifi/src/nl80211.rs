@@ -16,6 +16,10 @@ const CMD_NEW_KEY: u8 = 11;
 const CMD_SET_KEY: u8 = 10;
 const CMD_SET_STATION: u8 = 18;
 const CMD_REQ_SET_REG: u8 = 27;
+const CMD_AUTHENTICATE: u8 = 37;
+const CMD_ASSOCIATE: u8 = 38;
+const CMD_DEAUTHENTICATE: u8 = 39;
+const CMD_DISASSOCIATE: u8 = 40;
 const CMD_CONNECT: u8 = 46;
 const CMD_DISCONNECT: u8 = 48;
 
@@ -39,6 +43,12 @@ const GROUP_SUITE: u16 = 74;
 const WPA_VERSIONS: u16 = 75;
 const AKM_SUITES: u16 = 76;
 const KEY: u16 = 80;
+const FRAME: u16 = 51;
+const TIMED_OUT: u16 = 65;
+const AUTH_DATA: u16 = 156;
+const AUTHTYPE_SAE: u32 = 4;
+/// The management frame header, before the fixed fields.
+const MGMT_HEADER: usize = 24;
 
 pub const CIPHER_TKIP: u32 = 0x000f_ac02;
 pub const CIPHER_CCMP: u32 = 0x000f_ac04;
@@ -59,6 +69,10 @@ pub struct Network {
 pub enum Event {
     Connected(u16),
     Disconnected(u16),
+    /// An authentication frame from the access point: algorithm, sequence, status, the rest.
+    Auth { algorithm: u16, sequence: u16, status: u16, body: Vec<u8> },
+    /// Authentication or association got no answer.
+    TimedOut,
 }
 
 pub struct Wireless {
@@ -68,6 +82,8 @@ pub struct Wireless {
     pub name: String,
     pub index: u32,
     pub mac: [u8; 6],
+    /// The access point of a connection made with authenticate/associate.
+    peer: Option<[u8; 6]>,
 }
 
 /// Network interfaces that are wireless.
@@ -134,7 +150,7 @@ impl Wireless {
             }
         }
         bring_up(name).map_err(|e| format!("cannot enable {}: {} (is the radio blocked?)", name, e))?;
-        Ok(Wireless { control, events, family, name: name.into(), index, mac })
+        Ok(Wireless { control, events, family, name: name.into(), index, mac, peer: None })
     }
 
     fn command(&mut self, command: u8, mut attributes: Vec<Vec<u8>>) -> io::Result<()> {
@@ -209,23 +225,90 @@ impl Wireless {
 
     pub fn disconnect(&mut self) {
         let _ = self.command(CMD_DISCONNECT, vec![attr(REASON_CODE, &3u16.to_ne_bytes())]);
+        if let Some(peer) = self.peer.take() {
+            let _ = self.command(CMD_DEAUTHENTICATE, vec![attr(MAC, &peer), attr(REASON_CODE, &3u16.to_ne_bytes())]);
+        }
+    }
+
+    /// One step of the WPA3 login: send an authentication frame. `data` is the SAE
+    /// transaction number, status and body, as the kernel wants them.
+    pub fn authenticate_sae(&mut self, network: &Network, sequence: u16, status: u16, body: &[u8]) -> Result<(), String> {
+        let mut data = sequence.to_le_bytes().to_vec();
+        data.extend(status.to_le_bytes());
+        data.extend(body);
+        self.peer = Some(network.bssid);
+        self.command(
+            CMD_AUTHENTICATE,
+            vec![
+                attr(SSID, network.ssid.as_bytes()),
+                attr(MAC, &network.bssid),
+                attr_u32(WIPHY_FREQ, network.frequency),
+                attr_u32(AUTH_TYPE, AUTHTYPE_SAE),
+                attr(AUTH_DATA, &data),
+            ],
+        )
+        .map_err(|e| format!("authenticate: {}", e))
+    }
+
+    /// Associate after a successful authenticate. The answer arrives as `Connected`.
+    pub fn associate(&mut self, network: &Network, rsn: &crate::ie::Rsn) -> Result<(), String> {
+        let attributes = vec![
+            attr(SSID, network.ssid.as_bytes()),
+            attr(MAC, &network.bssid),
+            attr_u32(WIPHY_FREQ, network.frequency),
+            attr(PRIVACY, &[]),
+            attr_u32(WPA_VERSIONS, 2),
+            attr_u32(PAIRWISE_SUITES, CIPHER_CCMP),
+            attr_u32(GROUP_SUITE, rsn.group),
+            attr_u32(AKM_SUITES, rsn.akm.suite()),
+            attr(IE, &rsn.element()),
+            attr(CONTROL_PORT, &[]),
+            attr_u32(USE_MFP, 1),
+        ];
+        self.command(CMD_ASSOCIATE, attributes).map_err(|e| format!("associate: {}", e))
     }
 
     pub fn events(&mut self, wait: Duration) -> Vec<Event> {
         let number = |a: &[u8], kind| {
             find(a, kind).and_then(|v| v.get(..2)).map_or(0, |v| u16::from_ne_bytes([v[0], v[1]]))
         };
-        self.events
-            .events(wait)
-            .unwrap_or_default()
+        let received = self.events.events(wait).unwrap_or_else(|e| {
+            if std::env::var_os("WIFI_DEBUG").is_some() {
+                eprintln!("wifi: event socket error: {}", e);
+            }
+            Vec::new()
+        });
+        received
             .into_iter()
+            .inspect(|m| {
+                if std::env::var_os("WIFI_DEBUG").is_some() {
+                    eprintln!("wifi: event {} family {} attributes {:?}", m.command, m.family, attrs(&m.attrs).map(|(k, v)| (k, v.len())).collect::<Vec<_>>());
+                }
+            })
             .filter(|m| {
                 m.family == self.family && find(&m.attrs, IFINDEX) == Some(&self.index.to_ne_bytes()[..])
             })
-            .filter_map(|m| match m.command {
-                CMD_CONNECT => Some(Event::Connected(number(&m.attrs, STATUS_CODE))),
-                CMD_DISCONNECT => Some(Event::Disconnected(number(&m.attrs, REASON_CODE))),
-                _ => None,
+            .filter_map(|m| {
+                let frame = find(&m.attrs, FRAME).unwrap_or_default();
+                let at = |offset: usize| frame.get(offset..offset + 2).map_or(0, |v| u16::from_le_bytes([v[0], v[1]]));
+                let timed_out = find(&m.attrs, TIMED_OUT).is_some();
+                match m.command {
+                    CMD_CONNECT => Some(Event::Connected(number(&m.attrs, STATUS_CODE))),
+                    CMD_DISCONNECT => Some(Event::Disconnected(number(&m.attrs, REASON_CODE))),
+                    CMD_AUTHENTICATE | CMD_ASSOCIATE if timed_out => Some(Event::TimedOut),
+                    CMD_AUTHENTICATE if frame.len() >= MGMT_HEADER + 6 => Some(Event::Auth {
+                        algorithm: at(MGMT_HEADER),
+                        sequence: at(MGMT_HEADER + 2),
+                        status: at(MGMT_HEADER + 4),
+                        body: frame[MGMT_HEADER + 6..].to_vec(),
+                    }),
+                    // Association response: capabilities, status, ...
+                    CMD_ASSOCIATE if frame.len() >= MGMT_HEADER + 4 => Some(Event::Connected(at(MGMT_HEADER + 2))),
+                    CMD_DEAUTHENTICATE | CMD_DISASSOCIATE => {
+                        Some(Event::Disconnected(if frame.len() >= MGMT_HEADER + 2 { at(MGMT_HEADER) } else { number(&m.attrs, REASON_CODE) }))
+                    }
+                    _ => None,
+                }
             })
             .collect()
     }

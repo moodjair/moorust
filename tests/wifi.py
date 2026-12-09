@@ -76,6 +76,9 @@ def access_points():
                'wpa_passphrase=%s\n' % PASSWORD,
         'pmf': common + 'ssid=Rumah PMF\n' + wpa2 + 'wpa_key_mgmt=WPA-PSK-SHA256\nieee80211w=2\n'
                'wpa_passphrase=%s\n' % PASSWORD,
+        # WPA3-Personal only, with the hunt-and-peck password element every access point accepts.
+        'sae': common + 'ssid=Rumah WPA3\n' + wpa2 + 'wpa_key_mgmt=SAE\nieee80211w=2\nsae_pwe=0\n'
+               'sae_password=%s\n' % PASSWORD,
         'eap': common + 'ssid=Kantor Uji\n' + enterprise + 'wpa_key_mgmt=WPA-EAP\n',
     }
 

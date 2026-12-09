@@ -8,6 +8,7 @@ use crate::config::{Login, Profile};
 use crate::eap::{self, Seen, Step};
 use crate::ie::{Rsn, Security};
 use crate::nl80211::{Event, Network, Wireless};
+use crate::sae::Sae;
 use crate::wpa::{Action, Handshake};
 
 const ETH_P_PAE: u16 = 0x888e;
@@ -100,15 +101,36 @@ fn failure(message: impl Into<String>) -> Failure {
     Failure { message: message.into(), seen: Seen::default() }
 }
 
+/// Where a WPA3 login stands.
+struct SaeLogin {
+    sae: Sae,
+    got_commit: bool,
+}
+
+fn sae_refusal(status: u16) -> String {
+    match status {
+        77 => "the access point wants a WPA3 group that is not supported".into(),
+        123 => "the access point wants a WPA3 password identifier, which is not supported".into(),
+        126 | 127 => "the access point only accepts WPA3 with hash-to-element, which is not supported yet (set it to WPA2/WPA3 mixed mode)".into(),
+        _ => format!("the access point refused the WPA3 login (status {})", status),
+    }
+}
+
 /// An established connection.
 pub struct Link {
     pub bssid: [u8; 6],
+    network: Network,
+    sae: Option<SaeLogin>,
     eapol: Eapol,
     rsn: Option<Rsn>,
     beacon_rsn: Vec<u8>,
     session: Option<eap::Session>,
     handshake: Option<Handshake>,
     associated: bool,
+    /// When the association finished, and whether the access point has started the login
+    /// by itself (the usual case) or has to be asked.
+    associated_at: Option<Instant>,
+    login_started: bool,
     authorized: bool,
     /// The handshake got far enough that a disconnect points at the password.
     answered: bool,
@@ -169,33 +191,89 @@ impl Link {
         Ok(())
     }
 
+    /// One authentication frame of the WPA3 login (commit, then confirm).
+    fn sae_step(&mut self, wifi: &mut Wireless, algorithm: u16, sequence: u16, status: u16, body: &[u8]) -> Result<(), String> {
+        let Some(login) = self.sae.as_mut() else {
+            return Ok(());
+        };
+        if algorithm != 3 {
+            return Ok(());
+        }
+        // The access point is busy and wants its token back with the same commit.
+        if status == 76 {
+            return wifi.authenticate_sae(&self.network, 1, 0, &login.sae.commit(body.get(2..).unwrap_or(&[])));
+        }
+        if status != 0 {
+            return Err(sae_refusal(status));
+        }
+        match sequence {
+            1 if !login.got_commit => {
+                login.sae.process_commit(body)?;
+                login.got_commit = true;
+                let confirm = login.sae.confirm()?;
+                wifi.authenticate_sae(&self.network, 2, 0, &confirm)
+            }
+            2 => {
+                if !login.got_commit {
+                    return Err("the access point confirmed before committing".into());
+                }
+                login.sae.check_confirm(body)?;
+                let mut rsn = self.rsn.clone().ok_or("no security settings")?;
+                rsn.pmkid = Some(login.sae.pmkid());
+                self.handshake = Some(Handshake::new(rsn.clone(), &login.sae.pmk(), wifi.mac, self.bssid, &self.beacon_rsn));
+                self.sae = None;
+                let result = wifi.associate(&self.network, &rsn);
+                self.rsn = Some(rsn);
+                result
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Handle whatever has arrived, waiting at most `wait` for something.
     pub fn poll(&mut self, wifi: &mut Wireless, wait: Duration) -> Result<(), String> {
         wait_for_input([self.eapol.fd.as_raw_fd(), wifi.event_fd()], wait);
-        for event in wifi.events(Duration::ZERO) {
+        let events = wifi.events(Duration::ZERO);
+        let mut lost = None;
+        for event in events {
             match event {
                 Event::Connected(0) => {
                     self.associated = true;
-                    if self.session.is_some() {
-                        // Ask the access point to start the login.
-                        self.eapol.send(&self.bssid, &[2, 1, 0, 0])?;
-                    }
+                    self.associated_at = Some(Instant::now());
                 }
+                Event::Auth { algorithm, sequence, status, body } => {
+                    self.sae_step(wifi, algorithm, sequence, status, &body)?;
+                }
+                Event::TimedOut => return Err("no answer from the access point (weak signal, or wrong password)".into()),
                 Event::Connected(status) => {
                     return Err(format!("the access point refused the connection (status {})", status));
                 }
-                Event::Disconnected(reason) => {
-                    let wrong = self.answered && !self.authorized && self.session.is_none();
-                    return Err(if wrong {
-                        "wrong password (the access point ended the handshake)".into()
-                    } else {
-                        format!("disconnected by the access point (reason {})", reason)
-                    });
-                }
+                // Remembered, not returned yet: the access point's last frames, read below,
+                // usually say why (a wrong user name, for one).
+                Event::Disconnected(reason) => lost = Some(reason),
             }
         }
         while let Some(frame) = self.eapol.receive(&self.bssid) {
+            self.login_started = true;
             self.frame(wifi, &frame)?;
+        }
+        // Access points normally begin the 802.1X login themselves; if this one is silent,
+        // ask it to. Asking at once would restart a login that is already under way.
+        if let (true, false, Some(at)) = (self.session.is_some(), self.login_started, self.associated_at) {
+            if at.elapsed() > Duration::from_secs(3) {
+                self.login_started = true;
+                self.eapol.send(&self.bssid, &[2, 1, 0, 0])?;
+            }
+        }
+        if let Some(reason) = lost {
+            let wrong = self.answered && !self.authorized && self.session.is_none();
+            return Err(if wrong {
+                "wrong password (the access point ended the handshake)".into()
+            } else if reason == 23 && self.session.is_some() {
+                "wrong user name or password (the access point refused the login)".into()
+            } else {
+                format!("disconnected by the access point (reason {})", reason)
+            });
         }
         Ok(())
     }
@@ -208,6 +286,7 @@ pub fn suits(profile: &Profile, security: Security) -> bool {
         (&profile.login, security),
         (Login::Open, Security::Open)
             | (Login::Personal(_), Security::Personal)
+            | (Login::Sae(_), Security::Sae)
             | (Login::Enterprise(_), Security::Enterprise)
     )
 }
@@ -224,8 +303,16 @@ pub fn connect(wifi: &mut Wireless, network: &Network, profile: &Profile) -> Res
         Login::Open => None,
         _ => Some(Rsn::choose(&network.rsn_element).ok_or_else(|| failure("unsupported security"))?),
     };
+    let mut sae = None;
     let (session, handshake) = match &profile.login {
         Login::Open => (None, None),
+        Login::Sae(password) => {
+            let (mut rand, mut mask) = ([0u8; 32], [0u8; 32]);
+            crate::random(&mut rand).and_then(|()| crate::random(&mut mask)).map_err(failure)?;
+            let state = Sae::new(password, wifi.mac, network.bssid, rand, mask).map_err(failure)?;
+            sae = Some(SaeLogin { sae: state, got_commit: false });
+            (None, None)
+        }
         Login::Personal(pmk) => {
             let rsn = rsn.clone().expect("chosen above");
             (None, Some(Handshake::new(rsn, pmk, wifi.mac, network.bssid, &network.rsn_element)))
@@ -237,15 +324,22 @@ pub fn connect(wifi: &mut Wireless, network: &Network, profile: &Profile) -> Res
     std::thread::sleep(Duration::from_millis(200));
     // Forget events about the old connection.
     wifi.events(Duration::ZERO);
-    wifi.connect(network, rsn.as_ref()).map_err(failure)?;
+    match &sae {
+        Some(login) => wifi.authenticate_sae(network, 1, 0, &login.sae.commit(&[])).map_err(failure)?,
+        None => wifi.connect(network, rsn.as_ref()).map_err(failure)?,
+    }
     let mut link = Link {
         bssid: network.bssid,
+        network: network.clone(),
+        sae,
         eapol,
         rsn,
         beacon_rsn: network.rsn_element.clone(),
         session,
         handshake,
         associated: false,
+        associated_at: None,
+        login_started: false,
         authorized: false,
         answered: false,
     };

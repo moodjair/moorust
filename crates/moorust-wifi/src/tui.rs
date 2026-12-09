@@ -317,6 +317,18 @@ fn ask(network: &Network) -> Option<Login> {
                 }
             }
         }
+        Security::Sae => {
+            let mut f = [Field { label: "Sandi WiFi", value: String::new(), secret: true }];
+            loop {
+                if !form(&network.ssid, "WPA3: masukkan sandi jaringan.", &mut f) {
+                    return None;
+                }
+                match crate::sae_password(&f[0].value) {
+                    Ok(password) => return Some(Login::Sae(password)),
+                    Err(e) => message(&network.ssid, &e),
+                }
+            }
+        }
         Security::Enterprise => {
             let mut f = [
                 Field { label: "Nama pengguna", value: String::new(), secret: false },
@@ -339,7 +351,7 @@ fn ask(network: &Network) -> Option<Login> {
             }
         }
         Security::Unsupported => {
-            message(&network.ssid, "Jenis keamanan ini (WPA3 atau WEP) belum didukung.");
+            message(&network.ssid, "Keamanan jaringan ini tidak didukung (WEP, WPA lama, atau WPA3-Enterprise). Pakai jaringan WPA2 atau WPA3-Personal.");
             None
         }
     }

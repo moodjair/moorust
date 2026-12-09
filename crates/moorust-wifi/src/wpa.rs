@@ -191,11 +191,13 @@ impl Handshake {
         }
     }
 
+    /// Key descriptor version: HMAC-SHA1 and RC4/AES (2), AES-CMAC (3), or 0 where the AKM
+    /// itself says (WPA3, which also uses AES-CMAC).
     fn version(&self) -> u16 {
-        if self.rsn.akm.sha256() {
-            3
-        } else {
-            2
+        match self.rsn.akm {
+            Akm::Sae => 0,
+            a if a.sha256() => 3,
+            _ => 2,
         }
     }
 
@@ -351,12 +353,12 @@ mod tests {
 
     /// Plays the access point.
     fn run(akm: Akm) {
-        let rsn = Rsn { akm, group: CIPHER_CCMP, protect_management: akm.sha256() };
+        let rsn = Rsn { akm, group: CIPHER_CCMP, protect_management: akm.sha256(), pmkid: None };
         let beacon = rsn.element();
         let (pmk, own, peer) = ([7u8; 32], [2u8, 0, 0, 0, 0, 2], [2u8, 0, 0, 0, 0, 1]);
         let (anonce, snonce) = ([0xa1u8; 32], [0x52u8; 32]);
         let mut station = Handshake::new(rsn.clone(), &pmk, own, peer, &beacon);
-        let version = if akm.sha256() { 3 } else { 2 };
+        let version = if akm == Akm::Sae { 0 } else if akm.sha256() { 3 } else { 2 };
 
         let one = build(version | PAIRWISE | ACK, 1, &anonce, &[], &[]);
         let out = station.handle(&one, snonce).unwrap();
@@ -403,6 +405,11 @@ mod tests {
     #[test]
     fn four_way_sha1() {
         run(Akm::Psk);
+    }
+
+    #[test]
+    fn four_way_sae() {
+        run(Akm::Sae);
     }
 
     #[test]

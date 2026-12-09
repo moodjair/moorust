@@ -16,6 +16,7 @@ des = "0.8"
 hmac = "0.12"
 libc = "0.2"
 md4 = "0.10"
+p256 = { version = "0.13", default-features = false, features = ["arithmetic"] }
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "logging"] }
 rustls-pki-types = { version = "1", features = ["std"] }

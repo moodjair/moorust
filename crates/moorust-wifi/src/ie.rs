@@ -28,6 +28,8 @@ pub enum Akm {
     Psk,
     EapSha256,
     PskSha256,
+    /// WPA3-Personal.
+    Sae,
 }
 
 impl Akm {
@@ -37,11 +39,12 @@ impl Akm {
             Akm::Psk => 0x000f_ac02,
             Akm::EapSha256 => 0x000f_ac05,
             Akm::PskSha256 => 0x000f_ac06,
+            Akm::Sae => 0x000f_ac08,
         }
     }
 
     pub fn sha256(self) -> bool {
-        matches!(self, Akm::EapSha256 | Akm::PskSha256)
+        matches!(self, Akm::EapSha256 | Akm::PskSha256 | Akm::Sae)
     }
 
     pub fn enterprise(self) -> bool {
@@ -54,7 +57,9 @@ pub enum Security {
     Open,
     Personal,
     Enterprise,
-    /// WPA3, WEP, old WPA and the like.
+    /// WPA3-Personal (and no WPA2 fallback offered).
+    Sae,
+    /// WEP, old WPA, WPA3-Enterprise and the like.
     Unsupported,
 }
 
@@ -63,6 +68,7 @@ impl Security {
         match self {
             Security::Open => "open",
             Security::Personal => "WPA2",
+            Security::Sae => "WPA3",
             Security::Enterprise => "WPA2 Enterprise",
             Security::Unsupported => "not supported",
         }
@@ -101,6 +107,8 @@ pub struct Rsn {
     pub akm: Akm,
     pub group: u32,
     pub protect_management: bool,
+    /// WPA3: names the key just agreed; goes in the element so the access point finds it.
+    pub pmkid: Option<[u8; 16]>,
 }
 
 impl Rsn {
@@ -110,13 +118,19 @@ impl Rsn {
             return None;
         }
         // Management frame protection when the access point can do it (bit 7).
-        let protect_management = o.capabilities & 0x80 != 0;
+        let mut protect_management = o.capabilities & 0x80 != 0;
         let mut order = vec![Akm::Eap, Akm::Psk, Akm::EapSha256, Akm::PskSha256];
         if protect_management {
             order.rotate_left(2);
         }
+        // WPA3 only when nothing older is offered, so a mixed network keeps working with its
+        // WPA2 password.
+        order.push(Akm::Sae);
         let akm = order.into_iter().find(|a| o.akms.contains(&a.suite()))?;
-        Some(Rsn { akm, group: o.group, protect_management })
+        if akm == Akm::Sae {
+            protect_management = true;
+        }
+        Some(Rsn { akm, group: o.group, protect_management, pmkid: None })
     }
 
     /// Our own element, sent when associating and repeated in the handshake.
@@ -127,8 +141,17 @@ impl Rsn {
         body.extend(CIPHER_CCMP.to_be_bytes());
         body.extend([1, 0]);
         body.extend(self.akm.suite().to_be_bytes());
-        let capabilities: u16 = if self.protect_management { 0x80 } else { 0 };
+        // Bit 7 can do management protection, bit 6 insists on it (WPA3 does).
+        let capabilities: u16 = match (self.akm, self.protect_management) {
+            (Akm::Sae, _) => 0xc0,
+            (_, true) => 0x80,
+            _ => 0,
+        };
         body.extend(capabilities.to_le_bytes());
+        if let Some(id) = &self.pmkid {
+            body.extend([1, 0]);
+            body.extend(id);
+        }
         let mut out = vec![48, body.len() as u8];
         out.extend(body);
         out
@@ -141,6 +164,7 @@ pub fn security(rsn_element: &[u8], privacy: bool) -> Security {
     }
     match Rsn::choose(rsn_element) {
         Some(r) if r.akm.enterprise() => Security::Enterprise,
+        Some(r) if r.akm == Akm::Sae => Security::Sae,
         Some(_) => Security::Personal,
         None => Security::Unsupported,
     }
@@ -158,8 +182,19 @@ mod tests {
     fn choosing_security() {
         assert_eq!(security(&rsn(2, 0), true), Security::Personal);
         assert_eq!(security(&rsn(1, 0), true), Security::Enterprise);
-        // WPA3-SAE (AKM 8) is not supported yet.
-        assert_eq!(security(&rsn(8, 0xc0), true), Security::Unsupported);
+        assert_eq!(security(&rsn(8, 0xc0), true), Security::Sae);
+        // A network offering WPA2 and WPA3 (AKMs 2 and 8, either order) is used as WPA2.
+        let mut mixed = vec![48, 24, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 2, 0, 0, 0x0f, 0xac, 2, 0, 0x0f, 0xac, 8, 0xc0, 0];
+        assert_eq!(security(&mixed, true), Security::Personal);
+        mixed[19] = 8;
+        mixed[23] = 2;
+        assert_eq!(security(&mixed, true), Security::Personal);
+        let sae = Rsn::choose(&rsn(8, 0xc0)).unwrap();
+        assert!(sae.protect_management && sae.akm == Akm::Sae);
+        let with_id = Rsn { pmkid: Some([7; 16]), ..sae };
+        let e = with_id.element();
+        assert_eq!(e[1] as usize, e.len() - 2);
+        assert_eq!(&e[e.len() - 18..e.len() - 16], &[1, 0]);
         assert_eq!(security(&[], false), Security::Open);
         assert_eq!(security(&[], true), Security::Unsupported);
         let chosen = Rsn::choose(&rsn(2, 0)).unwrap();

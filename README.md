@@ -74,18 +74,21 @@ wpa_supplicant.
 ```
 wifi                      interactive screen
 wifi scan | status
-wifi connect "Name"       WPA2 password network
+wifi connect "Name"       WPA2 or WPA3 password network
 wifi connect "Name" --identity user@example.com --domain example.com [--ca file.pem]
 wifi forget "Name"
 ```
 
-- **Supported:** open, WPA2-Personal (also with protected management frames) and
+- **Supported:** open, WPA2-Personal (also with protected management frames),
+  WPA3-Personal (SAE, hunt-and-peck; a network offering both is used as WPA2) and
   WPA2-Enterprise with EAP-TTLS + MSCHAPv2.
-- **Not supported:** WPA3 (SAE), WEP, PEAP, certificate logins (EAP-TLS), captive portals.
+- **Not supported:** WEP, WPA3-Enterprise, PEAP, certificate logins (EAP-TLS), captive portals, and
+  WPA3 access points that accept only hash-to-element (set them to WPA2/WPA3 mixed mode).
 - **Enterprise server check:** the login server's certificate is always verified, by CA
   and domain or by a SHA-256 fingerprint you confirm. A server that fails the check never
   receives the password.
-- **Stored secrets:** WPA2 keeps the derived key and Enterprise the NT hash, not the
+- **Stored secrets:** WPA2 keeps the derived key, WPA3 the password itself (it cannot be pre-derived; the
+  file is root-only) and Enterprise the NT hash, not the
   password. Either is still enough to join the network, so protect the file.
 - **Adapters:** Realtek USB `rtw89` (8851B, 8852A, 8852B; includes the D-Link 2001:3321)
   and Intel `iwlwifi` (3168, 7265D, 8260, 8265, 9000, 9260, AX200, AX201) on the `lts`

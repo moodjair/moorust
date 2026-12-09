@@ -50,14 +50,15 @@ fn dhcp(interface: &str) -> Option<Child> {
 }
 
 /// One attempt: connect to the first saved network in range and stay until it drops.
-fn session(config: &Config, wifi: &mut Wireless) -> Result<(), String> {
+/// Returns how long to wait before the next attempt.
+fn session(config: &Config, wifi: &mut Wireless) -> Result<Duration, String> {
     let found = wifi.scan(config.profiles.first().map(|p| p.ssid.as_str()))?;
     let Some((profile, network)) = config.profiles.iter().find_map(|p| {
         let n = found.iter().find(|n| n.ssid == p.ssid && station::suits(p, n.security))?;
         Some((p, n))
     }) else {
         status("no saved network in range");
-        return Ok(());
+        return Ok(Duration::from_secs(5));
     };
     status(&format!("connecting to {}", network.ssid));
     let mut link = station::connect(wifi, network, profile).map_err(|f| format!("{}: {}", network.ssid, f.message))?;
@@ -66,8 +67,14 @@ fn session(config: &Config, wifi: &mut Wireless) -> Result<(), String> {
     let mut started = Instant::now();
     let mut addressed = false;
     let mut reported = false;
+    let mut next = Duration::from_secs(5);
     while !reload_requested() {
-        link.poll(wifi, Duration::from_millis(300))?;
+        // Thrown off (or out of range): say so, and try again soon.
+        if let Err(e) = link.poll(wifi, Duration::from_millis(300)) {
+            status(&format!("lost {}: {}", network.ssid, e));
+            next = Duration::from_secs(1);
+            break;
+        }
         if let Some(result) = client.as_mut().and_then(|c| c.try_wait().transpose()) {
             client = None;
             addressed = result.is_ok_and(|s| s.success());
@@ -88,7 +95,7 @@ fn session(config: &Config, wifi: &mut Wireless) -> Result<(), String> {
         let _ = c.wait();
     }
     wifi.disconnect();
-    Ok(())
+    Ok(next)
 }
 
 pub fn run() -> Result<(), String> {
@@ -128,9 +135,9 @@ pub fn run() -> Result<(), String> {
             session(&config, &mut wifi)
         });
         match result {
-            Ok(()) => {
+            Ok(wait) => {
                 last_error.clear();
-                pause(Duration::from_secs(5));
+                pause(wait);
             }
             Err(e) => {
                 status(&format!("failed: {}", e));

@@ -1289,6 +1289,7 @@ dependencies = [
  "hmac 0.12.1",
  "libc",
  "md4",
+ "p256 0.13.2",
  "pbkdf2 0.12.2",
  "rustls",
  "rustls-pki-types",

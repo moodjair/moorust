@@ -1,5 +1,6 @@
 //! Saved networks in /etc/wifi.conf, readable by root only. Passwords are not kept as
-//! typed: WPA2 stores the derived key, 802.1X stores the NT hash.
+//! typed: WPA2 stores the derived key, 802.1X stores the NT hash. WPA3 cannot do that, so it keeps
+//! the password (the file is for root only).
 
 use std::fs;
 use std::io::Write;
@@ -13,6 +14,8 @@ pub const PATH: &str = "/etc/wifi.conf";
 pub enum Login {
     Open,
     Personal([u8; 32]),
+    /// WPA3: the key depends on the access point, so the password itself is kept.
+    Sae(String),
     Enterprise(Credentials),
 }
 
@@ -55,6 +58,7 @@ fn profile(fields: &Fields) -> Result<Profile, String> {
     let login = match get("type") {
         Some("open") => Login::Open,
         Some("wpa2") => Login::Personal(get("key").and_then(unhex).ok_or_else(|| bad("bad key"))?),
+        Some("wpa3") => Login::Sae(get("password").filter(|p| !p.is_empty()).ok_or_else(|| bad("no password"))?.to_string()),
         Some("eap") => {
             let identity = get("identity").ok_or_else(|| bad("no identity"))?.to_string();
             let trust = match (get("pin"), get("domain")) {
@@ -118,6 +122,7 @@ impl Config {
             match &p.login {
                 Login::Open => out.push_str("  type open\n"),
                 Login::Personal(key) => out.push_str(&format!("  type wpa2\n  key {}\n", hex(key))),
+                Login::Sae(password) => out.push_str(&format!("  type wpa3\n  password {}\n", password)),
                 Login::Enterprise(c) => {
                     out.push_str(&format!(
                         "  type eap\n  identity {}\n  anonymous {}\n  nt-hash {}\n",
@@ -181,6 +186,7 @@ mod tests {
     fn roundtrip() {
         let mut c = Config { country: Some("ID".into()), ..Default::default() };
         c.remember(Profile { ssid: "Jaringan Sulit ".into(), login: Login::Personal([0xab; 32]) });
+        c.remember(Profile { ssid: "Tiga".into(), login: Login::Sae("sandi dengan spasi".into()) });
         c.remember(Profile {
             ssid: "Kantor".into(),
             login: Login::Enterprise(Credentials {
@@ -194,7 +200,8 @@ mod tests {
         let back = Config::parse(&text).unwrap();
         assert_eq!(back.render(), text);
         assert_eq!(back.profiles[0].ssid, "Kantor");
-        assert_eq!(back.profiles[1].ssid, "Jaringan Sulit ");
+        assert_eq!(back.profiles[2].ssid, "Jaringan Sulit ");
+        assert!(matches!(&back.profiles[1].login, Login::Sae(p) if p == "sandi dengan spasi"));
         assert!(back.clone().forget("Kantor"));
     }
 

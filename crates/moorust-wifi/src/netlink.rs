@@ -74,6 +74,21 @@ impl Socket {
             }
             OwnedFd::from_raw_fd(fd)
         };
+        // Bind now, so that the socket has its own port number. An unbound socket has number
+        // 0, the same as the kernel's broadcasts come from, and is skipped by them.
+        // SAFETY: an all-zero sockaddr_nl with only the family set; the length is its size.
+        unsafe {
+            let mut address: libc::sockaddr_nl = std::mem::zeroed();
+            address.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+            let bound = libc::bind(
+                fd.as_raw_fd(),
+                (&address as *const libc::sockaddr_nl).cast(),
+                std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+            );
+            if bound != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
         // Scan results of a busy building are large.
         let size: libc::c_int = 1 << 20;
         // SAFETY: pointer and length describe a live integer.

@@ -7,6 +7,7 @@ mod eap;
 mod ie;
 mod netlink;
 mod nl80211;
+mod sae;
 mod station;
 mod tui;
 mod usbmode;
@@ -154,6 +155,13 @@ pub fn personal(password: &str, ssid: &str) -> Result<Login, String> {
     Ok(Login::Personal(wpa::passphrase_to_pmk(password, ssid)))
 }
 
+pub fn sae_password(password: &str) -> Result<String, String> {
+    if password.is_empty() || password.len() > 128 {
+        return Err("a WPA3 password has 1 to 128 characters".into());
+    }
+    Ok(password.to_string())
+}
+
 fn connect(args: &[String]) -> Result<(), String> {
     let ssid = args.first().ok_or(USAGE)?;
     let (mut identity, mut domain, mut ca, mut pin) = (None, None, None, None);
@@ -186,7 +194,8 @@ fn connect(args: &[String]) -> Result<(), String> {
             };
             enterprise(&identity, &tui::read_password("Password: ")?, trust)
         }
-        ie::Security::Unsupported => return Err("this kind of security (WPA3, WEP) is not supported yet".into()),
+        ie::Security::Sae => Login::Sae(sae_password(&tui::read_password("Password: ")?)?),
+        ie::Security::Unsupported => return Err("this kind of security (WEP, old WPA or WPA3-Enterprise) is not supported".into()),
     };
     println!("wifi: connecting to {}...", ssid);
     let profile = Profile { ssid: ssid.clone(), login };

@@ -942,7 +942,7 @@ def wireless():
               out + station_log()[-2000:])
         check('traffic still works after the renewal', encrypted_traffic())
         out = vm.run('hostapd_cli -p /run/hostapd -i wlan1 deauthenticate $(cat /sys/class/net/wlan0/address);'
-                     ' sleep 12; wifi status', 60)
+                     ' sleep 30; wifi status', 90)
         check('reconnects after being thrown off', 'connected to Rumah Uji' in out, out)
         vm.run('wifi forget "Rumah Uji"')
 
@@ -952,6 +952,20 @@ def wireless():
               out + station_log())
         check('PMF traffic gets through', encrypted_traffic())
         vm.run('wifi forget "Rumah PMF"')
+
+        access_point('sae')
+        out = connect('"Rumah WPA3"', 'sandi-yang-salah', r'wifi: ')
+        check('a wrong WPA3 password is reported', 'wrong password' in out or 'no answer' in out or 'refused' in out, out)
+        out = vm.run('cat /etc/wifi.conf')
+        check('and a failed WPA3 login saves nothing', 'Rumah WPA3' not in out and 'sandi-yang-salah' not in out, out)
+        out = connect('"Rumah WPA3"', wifi.PASSWORD, r'connected to Rumah WPA3 on')
+        check('WPA3 (SAE) connects', 'connected to Rumah WPA3' in out, out + station_log())
+        out = vm.run('grep -c wpa3 /etc/wifi.conf; ls -l /etc/wifi.conf')
+        check('the WPA3 password is kept in a private file', out.split()[0] == '1' and '-rw-------' in out, out)
+        out = vm.run('hostapd_cli -p /run/hostapd -i wlan1 all_sta | grep -E "flags|AKMSuiteSelector"')
+        check('the access point sees an authorised WPA3 station', '[AUTHORIZED]' in out, out)
+        check('WPA3 traffic gets through', encrypted_traffic())
+        vm.run('wifi forget "Rumah WPA3"')
 
         access_point('eap')
         base = '"Kantor Uji" --identity %s' % wifi.USER

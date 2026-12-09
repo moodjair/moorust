@@ -2,7 +2,7 @@
 
 Minimalist `x86_64` Linux operating system / network appliance with a **100% pure-Rust userspace** built from scratch.
 
-> **Current Status:** v0.7.0 — a small server (service manager, containers, logs, time sync) and NAT router with DHCP and DNS, persistent storage, bootable BIOS/UEFI ISO, key-only SSH by default, POSIX-style shell with core commands, Linux-style networking tools, and `nano` / `mc` / `top` work-alikes, plus `sshd` and an `ssh` client. All userspace is static `musl` Rust and boot-tested in QEMU. See [ARCHITECTURE.md](./ARCHITECTURE.md) for the design and [AGENTS.md](./AGENTS.md) / [CLAUDE.md](./CLAUDE.md) for AI assistant handoff instructions.
+> **Current Status:** MooRust CLI v0.8.0 (the version is in the `VERSION` file; a graphical edition, plain "MooRust", is planned) — a small server (service manager, containers, logs, time sync) and NAT router with DHCP and DNS, persistent storage, bootable BIOS/UEFI ISO, key-only SSH by default, POSIX-style shell with core commands, Linux-style networking tools, and `nano` / `mc` / `top` work-alikes, plus `sshd` and an `ssh` client. All userspace is static `musl` Rust and boot-tested in QEMU. See [ARCHITECTURE.md](./ARCHITECTURE.md) for the design and [AGENTS.md](./AGENTS.md) / [CLAUDE.md](./CLAUDE.md) for AI assistant handoff instructions.
 
 ---
 
@@ -48,8 +48,8 @@ The console is open until a password is set with `passwd`; after that it asks fo
 
 ```bash
 KERNEL_FLAVOR=lts ./scripts/fetch-kernel.sh   # kernel with PC network and disk drivers
-KERNEL_FLAVOR=lts ./scripts/make-iso.sh       # build/moorust-lts.iso (BIOS + UEFI)
-sudo dd if=build/moorust-lts.iso of=/dev/sdX bs=4M oflag=sync   # this ERASES /dev/sdX
+KERNEL_FLAVOR=lts ./scripts/make-iso.sh       # build/moorust-cli-0.8.0.iso (BIOS + UEFI)
+sudo dd if=build/moorust-cli-0.8.0.iso of=/dev/sdX bs=4M oflag=sync   # this ERASES /dev/sdX
 ```
 
 Needs `grub-pc-bin`, `grub-efi-amd64-bin`, `xorriso` and `mtools` on the build host. Secure Boot must be off. Only `eth0` is configured by DHCP at boot; use `netctl set-dhcp ethN` for another port. The ISO is tested in QEMU (BIOS and UEFI, USB, NVMe, SATA, Intel NICs), not yet on physical hardware. Network cards that need firmware files may not work.
@@ -139,7 +139,7 @@ Update from your own machine:
 
 ```bash
 ./scripts/make-update.sh          # or KERNEL_FLAVOR=lts ./scripts/make-update.sh
-ssh root@server moorust update - --reboot < build/moorust-virt.update.tar
+ssh root@server moorust update - --reboot < build/moorust-cli-0.8.0-vm.update.tar
 ```
 
 The new version goes into the unused slot and is tried **once**. It becomes the default only after SSH and the network have worked for a few seconds; otherwise the machine returns to the previous version by itself (unloadable kernel, panic, or unreachable after 3 minutes). `moorust status` shows the slots and `moorust rollback` switches back by hand.

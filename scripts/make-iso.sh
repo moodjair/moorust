@@ -5,7 +5,7 @@
 # For real hardware:
 #   KERNEL_FLAVOR=lts ./scripts/fetch-kernel.sh
 #   KERNEL_FLAVOR=lts ./scripts/make-iso.sh
-#   sudo dd if=build/moorust-lts.iso of=/dev/sdX bs=4M oflag=sync   # ERASES /dev/sdX
+#   sudo dd if=build/moorust-cli-$(cat VERSION).iso of=/dev/sdX bs=4M oflag=sync   # ERASES /dev/sdX
 set -eu
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -15,7 +15,10 @@ case "$FLAVOR" in
     lts) SRC="$ROOT_DIR/build/lts" ;;
     *) echo "KERNEL_FLAVOR must be virt or lts" >&2; exit 1 ;;
 esac
-ISO="${ISO:-$ROOT_DIR/build/moorust-$FLAVOR.iso}"
+VERSION="$(cat "$ROOT_DIR/VERSION")"
+# moorust-cli-VERSION.iso is for real hardware (lts kernel); -vm is for QEMU and other virtual machines.
+case "$FLAVOR" in lts) NAME="moorust-cli-$VERSION" ;; *) NAME="moorust-cli-$VERSION-vm" ;; esac
+ISO="${ISO:-$ROOT_DIR/build/$NAME.iso}"
 
 [ -f "$SRC/bzImage" ] || { echo "Run KERNEL_FLAVOR=$FLAVOR ./scripts/fetch-kernel.sh first" >&2; exit 1; }
 for tool in grub-mkrescue xorriso mformat; do
@@ -30,7 +33,7 @@ mkdir -p "$STAGE/boot/grub"
 cp "$SRC/bzImage" "$SRC/initramfs.cpio.gz" "$STAGE/boot/"
 
 # The last console= is the one that gets the shell.
-cat > "$STAGE/boot/grub/grub.cfg" <<'CFG'
+cat > "$STAGE/boot/grub/grub.cfg" <<CFG
 set timeout=3
 set default=0
 insmod all_video
@@ -41,15 +44,15 @@ if serial --unit=0 --speed=115200; then
     terminal_output console serial
 fi
 
-menuentry "MooRust OS (screen and keyboard)" {
+menuentry "MooRust CLI $VERSION (screen and keyboard)" {
     linux /boot/bzImage console=ttyS0,115200 console=tty0 quiet moorust.wait=5
     initrd /boot/initramfs.cpio.gz
 }
-menuentry "MooRust OS (serial console, 115200)" {
+menuentry "MooRust CLI $VERSION (serial console, 115200)" {
     linux /boot/bzImage console=tty0 console=ttyS0,115200 moorust.wait=5
     initrd /boot/initramfs.cpio.gz
 }
-menuentry "MooRust OS (ignore the persistent disk)" {
+menuentry "MooRust CLI $VERSION (ignore the persistent disk)" {
     linux /boot/bzImage console=ttyS0,115200 console=tty0 moorust.nopersist
     initrd /boot/initramfs.cpio.gz
 }

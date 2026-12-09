@@ -21,7 +21,7 @@ import threading
 import time
 import urllib.request
 
-from common import ANSI, ROOT, check, finish
+from common import ANSI, ROOT, check, finish, iso_path
 from vm import VM, free_port, initrd_with, user_nic
 import wifi
 
@@ -189,7 +189,7 @@ def serial_entry(vm):
 
 def iso():
     """The ISO on emulated PC hardware: BIOS and UEFI, USB, NVMe, SATA, Intel NICs, screen."""
-    image = os.environ.get('ISO', ROOT + '/build/moorust-lts.iso')
+    image = os.environ.get('ISO', iso_path('lts'))
     if not os.path.exists(image):
         print('  skip  no %s (run scripts/make-iso.sh)' % os.path.basename(image))
         return
@@ -601,9 +601,9 @@ def booted(vm, timeout=240):
 
 def install():
     """Install from the ISO, boot the disk, update it, and survive bad updates."""
-    iso_image = ROOT + '/build/moorust-virt.iso'
+    iso_image = iso_path('virt')
     if not os.path.exists(iso_image):
-        print('  FAIL  build/moorust-virt.iso is missing (run scripts/make-iso.sh)')
+        print('  FAIL  %s is missing (run scripts/make-iso.sh)' % iso_image)
         check('ISO present', False)
         return
     disk = WORK + '/installed.img'
@@ -695,7 +695,7 @@ def install():
                 seen += ANSI.sub('', vm.term.read(10))
                 if 'running slot : b' in seen:
                     break
-                if 'Booting' in seen or 'MooRust OS' in seen:
+                if 'Booting' in seen or 'MooRust CLI' in seen:
                     try:
                         status = ssh('uptime; moorust status; cat /etc/moorust-release').stdout
                     except subprocess.TimeoutExpired:
@@ -730,7 +730,7 @@ def install():
 
 def usb():
     """A live USB stick that gets a data partition, and keeps it across a new ISO."""
-    iso_image = ROOT + '/build/moorust-virt.iso'
+    iso_image = iso_path('virt')
     if not os.path.exists(iso_image):
         check('ISO present', False, 'run scripts/make-iso.sh')
         return

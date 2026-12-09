@@ -5,7 +5,7 @@ This file provides shared context and rules for **any AI coding agent** (Claude 
 ## Project Identity
 - **Name:** MooRust OS
 - **Goal:** Build a minimalist `x86_64` Linux OS / router appliance where **100% of userspace is written in pure Rust** from scratch.
-- **Current Phase:** v0.7.0 Complete (server features: service manager, `box` containers, Phase 4 router, persistent storage, bootable ISO, tests + CI). Next ideas: port forwarding, static leases, DNS cache, metrics endpoint, benchmarks, A/B updates.
+- **Current Phase:** v0.8.0 Complete (MooRust CLI) (server features: service manager, `box` containers, Phase 4 router, persistent storage, bootable ISO, tests + CI). Next ideas: port forwarding, static leases, DNS cache, metrics endpoint, benchmarks, A/B updates.
 
 ## Non-Negotiable Invariants
 1. **Pure Rust Userspace Only:** Never add BusyBox, GNU Coreutils, glibc, `iproute2`, `iptables`, or shell scripts inside `initramfs`. All target-side binaries must be Rust crates compiled for `x86_64-unknown-linux-musl`.

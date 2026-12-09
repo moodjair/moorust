@@ -107,7 +107,7 @@ fn print_banner() {
 
     println!();
     println!("================================================");
-    println!("  MooRust OS v0.7.0 (Pure Rust Userspace)");
+    println!("  MooRust CLI v{} (Pure Rust Userspace)", include_str!("../../../VERSION").trim());
     println!("  Kernel : Linux {} ({})", release, machine);
     println!("  Apps   : sh, nano, mc, top, ifconfig, ip, ssh");
     println!("================================================");

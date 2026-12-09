@@ -18,7 +18,7 @@ Refer to:
 - **Auto-push after verification:** Once changes compile cleanly and pass QEMU verification, commit and `git push` directly to `origin main` on GitHub.
 
 ## Current Status
-v0.7.0 Complete: server features (`service`, `box`, logs, SNTP, console login, kernel signature check), Phase 4 router, persistent storage, BIOS/UEFI ISO, key-only SSH by default, shell/coreutils, net tools, nano/mc/top.
+v0.8.0 Complete (MooRust CLI): server features (`service`, `box`, logs, SNTP, console login, kernel signature check), Phase 4 router, persistent storage, BIOS/UEFI ISO, key-only SSH by default, shell/coreutils, net tools, nano/mc/top.
 - Run `./tests/run.sh` before committing; add a test for every new behaviour (`tests/host.py`, `tests/qemu.py`).
 - Never add a default password or expose guest ports beyond loopback by default.
 - Workspace crates:
@@ -49,3 +49,8 @@ v0.7.0 Complete: server features (`service`, `box`, logs, SNTP, console login, k
 # Boot in QEMU
 ./scripts/run-qemu.sh
 ```
+
+## Names and versions
+- This edition is **MooRust CLI** (text only). A graphical edition will be called plain **MooRust**.
+- The version lives in the `VERSION` file (used by the boot banner, the GRUB menu and the artifact names). Bump it there only.
+- Artifacts: `build/moorust-cli-VERSION.iso` (real hardware, lts kernel), `build/moorust-cli-VERSION-vm.iso` (QEMU/VMs), and `.update.tar` with the same names for `moorust update`.

@@ -12,6 +12,7 @@ mod output;
 mod server;
 mod session;
 mod settings;
+mod store;
 mod term;
 mod viewer;
 
@@ -27,6 +28,7 @@ fn run() -> Result<(), String> {
         Some("edit") => app::run(&mut editor::Editor::new(args.get(1).map(String::as_str))),
         Some("calc") => app::run(&mut calc::Calc::default()),
         Some("download-helper") => download::helper(args.get(1).map_or(".", String::as_str)),
+        Some("store") => app::run(&mut store::Store::new()),
         Some("view") => app::run(&mut viewer::Viewer::new(args.get(1).map(String::as_str))),
         Some("settings") => app::run(&mut settings::Settings::new()),
         Some("browser") => browser::run(args.get(1).map(String::as_str), args.get(2).map(String::as_str)),

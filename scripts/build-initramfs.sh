@@ -120,6 +120,15 @@ chmod 4755 "$ROOTFS_DIR/bin/su"
 ln -sf su "$ROOTFS_DIR/bin/sudo"
 ln -sf su "$ROOTFS_DIR/bin/mypasswd"
 
+# With a signing key on this machine (scripts/make-bundle.sh makes it), the image only
+# accepts updates signed with it.
+UPDATE_KEY="${UPDATE_KEY:-$HOME/.config/moorust/update.key}"
+if [ -f "$UPDATE_KEY" ]; then
+    mkdir -p "$ROOTFS_DIR/usr/lib/moorust"
+    # The last 32 bytes of the DER form are the key itself.
+    openssl pkey -in "$UPDATE_KEY" -pubout -outform DER | tail -c 32 > "$ROOTFS_DIR/usr/lib/moorust/update.pub"
+fi
+
 # Optional extra tools: EXTRA_BIN=dir copies static x86_64 binaries into /bin
 if [ -n "${EXTRA_BIN:-}" ]; then
     [ -d "$EXTRA_BIN" ] || { echo "[build] EXTRA_BIN is not a directory: $EXTRA_BIN" >&2; exit 1; }

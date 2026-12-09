@@ -11,6 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use flate2::read::GzDecoder;
+use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 
 use crate::disk::{self, Mounted};
@@ -20,6 +21,13 @@ const ENV: &str = "grub/grubenv";
 const HEADER: &str = "# GRUB Environment Block\n";
 const MEDIA: &str = "/run/moorust/media";
 const HEALTH_TIME: Duration = Duration::from_secs(180);
+/// If the image carries this key, updates must be signed with its private half.
+const UPDATE_KEY: &str = "/usr/lib/moorust/update.pub";
+
+fn signed_by(key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    let (Ok(key), Ok(signature)) = (<[u8; 32]>::try_from(key), Signature::from_slice(signature)) else { return false };
+    VerifyingKey::from_bytes(&key).is_ok_and(|k| k.verify_strict(message, &signature).is_ok())
+}
 
 /// A kernel and initramfs to put into a slot.
 pub struct Payload {
@@ -33,7 +41,7 @@ fn sha256(data: &[u8]) -> String {
 
 impl Payload {
     /// A bundle is a tar of `vmlinuz`, `initrd` and `SHA256SUMS`, optionally gzipped.
-    fn from_bundle(source: impl Read) -> Result<Payload, String> {
+    fn from_bundle(source: impl Read, key: Option<&[u8]>) -> Result<Payload, String> {
         let mut data = Vec::new();
         source
             .take(1 << 30)
@@ -46,7 +54,7 @@ impl Payload {
                 .map_err(|e| format!("bundle: {}", e))?;
             data = plain;
         }
-        let (mut kernel, mut initrd, mut sums) = (None, None, String::new());
+        let (mut kernel, mut initrd, mut sums, mut signature) = (None, None, String::new(), Vec::new());
         let mut archive = tar::Archive::new(&data[..]);
         for entry in archive.entries().map_err(|e| format!("bundle: {}", e))? {
             let mut entry = entry.map_err(|e| format!("bundle: {}", e))?;
@@ -57,12 +65,17 @@ impl Payload {
                 "vmlinuz" => kernel = Some(body),
                 "initrd" => initrd = Some(body),
                 "SHA256SUMS" => sums = String::from_utf8_lossy(&body).into_owned(),
+                "SHA256SUMS.sig" => signature = body,
                 _ => {}
             }
         }
         let (Some(kernel), Some(initrd)) = (kernel, initrd) else {
             return Err("not a MooRust update bundle".into());
         };
+        // The signature covers the checksums, and those cover the files.
+        if key.is_some_and(|k| !signed_by(k, sums.as_bytes(), &signature)) {
+            return Err("this bundle is not signed with this system's update key; nothing was changed".into());
+        }
         for (name, body) in [("vmlinuz", &kernel), ("initrd", &initrd)] {
             let expected = format!("{}  {}", sha256(body), name);
             if !sums.lines().any(|l| l == expected) {
@@ -88,7 +101,8 @@ impl Payload {
                     .ok_or_else(|| format!("{}: no kernel and initramfs there", path));
             }
             let file = fs::File::open(path).map_err(|e| format!("{}: {}", path, e))?;
-            return Self::from_bundle(file);
+            // Installing is done by someone at the machine, who chose the file.
+            return Self::from_bundle(file, None);
         }
         for device in disk::block_devices() {
             if device.starts_with(target) {
@@ -274,23 +288,33 @@ pub fn status() -> Result<(), String> {
 
 pub fn update(args: &[String]) -> Result<(), String> {
     let mut source = None;
-    let mut reboot = false;
+    let (mut reboot, mut unsigned) = (false, false);
     for a in args {
         match a.as_str() {
             "--reboot" => reboot = true,
+            "--unsigned" => unsigned = true,
             path => source = Some(path),
         }
     }
-    let source = source.ok_or("usage: moorust update BUNDLE|- [--reboot]")?;
+    let source = source.ok_or("usage: moorust update BUNDLE|URL|- [--reboot] [--unsigned]")?;
     let s = state()?;
     // Never overwrite the only slot known to work.
     if s.booted != s.default {
         return Err("the running version is not confirmed yet; try again in a few minutes".into());
     }
+    let key = if unsigned { None } else { fs::read(UPDATE_KEY).ok() };
+    let key = key.as_deref();
     let payload = if source == "-" {
-        Payload::from_bundle(io::stdin())?
+        Payload::from_bundle(io::stdin(), key)?
+    } else if source.starts_with("http://") || source.starts_with("https://") {
+        println!("moorust: downloading {}", source);
+        let response = moorust_fetch::request(source, &moorust_fetch::Options::new())?;
+        if response.status != 200 {
+            return Err(format!("the server answered {}", response.status));
+        }
+        Payload::from_bundle(response, key)?
     } else {
-        Payload::from_bundle(fs::File::open(source).map_err(|e| format!("{}: {}", source, e))?)?
+        Payload::from_bundle(fs::File::open(source).map_err(|e| format!("{}: {}", source, e))?, key)?
     };
     let target = other(s.booted);
     let root = Path::new(&s.esp.0);
@@ -366,6 +390,8 @@ pub fn confirm() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    const TEST_KEY: &str = "f237ca0bee5db8f47300f9b70444565ce5e33f828686a9a92fb35d24b444a75d";
+    const TEST_SIGNATURE: &str = "2418ba6d0fc0b9f5212308eb80d3aa0ef68bbc3305644f46cc0182f896abf623f80c4606b3c5be26dbc4d369f53eed74d131c32ac0f22ac8cb351c01c9a1660c";
     use super::*;
 
     #[test]
@@ -392,9 +418,15 @@ mod tests {
 
     #[test]
     fn bundle_checksums() {
+        // A signature made by `openssl pkeyutl -sign -rawin` over "abc".
+        let unhex = |t: &str| (0..t.len()).step_by(2).map(|i| u8::from_str_radix(&t[i..i + 2], 16).unwrap()).collect::<Vec<u8>>();
+        let (key, signature) = (unhex(TEST_KEY), unhex(TEST_SIGNATURE));
+        assert!(signed_by(&key, b"abc", &signature));
+        assert!(!signed_by(&key, b"abd", &signature));
+        assert!(!signed_by(&key, b"abc", &[]));
         let good = format!("{}  vmlinuz\n{}  initrd\n", sha256(b"K"), sha256(b"I"));
-        assert!(Payload::from_bundle(&bundle(&good)[..]).is_ok());
+        assert!(Payload::from_bundle(&bundle(&good)[..], None).is_ok());
         let bad = format!("{}  vmlinuz\n{}  initrd\n", sha256(b"K"), sha256(b"X"));
-        assert!(Payload::from_bundle(&bundle(&bad)[..]).is_err());
+        assert!(Payload::from_bundle(&bundle(&bad)[..], None).is_err());
     }
 }

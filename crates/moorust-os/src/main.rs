@@ -12,7 +12,7 @@ const USAGE: &str = "usage:
   moorust install DISK [--serial] [--from DIR|BUNDLE] [--yes]   ERASES the disk
           [--data DISK2]     keep files and settings on a second disk
           [--keep-data]      reinstall the system, leave files and settings as they are
-  moorust update BUNDLE|- [--reboot]     install a new version in the unused slot
+  moorust update BUNDLE|URL|- [--reboot] install a signed new version in the unused slot
   moorust usb-data [DISK] [--yes]        live USB: use the free space for persistent data
   moorust pkg list|install|remove|info  extra programs (rg, fd, bat, ...)
   moorust status

@@ -711,7 +711,7 @@ def install():
         check('SSH key was carried over', r.stdout == 'data-penting\n', r.stderr)
 
         good = modified_initrd({'etc/moorust-release': b'versi-dua\n'})
-        r = ssh('moorust update - --reboot', bundle('good', good))
+        r = ssh('moorust update - --reboot --unsigned', bundle('good', good))
         check('update is accepted', r.returncode == 0 and 'slot b' in r.stdout, r.stdout + r.stderr)
         out = wait_ssh('default slot : b', 'cat /etc/moorust-release; moorust status')
         check('new version runs and is confirmed',
@@ -723,12 +723,12 @@ def install():
 
         damaged = bytearray(bundle('x'))
         damaged[len(damaged) // 2] ^= 1
-        r = ssh('moorust update -', bytes(damaged))
+        r = ssh('moorust update - --unsigned', bytes(damaged))
         check('a damaged bundle is refused', r.returncode != 0 and 'damaged' in r.stderr, r.stderr)
 
         def survives(label, data, evidence=None):
             before = len(vm.log)
-            r = ssh('moorust update - --reboot', data)
+            r = ssh('moorust update - --reboot --unsigned', data)
             if not check(label + ': accepted', r.returncode == 0, r.stderr):
                 return
             seen = ''

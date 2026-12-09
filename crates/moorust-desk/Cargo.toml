@@ -1,0 +1,18 @@
+[package]
+name = "moorust-desk"
+version = "0.1.0"
+edition = "2021"
+description = "MooRust desktop: a small Wayland compositor and its first applications"
+
+[[bin]]
+name = "desk"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+drm = "0.14"
+wayland-server = "0.31"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["server", "client"] }
+noto-sans-mono-bitmap = { version = "0.3", default-features = false, features = ["regular", "bold", "size_16", "unicode-basic-latin", "unicode-latin-1-supplement"] }
+vte = "0.13"

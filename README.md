@@ -337,3 +337,9 @@ Jam disetel otomatis oleh SNTP (`ntp status`, `ntp sync`). Manual: `date -s '202
 
 ## Multi-user
 `adduser NAME` (root) membuat akun di `/etc/passwd` (uid mulai 1000, home `/data/home/NAME` mode 0700, permanen bila ada disk MOOPERSIST), `passwd NAME` mengisi kata sandinya (`/etc/ssh/password.NAME`; hanya root yang boleh), `deluser [--remove-home] NAME` menghapus. Dengan lebih dari satu akun, `login` di konsol menanyakan nama; akun non-root selalu wajib kata sandi. SSH menerima `user@host` dengan kata sandi atau `~/.ssh/authorized_keys` milik user, dan shell berjalan dengan uid/gid user itu. Prompt `$` untuk non-root. Belum ada `su`/`sudo` dan belum ada ganti kata sandi sendiri oleh non-root.
+
+## Desktop (awal): `desk`
+Ketik `desk` di konsol. Compositor Wayland sendiri (`crates/moorust-desk`, Rust, tanpa libwayland/xkbcommon, render CPU lewat DRM): panel bawah, tombol Menu (juga tombol Super), daftar jendela, jam; jendela bisa digeser, diklik untuk fokus, dan ditutup. Keluar: menu "Exit desktop" atau Ctrl+Alt+Backspace.
+- `desk term [PERINTAH]` membuka jendela terminal (80x25). "Text editor", "File explorer", dan "System monitor" di menu untuk sementara adalah `nano`, `mc`, `top` di jendela terminal.
+- Belum ada: resize/maximize jendela, copy-paste, scrollback, layout keyboard selain US, akselerasi GPU.
+- Rencana: aplikasi GUI asli (file explorer, settings, calculator, text editor) dan browser berbasis Servo (uji bisa-dibangun dulu).

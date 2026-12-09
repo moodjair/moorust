@@ -1,0 +1,59 @@
+//! `desk`: the MooRust desktop. `desk` starts it; `desk term [CMD]` opens a terminal window.
+
+mod canvas;
+mod grid;
+mod input;
+mod output;
+mod server;
+mod term;
+
+use std::process::Command;
+
+fn run() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("term") => term::run(args.get(1).map(String::as_str)),
+        Some("-h" | "--help") => {
+            println!("usage: desk [COMMAND...]   start the desktop, with a terminal window per COMMAND\n       desk term [COMMAND]  open a terminal window on a running desktop\nLeave with the menu or Ctrl+Alt+Backspace.");
+            Ok(())
+        }
+        _ => {
+            // Drivers for keyboards, mice and virtual screens, where they are modules.
+            for module in ["evdev", "psmouse", "virtio_gpu", "virtio_input", "hid_multitouch", "i2c_hid_acpi"] {
+                let _ = Command::new("/bin/modprobe").arg(module).stderr(std::process::Stdio::null()).status();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let console = Console::graphics();
+            let result = server::run(&args);
+            drop(console);
+            result
+        }
+    }
+}
+
+/// Keeps the text console from drawing over the desktop, and gives it back at the end.
+struct Console(bool);
+
+impl Console {
+    fn graphics() -> Console {
+        // KDSETMODE KD_GRAPHICS on the console we were started from.
+        // SAFETY: plain integer argument.
+        Console(unsafe { libc::ioctl(0, 0x4B3A as _, 1) } == 0)
+    }
+}
+
+impl Drop for Console {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: as above, back to KD_TEXT.
+            unsafe { libc::ioctl(0, 0x4B3A as _, 0) };
+        }
+    }
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("desk: {}", e);
+        std::process::exit(1);
+    }
+}

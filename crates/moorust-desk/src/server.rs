@@ -1,0 +1,826 @@
+//! The compositor: Wayland globals, windows, the panel and the menu.
+
+use std::io::Write;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::unix::net::UnixListener;
+use std::process::{Child, Command};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use wayland_protocols::xdg::shell::server::{xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base};
+use wayland_server::backend::{ClientData, ClientId, DisconnectReason};
+use wayland_server::protocol::{
+    wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_region, wl_seat, wl_shm,
+    wl_shm_pool, wl_surface,
+};
+use wayland_server::{Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, New, Resource};
+
+use crate::canvas::{glyph_w, Canvas, GLYPH_H};
+use crate::input::{self, Event};
+use crate::output::Output;
+
+const KEYMAP: &str = include_str!("../assets/us.xkb");
+const TITLE_H: i32 = 26;
+const PANEL_H: i32 = 34;
+const MENU_W: i32 = 220;
+const ITEM_H: i32 = 28;
+const BUTTON_W: i32 = 84;
+const TASK_W: i32 = 170;
+/// Menu entries: label and the command a terminal window runs ("" is a plain shell).
+const MENU: [(&str, &str); 5] =
+    [("Terminal", ""), ("Text editor", "nano"), ("File explorer", "mc"), ("System monitor", "top"), ("Exit desktop", "exit")];
+
+struct Window {
+    toplevel: xdg_toplevel::XdgToplevel,
+    xdg: xdg_surface::XdgSurface,
+    surface: wl_surface::WlSurface,
+    title: String,
+    x: i32,
+    y: i32,
+}
+
+#[derive(Default)]
+struct Pending {
+    buffer: Option<Option<wl_buffer::WlBuffer>>,
+    frames: Vec<wl_callback::WlCallback>,
+}
+
+/// What a surface currently shows, copied out of the client's buffer at commit.
+#[derive(Default)]
+pub struct SurfaceData {
+    pending: Mutex<Pending>,
+    image: Mutex<(i32, i32, Vec<u32>)>,
+}
+
+struct Pool {
+    fd: OwnedFd,
+    map: Mutex<(*mut u8, usize)>,
+}
+// SAFETY: the mapping is only touched under the mutex.
+unsafe impl Send for Pool {}
+unsafe impl Sync for Pool {}
+
+impl Pool {
+    fn map(fd: &OwnedFd, size: usize) -> *mut u8 {
+        // SAFETY: a read-only shared mapping of the client's file; failure is checked.
+        let p = unsafe { libc::mmap(std::ptr::null_mut(), size, libc::PROT_READ, libc::MAP_SHARED, fd.as_raw_fd(), 0) };
+        if p == libc::MAP_FAILED { std::ptr::null_mut() } else { p.cast() }
+    }
+
+    /// The size the client's file really has, so that a lie cannot crash the desktop.
+    fn real_size(fd: &OwnedFd) -> usize {
+        // SAFETY: fstat fills the struct.
+        let mut s: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd.as_raw_fd(), &mut s) } == 0 { s.st_size as usize } else { 0 }
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        if let Ok(m) = self.map.lock() {
+            if !m.0.is_null() {
+                // SAFETY: the mapping made above.
+                unsafe { libc::munmap(m.0.cast(), m.1) };
+            }
+        }
+    }
+}
+
+struct BufferData {
+    pool: Arc<Pool>,
+    offset: i32,
+    width: i32,
+    height: i32,
+    stride: i32,
+}
+
+struct State {
+    screen: (i32, i32),
+    windows: Vec<Window>,
+    pointers: Vec<wl_pointer::WlPointer>,
+    keyboards: Vec<wl_keyboard::WlKeyboard>,
+    pointer: (i32, i32),
+    /// The surface under the pointer that was sent `enter`.
+    inside: Option<wl_surface::WlSurface>,
+    focus: Option<wl_surface::WlSurface>,
+    drag: Option<(wl_surface::WlSurface, i32, i32)>,
+    /// A button went down in a window's contents: it keeps the pointer until released.
+    held: bool,
+    menu: bool,
+    dirty: bool,
+    mods: u32,
+    locked: u32,
+    serial: u32,
+    started: Instant,
+    children: Vec<Child>,
+    next_place: i32,
+    quit: bool,
+}
+
+struct Quiet;
+impl ClientData for Quiet {
+    fn initialized(&self, _: ClientId) {}
+    fn disconnected(&self, _: ClientId, _: DisconnectReason) {}
+}
+
+impl State {
+    fn time(&self) -> u32 {
+        self.started.elapsed().as_millis() as u32
+    }
+
+    fn serial(&mut self) -> u32 {
+        self.serial = self.serial.wrapping_add(1);
+        self.serial
+    }
+
+    fn size_of(surface: &wl_surface::WlSurface) -> (i32, i32) {
+        surface.data::<SurfaceData>().and_then(|d| d.image.lock().ok().map(|i| (i.0, i.1))).unwrap_or((0, 0))
+    }
+
+    fn focus_on(&mut self, surface: Option<wl_surface::WlSurface>) {
+        if self.focus == surface {
+            return;
+        }
+        let serial = self.serial();
+        if let Some(old) = self.focus.take().filter(|s| s.is_alive()) {
+            for k in self.keyboards.iter().filter(|k| k.id().same_client_as(&old.id())) {
+                k.leave(serial, &old);
+            }
+        }
+        if let Some(new) = &surface {
+            for k in self.keyboards.iter().filter(|k| k.id().same_client_as(&new.id())) {
+                k.enter(serial, new, Vec::new());
+                k.modifiers(serial, self.mods, 0, self.locked, 0);
+            }
+        }
+        self.focus = surface;
+        self.dirty = true;
+    }
+
+    fn raise(&mut self, i: usize) {
+        let w = self.windows.remove(i);
+        let s = w.surface.clone();
+        self.windows.push(w);
+        self.focus_on(Some(s));
+        self.dirty = true;
+    }
+
+    /// The topmost window at a point and whether the point is on its title bar.
+    fn window_at(&self, x: i32, y: i32) -> Option<(usize, bool)> {
+        self.windows.iter().enumerate().rev().find_map(|(i, w)| {
+            let (ww, wh) = Self::size_of(&w.surface);
+            (ww > 0 && x >= w.x && x < w.x + ww && y >= w.y - TITLE_H && y < w.y + wh).then_some((i, y < w.y))
+        })
+    }
+
+    fn launch(&mut self, command: &str) {
+        if command == "exit" {
+            self.quit = true;
+            return;
+        }
+        let mut c = Command::new("/proc/self/exe");
+        c.arg("term");
+        if !command.is_empty() {
+            c.arg(command);
+        }
+        match c.spawn() {
+            Ok(child) => self.children.push(child),
+            Err(e) => eprintln!("desk: cannot start a terminal: {}", e),
+        }
+    }
+
+    fn menu_top(&self) -> i32 {
+        self.screen.1 - PANEL_H - ITEM_H * MENU.len() as i32
+    }
+
+    fn pointer_moved(&mut self) {
+        let (x, y) = self.pointer;
+        self.dirty = true;
+        if let Some((surface, dx, dy)) = &self.drag {
+            let (surface, dx, dy) = (surface.clone(), *dx, *dy);
+            let limit = self.screen.1 - PANEL_H;
+            if let Some(w) = self.windows.iter_mut().find(|w| w.surface == surface) {
+                (w.x, w.y) = (x - dx, (y - dy).clamp(TITLE_H, limit));
+            }
+            return;
+        }
+        let target = if self.held {
+            self.inside.clone()
+        } else if self.menu || y >= self.screen.1 - PANEL_H {
+            None
+        } else {
+            self.window_at(x, y).filter(|(_, title)| !title).map(|(i, _)| self.windows[i].surface.clone())
+        };
+        let origin = |s: &wl_surface::WlSurface| self.windows.iter().find(|w| &w.surface == s).map(|w| (w.x, w.y));
+        let time = self.time();
+        let entered = target != self.inside;
+        let at = target.as_ref().and_then(origin).map(|(wx, wy)| ((x - wx) as f64, (y - wy) as f64));
+        if entered {
+            let serial = self.serial.wrapping_add(1);
+            self.serial = serial;
+            if let Some(old) = self.inside.take().filter(|s| s.is_alive()) {
+                for p in self.pointers.iter().filter(|p| p.id().same_client_as(&old.id())) {
+                    p.leave(serial, &old);
+                    frame(p);
+                }
+            }
+            self.inside = target.clone();
+        }
+        if let (Some(s), Some((sx, sy))) = (&target, at) {
+            for p in self.pointers.iter().filter(|p| p.id().same_client_as(&s.id())) {
+                if entered {
+                    p.enter(self.serial, s, sx, sy);
+                } else {
+                    p.motion(time, sx, sy);
+                }
+                frame(p);
+            }
+        }
+    }
+
+    fn button(&mut self, code: u32, down: bool) {
+        let (x, y) = self.pointer;
+        self.dirty = true;
+        if !down {
+            self.drag = None;
+            if self.held {
+                self.held = false;
+                self.send_button(code, false);
+            }
+            return;
+        }
+        if self.menu {
+            self.menu = false;
+            let top = self.menu_top();
+            if x < MENU_W && y >= top && y < self.screen.1 - PANEL_H {
+                self.launch(MENU[((y - top) / ITEM_H) as usize].1);
+                return;
+            }
+            if x < BUTTON_W && y >= self.screen.1 - PANEL_H {
+                return;
+            }
+        }
+        if y >= self.screen.1 - PANEL_H {
+            if x < BUTTON_W {
+                self.menu = true;
+            } else {
+                // The task list keeps the order in which windows were opened.
+                let i = ((x - BUTTON_W - 8) / TASK_W) as usize;
+                let mut order: Vec<usize> = (0..self.windows.len()).collect();
+                order.sort_by_key(|&i| self.windows[i].toplevel.id().protocol_id());
+                if let Some(&w) = order.get(i) {
+                    self.raise(w);
+                }
+            }
+            return;
+        }
+        let Some((i, title)) = self.window_at(x, y) else { return };
+        self.raise(i);
+        let top = self.windows.len() - 1;
+        let w = &self.windows[top];
+        if title {
+            if x >= w.x + Self::size_of(&w.surface).0 - TITLE_H {
+                w.toplevel.close();
+            } else {
+                self.drag = Some((w.surface.clone(), x - w.x, y - w.y));
+            }
+            return;
+        }
+        self.pointer_moved();
+        self.held = true;
+        self.send_button(code, true);
+    }
+
+    fn send_button(&mut self, code: u32, down: bool) {
+        let (serial, time) = (self.serial(), self.time());
+        let Some(s) = self.inside.as_ref().filter(|s| s.is_alive()) else { return };
+        let state = if down { wl_pointer::ButtonState::Pressed } else { wl_pointer::ButtonState::Released };
+        for p in self.pointers.iter().filter(|p| p.id().same_client_as(&s.id())) {
+            p.button(serial, time, code, state);
+            frame(p);
+        }
+    }
+
+    fn key(&mut self, code: u32, down: bool) {
+        // Modifier bits as in the keymap: Shift 1, Lock 2, Control 4, Mod1 (Alt) 8, Mod4 (Super) 64.
+        let bit = match code {
+            42 | 54 => 1,
+            29 | 97 => 4,
+            56 | 100 => 8,
+            125 | 126 => 64,
+            _ => 0,
+        };
+        let before = (self.mods, self.locked);
+        if down {
+            self.mods |= bit;
+            if code == 58 {
+                self.locked ^= 2;
+            }
+        } else {
+            self.mods &= !bit;
+        }
+        if down {
+            // Ctrl+Alt+Backspace leaves the desktop; Super opens the menu.
+            if code == 14 && self.mods & 12 == 12 {
+                self.quit = true;
+                return;
+            }
+            if code == 125 {
+                self.menu = !self.menu;
+                self.dirty = true;
+                return;
+            }
+            if code == 1 && self.menu {
+                self.menu = false;
+                self.dirty = true;
+                return;
+            }
+        }
+        let (serial, time) = (self.serial(), self.time());
+        let Some(s) = self.focus.as_ref().filter(|s| s.is_alive()) else { return };
+        let state = if down { wl_keyboard::KeyState::Pressed } else { wl_keyboard::KeyState::Released };
+        for k in self.keyboards.iter().filter(|k| k.id().same_client_as(&s.id())) {
+            if before != (self.mods, self.locked) {
+                k.modifiers(serial, self.mods, 0, self.locked, 0);
+            }
+            k.key(serial, time, code, state);
+        }
+    }
+
+    fn input(&mut self, event: Event) {
+        let (w, h) = self.screen;
+        match event {
+            Event::Move { dx, dy } => {
+                self.pointer = ((self.pointer.0 + dx).clamp(0, w - 1), (self.pointer.1 + dy).clamp(0, h - 1));
+                self.pointer_moved();
+            }
+            Event::Place { x, y } => {
+                if let Some(x) = x {
+                    self.pointer.0 = (x * (w - 1) as f64) as i32;
+                }
+                if let Some(y) = y {
+                    self.pointer.1 = (y * (h - 1) as f64) as i32;
+                }
+                self.pointer_moved();
+            }
+            Event::Button { code, down } => self.button(code, down),
+            // Clients repeat held keys themselves.
+            Event::Key { code, down, repeat } => {
+                if !repeat {
+                    self.key(code, down);
+                }
+            }
+            Event::Wheel(steps) => {
+                let time = self.time();
+                if let Some(s) = self.inside.as_ref().filter(|s| s.is_alive()) {
+                    for p in self.pointers.iter().filter(|p| p.id().same_client_as(&s.id())) {
+                        p.axis(time, wl_pointer::Axis::VerticalScroll, (steps * 15) as f64);
+                        frame(p);
+                    }
+                }
+            }
+        }
+    }
+
+    fn draw(&mut self, c: &mut Canvas) {
+        let (w, h) = self.screen;
+        // Wallpaper: a quiet vertical gradient.
+        for y in 0..h {
+            let t = (y * 255 / h) as u32;
+            c.fill(0, y, w, 1, ((0x1d + t / 12) << 16) | ((0x2b + t / 9) << 8) | (0x3a + t / 6));
+        }
+        for win in &self.windows {
+            let Some(data) = win.surface.data::<SurfaceData>() else { continue };
+            let Ok(image) = data.image.lock() else { continue };
+            let (iw, ih, px) = (image.0, image.1, &image.2);
+            if iw == 0 {
+                continue;
+            }
+            let active = self.focus.as_ref() == Some(&win.surface);
+            c.fill(win.x - 1, win.y - TITLE_H - 1, iw + 2, ih + TITLE_H + 2, 0x14161a);
+            c.fill(win.x, win.y - TITLE_H, iw, TITLE_H, if active { 0x3c4250 } else { 0x2b2e36 });
+            let room = ((iw - TITLE_H - 16) / glyph_w()).max(0) as usize;
+            let title: String = win.title.chars().take(room).collect();
+            c.text(win.x + 8, win.y - TITLE_H + 5, &title, if active { 0xffffff } else { 0x9aa0aa });
+            c.fill(win.x + iw - TITLE_H + 4, win.y - TITLE_H + 4, TITLE_H - 8, TITLE_H - 8, 0xc0504d);
+            c.glyph(win.x + iw - TITLE_H + 9, win.y - TITLE_H + 5, '×', 0xffffff, true);
+            c.blit(win.x, win.y, px, iw, ih);
+        }
+        let top = h - PANEL_H;
+        c.fill(0, top, w, PANEL_H, 0x202329);
+        c.fill(4, top + 4, BUTTON_W - 8, PANEL_H - 8, if self.menu { 0x5a9e4b } else { 0x3f7a35 });
+        c.text(22, top + 9, "Menu", 0xffffff);
+        let mut tasks: Vec<&Window> = self.windows.iter().collect();
+        tasks.sort_by_key(|w| w.toplevel.id().protocol_id());
+        for (i, win) in tasks.iter().enumerate() {
+            let x = BUTTON_W + 8 + i as i32 * TASK_W;
+            let active = self.focus.as_ref() == Some(&win.surface);
+            c.fill(x, top + 4, TASK_W - 6, PANEL_H - 8, if active { 0x434956 } else { 0x2d3139 });
+            let title: String = win.title.chars().take(((TASK_W - 20) / glyph_w()) as usize).collect();
+            c.text(x + 8, top + 9, &title, 0xe6e6e6);
+        }
+        let clock = clock();
+        c.text(w - 10 - clock.len() as i32 * glyph_w(), top + 9, &clock, 0xe6e6e6);
+        if self.menu {
+            let mt = self.menu_top();
+            c.fill(0, mt - 1, MENU_W + 1, top - mt + 1, 0x14161a);
+            c.fill(0, mt, MENU_W, top - mt, 0x2b2e36);
+            for (i, (label, _)) in MENU.iter().enumerate() {
+                let y = mt + i as i32 * ITEM_H;
+                if self.pointer.0 < MENU_W && self.pointer.1 >= y && self.pointer.1 < y + ITEM_H {
+                    c.fill(0, y, MENU_W, ITEM_H, 0x3f7a35);
+                }
+                c.text(14, y + (ITEM_H - GLYPH_H) / 2, label, 0xffffff);
+            }
+        }
+        // The mouse pointer: an arrow with a dark edge.
+        let (px, py) = self.pointer;
+        for row in 0..17 {
+            let width = if row < 12 { row + 1 } else { 17 - row };
+            c.fill(px, py + row, width, 1, 0x000000);
+            if width > 2 && row < 15 {
+                c.fill(px + 1, py + row, width - 2, 1, 0xffffff);
+            }
+        }
+    }
+
+    fn send_frames(&mut self) {
+        let time = self.time();
+        for w in &self.windows {
+            if let Some(Ok(mut p)) = w.surface.data::<SurfaceData>().map(|d| d.pending.lock()) {
+                for f in p.frames.drain(..) {
+                    f.done(time);
+                }
+            }
+        }
+    }
+}
+
+fn frame(p: &wl_pointer::WlPointer) {
+    if p.version() >= 5 {
+        p.frame();
+    }
+}
+
+fn clock() -> String {
+    // SAFETY: localtime_r fills the struct from a valid time value.
+    unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&now, &mut tm);
+        format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+    }
+}
+
+macro_rules! global {
+    ($interface:ty) => {
+        impl GlobalDispatch<$interface, ()> for State {
+            fn bind(_: &mut Self, _: &DisplayHandle, _: &Client, new: New<$interface>, _: &(), init: &mut DataInit<'_, Self>) {
+                init.init(new, ());
+            }
+        }
+    };
+}
+global!(wl_compositor::WlCompositor);
+global!(xdg_wm_base::XdgWmBase);
+
+impl GlobalDispatch<wl_shm::WlShm, ()> for State {
+    fn bind(_: &mut Self, _: &DisplayHandle, _: &Client, new: New<wl_shm::WlShm>, _: &(), init: &mut DataInit<'_, Self>) {
+        let shm = init.init(new, ());
+        shm.format(wl_shm::Format::Argb8888);
+        shm.format(wl_shm::Format::Xrgb8888);
+    }
+}
+
+impl GlobalDispatch<wl_output::WlOutput, ()> for State {
+    fn bind(state: &mut Self, _: &DisplayHandle, _: &Client, new: New<wl_output::WlOutput>, _: &(), init: &mut DataInit<'_, Self>) {
+        let o = init.init(new, ());
+        let (w, h) = state.screen;
+        o.geometry(0, 0, 0, 0, wl_output::Subpixel::Unknown, "MooRust".into(), "screen".into(), wl_output::Transform::Normal);
+        o.mode(wl_output::Mode::Current | wl_output::Mode::Preferred, w, h, 60000);
+        if o.version() >= 2 {
+            o.scale(1);
+            o.done();
+        }
+    }
+}
+
+impl GlobalDispatch<wl_seat::WlSeat, ()> for State {
+    fn bind(_: &mut Self, _: &DisplayHandle, _: &Client, new: New<wl_seat::WlSeat>, _: &(), init: &mut DataInit<'_, Self>) {
+        let seat = init.init(new, ());
+        seat.capabilities(wl_seat::Capability::Pointer | wl_seat::Capability::Keyboard);
+    }
+}
+
+/// Requests that need no action.
+macro_rules! ignore {
+    ($($interface:ty),*) => {$(
+        impl Dispatch<$interface, ()> for State {
+            fn request(_: &mut Self, _: &Client, _: &$interface, _: <$interface as Resource>::Request, _: &(), _: &DisplayHandle, _: &mut DataInit<'_, Self>) {}
+        }
+    )*};
+}
+ignore!(wl_region::WlRegion, wl_output::WlOutput, wl_keyboard::WlKeyboard, wl_pointer::WlPointer, xdg_positioner::XdgPositioner, xdg_popup::XdgPopup);
+
+impl Dispatch<wl_callback::WlCallback, ()> for State {
+    fn request(_: &mut Self, _: &Client, _: &wl_callback::WlCallback, _: wl_callback::Request, _: &(), _: &DisplayHandle, _: &mut DataInit<'_, Self>) {}
+}
+
+impl Dispatch<wl_compositor::WlCompositor, ()> for State {
+    fn request(_: &mut Self, _: &Client, _: &wl_compositor::WlCompositor, request: wl_compositor::Request, _: &(), _: &DisplayHandle, init: &mut DataInit<'_, Self>) {
+        match request {
+            wl_compositor::Request::CreateSurface { id } => {
+                init.init(id, SurfaceData::default());
+            }
+            wl_compositor::Request::CreateRegion { id } => {
+                init.init(id, ());
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_surface::WlSurface, SurfaceData> for State {
+    fn request(state: &mut Self, _: &Client, surface: &wl_surface::WlSurface, request: wl_surface::Request, data: &SurfaceData, _: &DisplayHandle, init: &mut DataInit<'_, Self>) {
+        let Ok(mut pending) = data.pending.lock() else { return };
+        match request {
+            wl_surface::Request::Attach { buffer, .. } => pending.buffer = Some(buffer),
+            wl_surface::Request::Frame { callback } => pending.frames.push(init.init(callback, ())),
+            wl_surface::Request::Commit => {
+                let attached = pending.buffer.take();
+                drop(pending);
+                if let Some(buffer) = attached {
+                    let image = buffer.as_ref().and_then(copy_buffer).unwrap_or_default();
+                    let first = Self::size_of(surface).0 == 0 && image.0 > 0;
+                    if let Ok(mut i) = data.image.lock() {
+                        *i = image;
+                    }
+                    if let Some(b) = buffer {
+                        b.release();
+                    }
+                    if first {
+                        if let Some(i) = state.windows.iter().position(|w| &w.surface == surface) {
+                            state.raise(i);
+                        }
+                    }
+                }
+                state.dirty = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The pixels of a client's buffer, or nothing if its description does not fit its file.
+fn copy_buffer(buffer: &wl_buffer::WlBuffer) -> Option<(i32, i32, Vec<u32>)> {
+    let b = buffer.data::<BufferData>()?;
+    let map = b.pool.map.lock().ok()?;
+    let (w, h) = (b.width, b.height);
+    if map.0.is_null() || w <= 0 || h <= 0 || w > 8192 || h > 8192 || b.offset < 0 || b.stride < w.checked_mul(4)? {
+        return None;
+    }
+    let end = b.offset as usize + b.stride as usize * h as usize;
+    if end > map.1 || end > Pool::real_size(&b.pool.fd) {
+        return None;
+    }
+    let mut px = vec![0u32; (w * h) as usize];
+    for y in 0..h as usize {
+        // SAFETY: inside the mapping and inside the file, checked above.
+        unsafe {
+            let from = map.0.add(b.offset as usize + y * b.stride as usize);
+            std::ptr::copy_nonoverlapping(from, px[y * w as usize..].as_mut_ptr().cast::<u8>(), w as usize * 4);
+        }
+    }
+    Some((w, h, px))
+}
+
+impl Dispatch<wl_shm::WlShm, ()> for State {
+    fn request(_: &mut Self, _: &Client, shm: &wl_shm::WlShm, request: wl_shm::Request, _: &(), _: &DisplayHandle, init: &mut DataInit<'_, Self>) {
+        if let wl_shm::Request::CreatePool { id, fd, size } = request {
+            let size = size.max(0) as usize;
+            let map = Pool::map(&fd, size);
+            if map.is_null() {
+                shm.post_error(wl_shm::Error::InvalidFd, "cannot map the pool");
+            }
+            init.init(id, Arc::new(Pool { fd, map: Mutex::new((map, size)) }));
+        }
+    }
+}
+
+impl Dispatch<wl_shm_pool::WlShmPool, Arc<Pool>> for State {
+    fn request(_: &mut Self, _: &Client, _: &wl_shm_pool::WlShmPool, request: wl_shm_pool::Request, pool: &Arc<Pool>, _: &DisplayHandle, init: &mut DataInit<'_, Self>) {
+        match request {
+            wl_shm_pool::Request::CreateBuffer { id, offset, width, height, stride, .. } => {
+                init.init(id, BufferData { pool: pool.clone(), offset, width, height, stride });
+            }
+            wl_shm_pool::Request::Resize { size } => {
+                let Ok(mut m) = pool.map.lock() else { return };
+                let size = size.max(0) as usize;
+                if size > m.1 {
+                    if !m.0.is_null() {
+                        // SAFETY: the old mapping, replaced below.
+                        unsafe { libc::munmap(m.0.cast(), m.1) };
+                    }
+                    *m = (Pool::map(&pool.fd, size), size);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_buffer::WlBuffer, BufferData> for State {
+    fn request(_: &mut Self, _: &Client, _: &wl_buffer::WlBuffer, _: wl_buffer::Request, _: &BufferData, _: &DisplayHandle, _: &mut DataInit<'_, Self>) {}
+}
+
+impl Dispatch<wl_seat::WlSeat, ()> for State {
+    fn request(state: &mut Self, _: &Client, _: &wl_seat::WlSeat, request: wl_seat::Request, _: &(), _: &DisplayHandle, init: &mut DataInit<'_, Self>) {
+        match request {
+            wl_seat::Request::GetPointer { id } => state.pointers.push(init.init(id, ())),
+            wl_seat::Request::GetKeyboard { id } => {
+                let k = init.init(id, ());
+                if let Ok(fd) = keymap_file() {
+                    k.keymap(wl_keyboard::KeymapFormat::XkbV1, fd.as_fd(), KEYMAP.len() as u32 + 1);
+                }
+                if k.version() >= 4 {
+                    k.repeat_info(30, 400);
+                }
+                state.keyboards.push(k);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn keymap_file() -> std::io::Result<std::fs::File> {
+    // SAFETY: a new anonymous file owned by the returned File.
+    let fd = unsafe { libc::memfd_create(c"keymap".as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut f = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+    f.write_all(KEYMAP.as_bytes())?;
+    f.write_all(&[0])?;
+    Ok(f)
+}
+
+impl Dispatch<xdg_wm_base::XdgWmBase, ()> for State {
+    fn request(_: &mut Self, _: &Client, _: &xdg_wm_base::XdgWmBase, request: xdg_wm_base::Request, _: &(), _: &DisplayHandle, init: &mut DataInit<'_, Self>) {
+        match request {
+            xdg_wm_base::Request::GetXdgSurface { id, surface } => {
+                init.init(id, surface);
+            }
+            xdg_wm_base::Request::CreatePositioner { id } => {
+                init.init(id, ());
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<xdg_surface::XdgSurface, wl_surface::WlSurface> for State {
+    fn request(state: &mut Self, _: &Client, xdg: &xdg_surface::XdgSurface, request: xdg_surface::Request, surface: &wl_surface::WlSurface, _: &DisplayHandle, init: &mut DataInit<'_, Self>) {
+        match request {
+            xdg_surface::Request::GetToplevel { id } => {
+                let toplevel = init.init(id, ());
+                let step = state.next_place % 8;
+                state.next_place += 1;
+                // Size 0x0: the client chooses its own.
+                toplevel.configure(0, 0, Vec::new());
+                xdg.configure(state.serial());
+                state.windows.push(Window { toplevel, xdg: xdg.clone(), surface: surface.clone(), title: "Window".into(), x: 60 + step * 32, y: 60 + step * 28 });
+            }
+            xdg_surface::Request::GetPopup { id, .. } => {
+                init.init(id, ()).popup_done();
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
+    fn request(state: &mut Self, _: &Client, toplevel: &xdg_toplevel::XdgToplevel, request: xdg_toplevel::Request, _: &(), _: &DisplayHandle, _: &mut DataInit<'_, Self>) {
+        match request {
+            xdg_toplevel::Request::SetTitle { title } => {
+                if let Some(w) = state.windows.iter_mut().find(|w| &w.toplevel == toplevel) {
+                    w.title = title;
+                    state.dirty = true;
+                }
+            }
+            // Every state change is answered, here by keeping the size.
+            xdg_toplevel::Request::SetMaximized | xdg_toplevel::Request::UnsetMaximized => {
+                let serial = state.serial();
+                if let Some(w) = state.windows.iter().find(|w| &w.toplevel == toplevel) {
+                    w.toplevel.configure(0, 0, Vec::new());
+                    w.xdg.configure(serial);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn destroyed(state: &mut Self, _: ClientId, toplevel: &xdg_toplevel::XdgToplevel, _: &()) {
+        state.windows.retain(|w| &w.toplevel != toplevel);
+        let next = state.windows.last().map(|w| w.surface.clone());
+        if state.focus.as_ref().is_some_and(|f| !state.windows.iter().any(|w| &w.surface == f)) {
+            state.focus = None;
+            state.focus_on(next);
+        }
+        state.drag = None;
+        state.held = false;
+        state.dirty = true;
+    }
+}
+
+pub fn run(autostart: &[String]) -> Result<(), String> {
+    let mut output = Output::open()?;
+    let mut devices = input::open_all();
+    if devices.is_empty() {
+        return Err("no keyboard or mouse in /dev/input (modprobe evdev)".into());
+    }
+    let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/run".into());
+    std::env::set_var("XDG_RUNTIME_DIR", &runtime);
+    std::env::set_var("WAYLAND_DISPLAY", "wayland-0");
+    let path = format!("{}/wayland-0", runtime);
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).map_err(|e| format!("{}: {}", path, e))?;
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+
+    let mut display: Display<State> = Display::new().map_err(|e| e.to_string())?;
+    let mut dh = display.handle();
+    dh.create_global::<State, wl_compositor::WlCompositor, _>(4, ());
+    dh.create_global::<State, wl_shm::WlShm, _>(1, ());
+    dh.create_global::<State, wl_output::WlOutput, _>(2, ());
+    dh.create_global::<State, wl_seat::WlSeat, _>(5, ());
+    dh.create_global::<State, xdg_wm_base::XdgWmBase, _>(1, ());
+
+    let screen = (output.width, output.height);
+    let mut state = State {
+        screen,
+        windows: Vec::new(),
+        pointers: Vec::new(),
+        keyboards: Vec::new(),
+        pointer: (screen.0 / 2, screen.1 / 2),
+        inside: None,
+        focus: None,
+        drag: None,
+        held: false,
+        menu: false,
+        dirty: true,
+        mods: 0,
+        locked: 0,
+        serial: 0,
+        started: Instant::now(),
+        children: Vec::new(),
+        next_place: 0,
+        quit: false,
+    };
+    for command in autostart {
+        state.launch(command);
+    }
+    let mut back = vec![0u32; (screen.0 * screen.1) as usize];
+    let mut shown_clock = String::new();
+    let mut events = Vec::new();
+    while !state.quit {
+        let mut fds: Vec<libc::pollfd> = [listener.as_raw_fd(), display.backend().poll_fd().as_raw_fd()]
+            .into_iter()
+            .chain(devices.iter().map(|d| d.file.as_raw_fd()))
+            .map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 })
+            .collect();
+        // SAFETY: a valid array of pollfd of the given length.
+        unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, 1000) };
+        while let Ok((stream, _)) = listener.accept() {
+            let _ = dh.insert_client(stream, Arc::new(Quiet));
+        }
+        for d in &mut devices {
+            d.read(&mut events);
+        }
+        // An unplugged device would otherwise keep waking the loop.
+        let gone: Vec<usize> = (0..devices.len()).filter(|&i| fds[i + 2].revents & (libc::POLLHUP | libc::POLLERR) != 0).collect();
+        for i in gone.into_iter().rev() {
+            devices.remove(i);
+        }
+        for e in events.drain(..) {
+            state.input(e);
+        }
+        display.dispatch_clients(&mut state).map_err(|e| e.to_string())?;
+        state.pointers.retain(|p| p.is_alive());
+        state.keyboards.retain(|k| k.is_alive());
+        state.children.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
+        let now = clock();
+        if state.dirty || now != shown_clock {
+            state.dirty = false;
+            shown_clock = now;
+            state.draw(&mut Canvas { px: &mut back, w: screen.0, h: screen.1 });
+            output.present(&back);
+            state.send_frames();
+        }
+        display.flush_clients().map_err(|e| e.to_string())?;
+    }
+    for mut child in state.children {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let _ = std::fs::remove_file(&path);
+    Ok(())
+}

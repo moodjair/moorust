@@ -64,8 +64,8 @@ class VM:
         self.log = ''
 
     def wait_boot(self, timeout=180):
-        # Late kernel messages follow the first prompt, so wait for sshd and ask again.
-        self.log = ANSI.sub('', self.term.read(timeout, until=r'\[sshd\] listening', idle=1.5))
+        # Late kernel messages follow the first prompt, so wait for a pause and ask again.
+        self.log = ANSI.sub('', self.term.read(timeout, until=r'Perintah yang sering', idle=3.0))
         return re.search(PROMPT, self.send('\r')) is not None
 
     def send(self, text, timeout=15, until=PROMPT):

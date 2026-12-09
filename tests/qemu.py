@@ -628,6 +628,22 @@ def bundle(name, initrd=None, kernel=None):
     return out.getvalue()
 
 
+def signed(data, key):
+    """The same bundle with its checksums signed, as scripts/make-bundle.sh does."""
+    with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+        sums = tar.extractfile('SHA256SUMS').read()
+    path = WORK + '/SHA256SUMS'
+    with open(path, 'wb') as f:
+        f.write(sums)
+    signature = subprocess.run(['openssl', 'pkeyutl', '-sign', '-rawin', '-inkey', key, '-in', path], check=True, capture_output=True).stdout
+    out = io.BytesIO(data)
+    with tarfile.open(fileobj=out, mode='a') as tar:
+        info = tarfile.TarInfo('SHA256SUMS.sig')
+        info.size = len(signature)
+        tar.addfile(info, io.BytesIO(signature))
+    return out.getvalue()
+
+
 def modified_initrd(files):
     directory = tempfile.mkdtemp(dir=WORK)
     with open(initrd_with(directory, files), 'rb') as f:
@@ -636,9 +652,9 @@ def modified_initrd(files):
 
 def booted(vm, timeout=240):
     """Wait for the console shell of an installed system (its menu boots by itself)."""
-    out = vm.term.read(timeout, until=r'\[sshd\] listening', idle=3.0)
+    out = vm.term.read(timeout, until=r'Perintah yang sering', idle=3.0)
     vm.log += ANSI.sub('', out)
-    return '[sshd] listening' in vm.log
+    return 'Perintah yang sering' in ANSI.sub('', out)
 
 
 def install():
@@ -720,6 +736,18 @@ def install():
         if 'default slot : b' not in out:
             return
         check('data survived the update', ssh('cat /data/f').stdout == 'data-penting\n')
+
+        # An image that carries a key takes only updates signed with it.
+        sign_key = WORK + '/update.key'
+        subprocess.run(['openssl', 'genpkey', '-algorithm', 'ed25519', '-out', sign_key], check=True)
+        public = subprocess.run(['openssl', 'pkey', '-in', sign_key, '-pubout', '-outform', 'DER'], check=True, capture_output=True).stdout[-32:]
+        ssh('mkdir -p /usr/lib/moorust')
+        ssh('cat > /usr/lib/moorust/update.pub', public)
+        r = ssh('moorust update -', bundle('x'))
+        check('an unsigned bundle is refused', r.returncode != 0 and 'not signed' in r.stderr, r.stderr)
+        r = ssh('moorust update -', signed(bundle('x'), sign_key))
+        check('a signed bundle is accepted', r.returncode == 0 and 'new version is in slot' in r.stdout, r.stdout + r.stderr)
+        ssh('rm /usr/lib/moorust/update.pub')
 
         damaged = bytearray(bundle('x'))
         damaged[len(damaged) // 2] ^= 1

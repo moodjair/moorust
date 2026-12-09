@@ -9,7 +9,9 @@ import http.server
 import os
 import shutil
 import struct
+import subprocess
 import tempfile
+import wave
 import threading
 import time
 import zlib
@@ -76,8 +78,8 @@ def count(shot, rgb):
     return sum(pixels[i:i + 3] == wanted for i in range(0, len(pixels), 3))
 
 
-def machine(initrd, console):
-    return VM(nics=[], boot=[
+def machine(initrd, console, extra=()):
+    return VM(nics=[], extra=list(extra), boot=[
         '-kernel', KERNEL, '-initrd', initrd, '-m', '3G', '-smp', '4', '-append', console + ' panic=10',
         '-vga', 'std', '-display', 'none', '-monitor', 'unix:%s,server,nowait' % SOCKET,
         '-netdev', 'user,id=n', '-device', 'virtio-net-pci,netdev=n'])
@@ -117,7 +119,15 @@ def desktop():
     threading.Thread(target=server.serve_forever, daemon=True).start()
     host = 'http://10.0.2.2:%d' % server.server_port
 
-    vm = machine(initrd, 'console=tty0 console=ttyS0')
+    # A USB stick, and a sound card that records what it is given into a file.
+    stick, heard = WORK + '/stick.img', WORK + '/heard.wav'
+    with open(stick, 'wb') as f:
+        f.truncate(64 << 20)
+    subprocess.run([shutil.which('mkfs.vfat') or '/usr/sbin/mkfs.vfat', stick], check=True, capture_output=True)
+    vm = machine(initrd, 'console=tty0 console=ttyS0', [
+        '-device', 'qemu-xhci', '-drive', 'file=%s,if=none,id=stick,format=raw' % stick,
+        '-device', 'usb-storage,drive=stick,removable=on',
+        '-audiodev', 'wav,id=snd,path=' + heard, '-device', 'intel-hda', '-device', 'hda-output,audiodev=snd'])
     try:
         vm.term.read(90, until=r'# ', idle=6)
         vm.send('\r')
@@ -147,6 +157,11 @@ def desktop():
         check('password files stay private', out.split()[:1] == ['0'], out)
 
         home = '/data/home/budi'
+        expect(vm, 'USB stick is mounted', 'grep -c " /media/sda " /proc/mounts', '1')
+        type_text('echo isi > /media/sda/catatan\n')
+        expect(vm, 'the user can write to the stick', 'cat /media/sda/catatan', 'isi')
+        type_text('sound volume > /tmp/volume\nsound test\n', 4)
+        expect(vm, 'sound: volume set at login', 'cat /tmp/volume', '70%')
         type_text('echo satu > a.txt\necho dua > b.txt\n')
         type_text('desk files &\n', 4)  # window 1
         type_text('a', 1)
@@ -163,6 +178,9 @@ def desktop():
         key('ctrl-c', 'ctrl-v', wait=2)
         expect(vm, 'files: copy and paste', 'ls ' + home, 'c (2).txt')
         screen('files')
+        click(92 + 120, 88 + 270, 4)       # the eject mark beside the stick
+        out = vm.run('grep -c " /media/sda " /proc/mounts')
+        check('files: eject unmounts the stick', out.split()[:1] == ['0'], out)
         key('alt-f4')
 
         type_text('desk view /usr/share/test/red.png &\n', 4)  # window 2
@@ -171,7 +189,7 @@ def desktop():
         key('alt-f4')
 
         type_text('desk settings &\n', 4)  # window 3, its content at (156, 144)
-        click(220, 293)                    # Users
+        click(220, 325)                    # Users
         click(556, 252, 0.5)
         type_text('siti')
         click(556, 282, 0.5)
@@ -185,6 +203,30 @@ def desktop():
 
         type_text('desk store &\n', 4)  # window 4
         screen('store')
+        key('alt-f4')
+
+        key('print', wait=4)
+        expect(vm, 'screenshot is saved', 'ls %s/Pictures' % home, 'screenshot-')
+        key('meta_l-l', wait=2)
+        screen('locked')
+        type_text('touch /tmp/while-locked\n', 4)  # a wrong password, to the lock
+        out = vm.run('test -e /tmp/while-locked && echo ada || echo tidak')
+        check('lock: nothing reaches the applications', 'tidak' in out, out)
+        type_text('rahasia123\n', 4)
+        type_text('touch /tmp/unlocked\n')
+        expect(vm, 'lock: the password opens it', 'ls /tmp', 'unlocked')
+
+        type_text('echo mode=1024x768 > .desk.conf\n', 8)
+        check('resolution changes', screen('small')[0] == 1024)
+        type_text('rm .desk.conf\n', 8)
+        check('and changes back', screen('large')[0] == 1280)
+
+        for name in ('tasks', 'network'):
+            type_text('desk %s &\n' % name, 5)
+            screen(name)
+            key('alt-f4')
+        type_text('desk settings Sound &\n', 5)
+        screen('sound')
         key('alt-f4')
 
         if os.path.exists(BUNDLE):
@@ -206,11 +248,18 @@ def desktop():
         out = vm.run('ps | grep -c "[d]esk term"')
         check('logging out closes the applications', out.split()[:1] == ['0'], out)
         screen('logout')
+        out = vm.run('moorust backup /data/b.tar.gz; rm %s/c.txt; moorust restore /data/b.tar.gz; ls %s' % (home, home), 60)
+        check('backup and restore bring a file back', 'c.txt' in out.split('restored')[-1], out)
         out = vm.run('cat /tmp/desk.log')
         check('the desktop reported no errors', 'rror' not in out and 'panic' not in out, out)
+        vm.poweroff()
     finally:
         vm.kill()
         server.shutdown()
+    with wave.open(heard) as w:
+        data = w.readframes(w.getnframes())
+    loud = max((abs(int.from_bytes(data[i:i + 2], 'little', signed=True)) for i in range(0, len(data), 2)), default=0)
+    check('sound reaches the card', loud > 1000, 'loudest sample %d' % loud)
 
 
 def autostart():

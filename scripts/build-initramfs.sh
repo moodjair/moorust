@@ -104,6 +104,8 @@ ln -sf moorust "$ROOTFS_DIR/bin/curl"
 ln -sf sshd "$ROOTFS_DIR/bin/ssh-keygen"
 ln -sf sshd "$ROOTFS_DIR/bin/passwd"
 ln -sf sshd "$ROOTFS_DIR/bin/login"
+ln -sf sshd "$ROOTFS_DIR/bin/adduser"
+ln -sf sshd "$ROOTFS_DIR/bin/deluser"
 
 # Optional extra tools: EXTRA_BIN=dir copies static x86_64 binaries into /bin
 if [ -n "${EXTRA_BIN:-}" ]; then

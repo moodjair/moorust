@@ -2707,7 +2707,7 @@ impl Shell {
                         }
                         out.push_str(&shown);
                     }
-                    '$' => out.push('#'),
+                    '$' => out.push(if unsafe { libc::geteuid() } == 0 { '#' } else { '$' }),
                     'n' => out.push('\n'),
                     't' | 'T' | 'A' | '@' => {
                         let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);

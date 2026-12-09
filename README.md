@@ -334,3 +334,6 @@ Jam disetel otomatis oleh SNTP (`ntp status`, `ntp sync`). Manual: `date -s '202
 ## Gambar di konsol
 `fbview GAMBAR.png|GAMBAR.jpg` menampilkan gambar di layar konsol (framebuffer, diskalakan agar muat); tombol apa saja untuk keluar. Di `mc`, F3 pada file PNG/JPEG memakai penampil yang sama. Hanya di konsol fisik/VGA, tidak lewat SSH.
 `curl` juga bisa `-w '%{http_code}'`, `-v`, `-D`, `-T`, `-m`, `--retry`, `-b`, `-e` (lihat `curl -h`).
+
+## Multi-user
+`adduser NAME` (root) membuat akun di `/etc/passwd` (uid mulai 1000, home `/data/home/NAME` mode 0700, permanen bila ada disk MOOPERSIST), `passwd NAME` mengisi kata sandinya (`/etc/ssh/password.NAME`; hanya root yang boleh), `deluser [--remove-home] NAME` menghapus. Dengan lebih dari satu akun, `login` di konsol menanyakan nama; akun non-root selalu wajib kata sandi. SSH menerima `user@host` dengan kata sandi atau `~/.ssh/authorized_keys` milik user, dan shell berjalan dengan uid/gid user itu. Prompt `$` untuk non-root. Belum ada `su`/`sudo` dan belum ada ganti kata sandi sendiri oleh non-root.

@@ -1,4 +1,5 @@
 mod password;
+mod users;
 mod ssh_config;
 mod ssh_client;
 
@@ -25,14 +26,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 const HOST_KEY_PATH: &str = "/etc/ssh/ssh_host_ed25519_key";
-const AUTHORIZED_KEYS: [&str; 2] = ["/etc/ssh/authorized_keys", "/root/.ssh/authorized_keys"];
-
-fn load_authorized_keys() -> Vec<PublicKey> {
-    let contents: String = AUTHORIZED_KEYS
-        .iter()
-        .filter_map(|p| fs::read_to_string(p).ok())
-        .map(|s| s + "\n")
-        .collect();
+fn load_authorized_keys(user: &users::User) -> Vec<PublicKey> {
+    let contents: String = users::authorized_keys(user).into_iter().map(|s| s + "\n").collect();
     contents
         .lines()
         .map(str::trim)
@@ -41,10 +36,10 @@ fn load_authorized_keys() -> Vec<PublicKey> {
         .collect()
 }
 
-fn is_key_authorized(candidate: &PublicKey) -> bool {
-    load_authorized_keys()
+fn is_key_authorized(user: &str, candidate: &PublicKey) -> bool {
+    users::lookup(user).is_some_and(|u| load_authorized_keys(&u)
         .iter()
-        .any(|k| k.key_data() == candidate.key_data())
+        .any(|k| k.key_data() == candidate.key_data()))
 }
 
 fn load_or_generate_host_key() -> PrivateKey {
@@ -83,6 +78,7 @@ impl russh::server::Server for SshServer {
             inputs: HashMap::new(),
             pty_sessions: HashMap::new(),
             pty_size: (80, 24),
+            user: "root".into(),
         }
     }
 }
@@ -92,6 +88,8 @@ struct SshHandler {
     inputs: HashMap<ChannelId, mpsc::UnboundedSender<Vec<u8>>>,
     pty_sessions: HashMap<ChannelId, PtySession>,
     pty_size: (u16, u16),
+    /// Who logged in; the shell runs as them.
+    user: String,
 }
 
 /// Relay a command's output to the SSH channel as it appears.
@@ -181,11 +179,21 @@ impl SshHandler {
             .map_err(|e| format!("open slave {}: {}", slave_path, e))?;
         let slave_raw = slave_file.as_raw_fd();
 
+        let account = users::lookup(&self.user).ok_or("no such account")?;
         let mut cmd = Command::new("/bin/sh");
-        let _ = fs::create_dir_all("/root");
+        let _ = fs::create_dir_all(&account.home);
+        if account.uid != 0 {
+            // SAFETY: the terminal belongs to the person who logged in.
+            let c = std::ffi::CString::new(slave_path.clone()).map_err(|e| e.to_string())?;
+            unsafe { libc::chown(c.as_ptr(), account.uid, account.gid) };
+            unsafe { cmd.pre_exec(|| { libc::setgroups(0, std::ptr::null()); Ok(()) }) };
+            cmd.uid(account.uid).gid(account.gid);
+        }
         cmd.arg("-l")
-            .current_dir("/root")
-            .env("HOME", "/root")
+            .current_dir(&account.home)
+            .env("HOME", &account.home)
+            .env("USER", &account.name)
+            .env("LOGNAME", &account.name)
             .env("TERM", "xterm-256color")
             .env("PATH", "/bin")
             .stdin(Stdio::from(rustix::io::dup(&slave_file).unwrap()))
@@ -266,7 +274,7 @@ impl russh::server::Handler for SshHandler {
         user: &str,
         offer: PublicKeyOffer<'_>,
     ) -> Result<Auth, Self::Error> {
-        if user == "root" && is_key_authorized(offer.public_key) {
+        if is_key_authorized(user, offer.public_key) {
             Ok(Auth::Accept)
         } else {
             Ok(Auth::Reject {
@@ -281,7 +289,10 @@ impl russh::server::Handler for SshHandler {
         user: &str,
         key: VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
-        let ok = user == "root" && is_key_authorized(key.public_key);
+        let ok = is_key_authorized(user, key.public_key);
+        if ok {
+            self.user = user.to_string();
+        }
         Ok(self.decide("publickey", user, ok))
     }
 
@@ -290,7 +301,10 @@ impl russh::server::Handler for SshHandler {
         user: &str,
         password: &str,
     ) -> Result<Auth, Self::Error> {
-        let ok = user == "root" && password::verify(password).await;
+        let ok = password::verify(user, password).await;
+        if ok {
+            self.user = user.to_string();
+        }
         Ok(self.decide("password", user, ok))
     }
 
@@ -368,15 +382,24 @@ impl russh::server::Handler for SshHandler {
         let cmd_str = String::from_utf8_lossy(data).into_owned();
         session.channel_success(channel)?;
         let handle = session.handle();
-        let spawned = tokio::process::Command::new("/bin/sh")
+        let account = users::lookup(&self.user).unwrap_or(users::User { name: "root".into(), uid: 0, gid: 0, home: "/root".into() });
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command
             .args(["-c", &cmd_str])
             .env("PATH", "/bin:/data/bin")
-            .env("HOME", "/root")
-            .current_dir("/root")
+            .env("HOME", &account.home)
+            .env("USER", &account.name)
+            .env("LOGNAME", &account.name)
+            .current_dir(&account.home)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn();
+            .stderr(Stdio::piped());
+        if account.uid != 0 {
+            // SAFETY: setgroups only drops privileges before exec.
+            unsafe { command.pre_exec(|| { libc::setgroups(0, std::ptr::null()); Ok(()) }) };
+            command.uid(account.uid).gid(account.gid);
+        }
+        let spawned = command.spawn();
         let mut child = match spawned {
             Ok(child) => child,
             Err(e) => {
@@ -456,6 +479,8 @@ async fn main() {
         "ssh-keygen" => std::process::exit(ssh_client::run_ssh_keygen(&args)),
         "passwd" => std::process::exit(password::run_passwd(&args)),
         "login" => std::process::exit(password::run_login()),
+        "adduser" => std::process::exit(users::run_adduser(&args)),
+        "deluser" => std::process::exit(users::run_deluser(&args)),
         _ => {}
     }
 
@@ -468,7 +493,7 @@ async fn main() {
         ..Default::default()
     });
 
-    let key_count = load_authorized_keys().len();
+    let key_count = users::lookup("root").map_or(0, |u| load_authorized_keys(&u).len());
     // To the log, not the screen: the console may already show a prompt.
     if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open("/var/log/sshd.log") {
         use std::io::Write;

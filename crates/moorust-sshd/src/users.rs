@@ -1,0 +1,162 @@
+//! Accounts: `/etc/passwd` lists them, each with a home directory and its own password.
+//! Only `root` exists until `adduser` makes another.
+
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::{chown, PermissionsExt};
+
+const PASSWD: &str = "/etc/passwd";
+const HOMES: &str = "/data/home";
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct User {
+    pub name: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub home: String,
+}
+
+fn parse(text: &str) -> Vec<User> {
+    let mut users: Vec<User> = text
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split(':').collect();
+            Some(User { name: f.first()?.to_string(), uid: f.get(2)?.parse().ok()?, gid: f.get(3)?.parse().ok()?, home: f.get(5)?.to_string() })
+        })
+        .filter(|u| !u.name.is_empty())
+        .collect();
+    if !users.iter().any(|u| u.name == "root") {
+        users.insert(0, User { name: "root".into(), uid: 0, gid: 0, home: "/root".into() });
+    }
+    users
+}
+
+pub fn all() -> Vec<User> {
+    parse(&fs::read_to_string(PASSWD).unwrap_or_default())
+}
+
+pub fn lookup(name: &str) -> Option<User> {
+    all().into_iter().find(|u| u.name == name)
+}
+
+pub fn valid_name(n: &str) -> bool {
+    !n.is_empty()
+        && n.len() <= 32
+        && n.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+        && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+
+pub fn password_path(name: &str) -> String {
+    if name == "root" {
+        "/etc/ssh/password".into()
+    } else {
+        format!("/etc/ssh/password.{}", name)
+    }
+}
+
+pub fn authorized_keys(u: &User) -> Vec<String> {
+    let mut paths = vec![format!("{}/.ssh/authorized_keys", u.home)];
+    if u.uid == 0 {
+        paths.push("/etc/ssh/authorized_keys".into());
+    }
+    paths.iter().filter_map(|p| fs::read_to_string(p).ok()).collect()
+}
+
+fn next_uid(users: &[User]) -> u32 {
+    users.iter().map(|u| u.uid).filter(|&u| u >= 1000 && u < 65000).max().map_or(1000, |m| m + 1)
+}
+
+pub fn add(name: &str) -> Result<User, String> {
+    if !valid_name(name) {
+        return Err("a name is lower-case letters, digits, _ and -, starting with a letter".into());
+    }
+    let mut users = all();
+    if users.iter().any(|u| u.name == name) {
+        return Err(format!("{} already exists", name));
+    }
+    let uid = next_uid(&users);
+    let user = User { name: name.into(), uid, gid: uid, home: format!("{}/{}", HOMES, name) };
+    users.retain(|u| u.name != "root");
+    let mut text = String::from("root:x:0:0:root:/root:/bin/sh\n");
+    for u in &users {
+        text += &format!("{}:x:{}:{}:{}:{}:/bin/sh\n", u.name, u.uid, u.gid, u.name, u.home);
+    }
+    text += &format!("{}:x:{}:{}:{}:{}:/bin/sh\n", user.name, uid, uid, name, user.home);
+    fs::create_dir_all(&user.home).map_err(|e| format!("{}: {}", user.home, e))?;
+    chown(&user.home, Some(uid), Some(uid)).map_err(|e| e.to_string())?;
+    fs::set_permissions(&user.home, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+    let mut f = fs::File::create(PASSWD).map_err(|e| format!("{}: {}", PASSWD, e))?;
+    f.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(user)
+}
+
+pub fn remove(name: &str, purge: bool) -> Result<(), String> {
+    if name == "root" {
+        return Err("root cannot be removed".into());
+    }
+    let users = all();
+    let Some(gone) = users.iter().find(|u| u.name == name) else {
+        return Err(format!("{} does not exist", name));
+    };
+    let text: String = users
+        .iter()
+        .filter(|u| u.name != name && u.name != "root")
+        .map(|u| format!("{}:x:{}:{}:{}:{}:/bin/sh\n", u.name, u.uid, u.gid, u.name, u.home))
+        .collect();
+    fs::write(PASSWD, format!("root:x:0:0:root:/root:/bin/sh\n{}", text)).map_err(|e| e.to_string())?;
+    let _ = fs::remove_file(password_path(name));
+    if purge && gone.home.starts_with(HOMES) {
+        let _ = fs::remove_dir_all(&gone.home);
+    }
+    Ok(())
+}
+
+pub fn run_adduser(args: &[String]) -> i32 {
+    let [name] = args else {
+        eprintln!("usage: adduser NAME   (then set its password with: passwd NAME)");
+        return 1;
+    };
+    match add(name) {
+        Ok(u) => {
+            println!("adduser: {} created (uid {}, home {}); set a password with: passwd {}", u.name, u.uid, u.home, u.name);
+            0
+        }
+        Err(e) => {
+            eprintln!("adduser: {}", e);
+            1
+        }
+    }
+}
+
+pub fn run_deluser(args: &[String]) -> i32 {
+    let (purge, names): (Vec<&String>, Vec<&String>) = args.iter().partition(|a| *a == "--remove-home");
+    let [name] = names[..] else {
+        eprintln!("usage: deluser [--remove-home] NAME");
+        return 1;
+    };
+    match remove(name, !purge.is_empty()) {
+        Ok(()) => {
+            println!("deluser: {} removed", name);
+            0
+        }
+        Err(e) => {
+            eprintln!("deluser: {}", e);
+            1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parsing_and_names() {
+        let u = parse("budi:x:1001:1001:budi:/data/home/budi:/bin/sh\n");
+        assert_eq!(u.len(), 2);
+        assert_eq!(u[0].name, "root");
+        assert_eq!(u[1].home, "/data/home/budi");
+        assert_eq!(next_uid(&u), 1002);
+        assert!(valid_name("budi-2") && !valid_name("Budi") && !valid_name("../x") && !valid_name(""));
+    }
+}

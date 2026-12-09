@@ -14,7 +14,7 @@ const W: i32 = 660;
 const H: i32 = 480;
 const SIDE: i32 = 130;
 const LEFT: i32 = SIDE + 16;
-const PAGES: [&str; 7] = ["About", "Time", "Screen", "Network", "Users", "Update", "Power"];
+const PAGES: [&str; 8] = ["About", "Time", "Screen", "Network", "Users", "Update", "Backup", "Power"];
 /// For everybody; each user's own choice is in `~/.desk.conf`.
 pub const CONFIG: &str = "/etc/desk.conf";
 pub const BACKGROUNDS: [(&str, u32); 5] = [("Blue", 0x1d2b3a), ("Green", 0x1c3326), ("Purple", 0x2c2140), ("Red", 0x3a1d22), ("Grey", 0x2a2c30)];
@@ -29,7 +29,8 @@ const NEW_PASS: usize = 5;
 const CHANGE: usize = 6;
 const CHANGE_AGAIN: usize = 7;
 const SOURCE: usize = 8;
-const FIELDS: usize = 9;
+const FILE: usize = 9;
+const FIELDS: usize = 10;
 
 /// Change one `key=value` of the user's settings, keeping the others.
 pub fn save_setting(key: &str, value: &str) -> Result<(), String> {
@@ -56,6 +57,8 @@ enum Do {
     DeleteUser,
     ChangePassword,
     Update,
+    Backup,
+    Restore,
     Power(&'static str),
 }
 
@@ -145,6 +148,15 @@ impl Settings {
                 output("/bin/ip", &["-br", "addr"]).lines().map(String::from).collect()
             }
             "Update" => output("/bin/moorust", &["status"]).lines().map(String::from).collect(),
+            "Backup" => {
+                if self.fields[FILE].is_empty() {
+                    // A plugged in stick is the natural place.
+                    let mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
+                    let place = mounts.lines().filter_map(|l| l.split_whitespace().nth(1)).find(|p| p.starts_with("/media/")).unwrap_or("/data");
+                    self.fields[FILE] = format!("{}/moorust-backup.tar.gz", place);
+                }
+                Vec::new()
+            }
             _ => Vec::new(),
         };
     }
@@ -233,6 +245,13 @@ impl Settings {
                 text(&mut out, 228, "If the new version does not start,".into());
                 text(&mut out, 246, "the old one comes back by itself.".into());
             }
+            "Backup" => {
+                text(&mut out, 16, "Accounts, settings and personal files, in one file.".into());
+                text(&mut out, 34, "Best kept on a stick or another computer.".into());
+                out.push((Rect { x: LEFT, y: 66, w: W - LEFT - 16, h: 24 }, Widget::Field(FILE, false)));
+                button(&mut out, LEFT, 100, 150, "Back up", Do::Backup, ui::ACCENT);
+                button(&mut out, LEFT + 160, 100, 150, "Restore", Do::Restore, colour(self.armed.as_deref() == Some("restore")));
+            }
             _ => {
                 text(&mut out, 16, "Press a button twice to confirm.".into());
                 for (i, (label, what)) in [("Restart", "restart"), ("Shut down", "off")].into_iter().enumerate() {
@@ -257,9 +276,25 @@ impl Settings {
         self.message = said;
     }
 
+    /// `moorust WHAT FIELD` in a terminal: to watch it, and to type the password there.
+    fn in_terminal(&mut self, what: &str, field: usize) {
+        let value = self.fields[field].trim().to_string();
+        if value.is_empty() {
+            self.message = "give the file first".into();
+            return;
+        }
+        let quoted = format!("'{}'", value.replace('\'', "'\\''"));
+        let sudo = if admin::am_root() { "" } else { "sudo " };
+        let after = if what == "update" { " --reboot" } else { "" };
+        let command = format!("{}moorust {} {}{}; echo; echo Press Enter to close; read answer", sudo, what, quoted, after);
+        if let Err(e) = ipc::open(&["term", &command]) {
+            self.message = e;
+        }
+    }
+
     fn act(&mut self, what: Do) {
         let mine = self.fields[MINE].clone();
-        if !matches!(what, Do::DeleteUser | Do::Power(_)) {
+        if !matches!(what, Do::DeleteUser | Do::Power(_) | Do::Restore) {
             self.armed = None;
         }
         match what {
@@ -358,20 +393,17 @@ impl Settings {
                 }
                 self.report(r, "password changed");
             }
-            Do::Update => {
-                let source = self.fields[SOURCE].trim().to_string();
-                if source.is_empty() {
-                    self.message = "give the bundle first".into();
+            Do::Backup => self.in_terminal("backup", FILE),
+            Do::Restore => {
+                if self.armed.as_deref() != Some("restore") {
+                    self.armed = Some("restore".into());
+                    self.message = "press again: files of the same name are replaced".into();
                     return;
                 }
-                // In a terminal, to watch it and to type the password there.
-                let quoted = format!("'{}'", source.replace('\'', "'\\''"));
-                let sudo = if admin::am_root() { "" } else { "sudo " };
-                let command = format!("{}moorust update {} --reboot; echo; echo Press Enter to close; read answer", sudo, quoted);
-                if let Err(e) = ipc::open(&["term", &command]) {
-                    self.message = e;
-                }
+                self.armed = None;
+                self.in_terminal("restore", FILE);
             }
+            Do::Update => self.in_terminal("update", SOURCE),
             Do::Power(how) => {
                 if self.armed.as_deref() != Some(how) {
                     self.armed = Some(how.into());

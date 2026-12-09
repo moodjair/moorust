@@ -1,5 +1,6 @@
 //! `moorust`: install the system to a disk, and update it with a way back.
 
+mod backup;
 mod disk;
 mod gpt;
 mod curl;
@@ -15,6 +16,8 @@ const USAGE: &str = "usage:
   moorust update BUNDLE|URL|- [--reboot] install a signed new version in the unused slot
   moorust usb-data [DISK] [--yes]        live USB: use the free space for persistent data
   moorust pkg list|install|remove|info  extra programs (rg, fd, bat, ...)
+  moorust backup FILE.tar.gz             save accounts, settings and personal files
+  moorust restore FILE.tar.gz            put them back
   moorust status
   moorust rollback                       boot the other slot from now on";
 
@@ -35,6 +38,8 @@ fn main() {
     let rest = args.get(1..).unwrap_or(&[]);
     let result = match args.first().map(String::as_str) {
         Some("install") => install::run(rest),
+        Some("backup") => backup::backup(rest),
+        Some("restore") => backup::restore(rest),
         Some("update") => slots::update(rest),
         Some("pkg") => pkg::run(rest),
         Some("curl") => curl::run(rest),

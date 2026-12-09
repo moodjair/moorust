@@ -9,6 +9,9 @@ BIN_DIR="$ROOT_DIR/target/$TARGET/release"
 # For real hardware: MODULES_DIR=build/lts/modules OUTPUT=build/lts/initramfs.cpio.gz
 OUTPUT="${OUTPUT:-$BUILD_DIR/initramfs.cpio.gz}"
 MODULES_DIR="${MODULES_DIR:-$BUILD_DIR/modules}"
+# EDITION=cli (default) is the text-only system; EDITION=gui adds the desktop.
+EDITION="${EDITION:-cli}"
+case "$EDITION" in cli | gui) ;; *) echo "EDITION must be cli or gui" >&2; exit 1 ;; esac
 
 if ! command -v cargo >/dev/null 2>&1; then
     if [ -f "$HOME/.cargo/env" ]; then
@@ -38,8 +41,10 @@ cp "$BIN_DIR/init" "$ROOTFS_DIR/init"
 cp "$BIN_DIR/sh" "$ROOTFS_DIR/bin/sh"
 cp "$BIN_DIR/netctl" "$ROOTFS_DIR/bin/netctl"
 cp "$BIN_DIR/sshd" "$ROOTFS_DIR/bin/sshd"
-cp "$BIN_DIR/desk" "$ROOTFS_DIR/bin/desk"
-chmod 0755 "$ROOTFS_DIR/bin/desk"
+if [ "$EDITION" = gui ]; then
+    cp "$BIN_DIR/desk" "$ROOTFS_DIR/bin/desk"
+    chmod 0755 "$ROOTFS_DIR/bin/desk"
+fi
 cp "$BIN_DIR/svc" "$ROOTFS_DIR/bin/svc"
 cp "$BIN_DIR/box" "$ROOTFS_DIR/bin/box"
 cp "$BIN_DIR/moorust" "$ROOTFS_DIR/bin/moorust"

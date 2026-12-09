@@ -350,3 +350,11 @@ Ketik `desk` di konsol. Compositor Wayland sendiri (`crates/moorust-desk`, Rust,
 Menu "Web browser" di `desk` (atau `desk browser [URL]`). Tab (Ctrl+T, Ctrl+W, Ctrl+Tab), `<` `>` `R`, address bar (klik atau Ctrl+L; Ctrl+V menempel), Ctrl+R muat ulang; kata biasa dicari di DuckDuckGo. Cookie dan data situs disimpan di `/data/browser-profile` saat browser ditutup.
 Servo butuh glibc dan Mesa, jadi **tidak** ada di ISO. Bundle terpisah: `./scripts/build-browser.sh` (Docker) menghasilkan `build/moorust-browser.tar.gz` (~150 MB; terpasang ~430 MB). Pasang: buka menu "Web browser" lalu isi alamat/berkas bundle, atau `desk browser install URL|BERKAS`. Tanpa disk MOOPERSIST pemasangan ada di RAM dan hilang saat reboot.
 Batasan: render CPU (halaman bisa butuh belasan detik di VM), belum ada unduhan atau bookmark.
+
+## Dua edisi ISO
+| Edisi | Perintah | Hasil (`build/`) |
+|---|---|---|
+| MooRust CLI (teks saja) | `KERNEL_FLAVOR=lts ./scripts/make-iso.sh` | `moorust-cli-VERSI.iso` |
+| MooRust (dengan desktop `desk`) | `EDITION=gui KERNEL_FLAVOR=lts ./scripts/make-iso.sh` | `moorust-VERSI.iso` |
+
+Tanpa `KERNEL_FLAVOR=lts` hasilnya ISO untuk VM (`-vm.iso`).

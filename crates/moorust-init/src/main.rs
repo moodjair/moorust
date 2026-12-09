@@ -107,7 +107,12 @@ fn print_banner() {
 
     println!();
     println!("================================================");
-    println!("  MooRust CLI v{} (Pure Rust Userspace)", include_str!("../../../VERSION").trim());
+    let desktop = std::path::Path::new("/bin/desk").exists();
+    let name = if desktop { "MooRust" } else { "MooRust CLI" };
+    println!("  {} v{} (Pure Rust Userspace)", name, include_str!("../../../VERSION").trim());
+    if desktop {
+        println!("  Desktop: type 'desk' to start it");
+    }
     println!("  Kernel : Linux {} ({})", release, machine);
     println!("  Apps   : sh, nano, mc, top, ifconfig, ip, ssh");
     println!("================================================");

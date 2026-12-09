@@ -2,7 +2,10 @@
 # Build a hybrid ISO that boots on BIOS and UEFI, from CD or written to a USB stick.
 # Needs: grub-mkrescue (grub-pc-bin, grub-efi-amd64-bin), xorriso, mtools.
 #
-# For real hardware:
+# Two editions: EDITION=cli (default) builds "MooRust CLI", EDITION=gui builds "MooRust"
+# with the desktop.
+#
+# For real hardware (add EDITION=gui to the second command for the desktop):
 #   KERNEL_FLAVOR=lts ./scripts/fetch-kernel.sh
 #   KERNEL_FLAVOR=lts ./scripts/make-iso.sh
 #   sudo dd if=build/moorust-cli-$(cat VERSION).iso of=/dev/sdX bs=4M oflag=sync   # ERASES /dev/sdX
@@ -17,7 +20,13 @@ case "$FLAVOR" in
 esac
 VERSION="$(cat "$ROOT_DIR/VERSION")"
 # moorust-cli-VERSION.iso is for real hardware (lts kernel); -vm is for QEMU and other virtual machines.
-case "$FLAVOR" in lts) NAME="moorust-cli-$VERSION" ;; *) NAME="moorust-cli-$VERSION-vm" ;; esac
+EDITION="${EDITION:-cli}"
+case "$EDITION" in
+    cli) BASE=moorust-cli TITLE="MooRust CLI" INITRD="initramfs.cpio.gz" ;;
+    gui) BASE=moorust TITLE="MooRust" INITRD="initramfs-gui.cpio.gz" ;;
+    *) echo "EDITION must be cli or gui" >&2; exit 1 ;;
+esac
+case "$FLAVOR" in lts) NAME="$BASE-$VERSION" ;; *) NAME="$BASE-$VERSION-vm" ;; esac
 ISO="${ISO:-$ROOT_DIR/build/$NAME.iso}"
 
 [ -f "$SRC/bzImage" ] || { echo "Run KERNEL_FLAVOR=$FLAVOR ./scripts/fetch-kernel.sh first" >&2; exit 1; }
@@ -25,12 +34,13 @@ for tool in grub-mkrescue xorriso mformat; do
     command -v "$tool" >/dev/null 2>&1 || { echo "Missing tool: $tool" >&2; exit 1; }
 done
 
-MODULES_DIR="$SRC/modules" OUTPUT="$SRC/initramfs.cpio.gz" "$ROOT_DIR/scripts/build-initramfs.sh"
+EDITION="$EDITION" MODULES_DIR="$SRC/modules" OUTPUT="$SRC/$INITRD" "$ROOT_DIR/scripts/build-initramfs.sh"
 
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 mkdir -p "$STAGE/boot/grub"
-cp "$SRC/bzImage" "$SRC/initramfs.cpio.gz" "$STAGE/boot/"
+cp "$SRC/bzImage" "$STAGE/boot/"
+cp "$SRC/$INITRD" "$STAGE/boot/initramfs.cpio.gz"
 
 # The last console= is the one that gets the shell.
 cat > "$STAGE/boot/grub/grub.cfg" <<CFG
@@ -44,15 +54,15 @@ if serial --unit=0 --speed=115200; then
     terminal_output console serial
 fi
 
-menuentry "MooRust CLI $VERSION (screen and keyboard)" {
+menuentry "$TITLE $VERSION (screen and keyboard)" {
     linux /boot/bzImage console=ttyS0,115200 console=tty0 moorust.wait=5
     initrd /boot/initramfs.cpio.gz
 }
-menuentry "MooRust CLI $VERSION (serial console, 115200)" {
+menuentry "$TITLE $VERSION (serial console, 115200)" {
     linux /boot/bzImage console=tty0 console=ttyS0,115200 moorust.wait=5
     initrd /boot/initramfs.cpio.gz
 }
-menuentry "MooRust CLI $VERSION (ignore the persistent disk)" {
+menuentry "$TITLE $VERSION (ignore the persistent disk)" {
     linux /boot/bzImage console=ttyS0,115200 console=tty0 moorust.nopersist
     initrd /boot/initramfs.cpio.gz
 }

@@ -32,7 +32,7 @@ Core commands (`ls`, `cp`, `find`, `grep`, `sed`, `sort`, `ps`, `kill`, `mount`,
 python3 tests/qemu.py basic  # one QEMU group only
 ```
 
-GitHub Actions runs the same script on every push (`.github/workflows/ci.yml`).
+GitHub Actions can run the same script on demand (Actions tab → CI → Run workflow); it does not run on push.
 
 ---
 

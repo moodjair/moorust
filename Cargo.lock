@@ -1230,6 +1230,7 @@ version = "0.1.0"
 dependencies = [
  "futures",
  "libc",
+ "moorust-fetch",
  "rtnetlink",
  "socket2",
  "tokio",

@@ -241,7 +241,7 @@ Not implemented yet: `.nanorc` and custom syntax rules, mouse support, ProxyJump
 ## Networking
 
 Linux-style tools, all provided by `/bin/netctl` (`netctl help` lists everything):
-`ifconfig`, `ip`, `route`, `arp`, `netstat`, `ss`, `hostname`, `ifup`, `ifdown`, `dhclient`, `ping`, `traceroute`, `nslookup`, `wget`, `telnet`, `nc` (connect, `-l` listen, `-u` UDP, `-z` port scan with ranges, `-k`).
+`ifconfig`, `ip`, `route`, `arp`, `netstat`, `ss`, `hostname`, `ifup`, `ifdown`, `dhclient`, `ping`, `traceroute`, `nslookup`, `wget` (HTTP and HTTPS, redirects; `--no-check-certificate`), `telnet`, `nc` (connect, `-l` listen, `-u` UDP, `-z` port scan with ranges, `-k`).
 
 The `ssh` client reads `~/.ssh/config` (`Host` patterns, `HostName`, `User`, `Port`, `IdentityFile`; the file `mc` SSH panels use too), and checks server keys against `~/.ssh/known_hosts`: a new host is asked about, a changed key is refused. Programs set `MOORUST_SSH_BATCH=1` (never ask) and `MOORUST_SSH_ACCEPT_NEW=1` (trust new hosts).
 

@@ -1,6 +1,10 @@
 //! The screen of a terminal: what the escape sequences of nano, mc and top do to it.
 
+use std::collections::VecDeque;
+
 use vte::{Params, Perform};
+
+const HISTORY: usize = 2000;
 
 pub const FG: u32 = 0xd8dade;
 pub const BG: u32 = 0x16181d;
@@ -57,6 +61,8 @@ pub struct Grid {
     pen: Pen,
     pub cursor: bool,
     pub app_cursor: bool,
+    /// Lines that have scrolled off the top of the normal screen.
+    pub history: VecDeque<Vec<Cell>>,
     pub title: Option<String>,
     /// Answers to questions from the program, to be written back to it.
     pub reply: Vec<u8>,
@@ -65,7 +71,7 @@ pub struct Grid {
 impl Grid {
     pub fn new(cols: usize, rows: usize) -> Grid {
         let blank = Cell { c: ' ', fg: FG, bg: BG, bold: false };
-        Grid { cols, rows, cells: vec![blank; cols * rows], other: None, x: 0, y: 0, saved: (0, 0), top: 0, bottom: rows - 1, wrap: false, pen: PLAIN, cursor: true, app_cursor: false, title: None, reply: Vec::new() }
+        Grid { cols, rows, cells: vec![blank; cols * rows], other: None, x: 0, y: 0, saved: (0, 0), top: 0, bottom: rows - 1, wrap: false, pen: PLAIN, cursor: true, app_cursor: false, history: VecDeque::new(), title: None, reply: Vec::new() }
     }
 
     fn cell(&self, c: char) -> Cell {
@@ -92,6 +98,14 @@ impl Grid {
         }
         let n = n.min(self.bottom + 1 - from) * self.cols;
         if up {
+            if from == 0 && self.other.is_none() {
+                for line in self.cells[..n].chunks(self.cols) {
+                    if self.history.len() == HISTORY {
+                        self.history.pop_front();
+                    }
+                    self.history.push_back(line.to_vec());
+                }
+            }
             self.cells[a..b].rotate_left(n);
             self.erase(b - n, b);
         } else {
@@ -110,6 +124,42 @@ impl Grid {
 
     fn goto(&mut self, x: usize, y: usize) {
         (self.x, self.y, self.wrap) = (x.min(self.cols - 1), y.min(self.rows - 1), false);
+    }
+
+    /// A new size: what is on screen stays, from the bottom of what was used.
+    pub fn resize(&mut self, cols: usize, rows: usize) {
+        let blank = Cell { c: ' ', fg: FG, bg: BG, bold: false };
+        let drop = (self.y + 1).saturating_sub(rows);
+        let fit = |old: &[Cell], was: usize, skip: usize| {
+            let mut new = vec![blank; cols * rows];
+            for (to, from) in new.chunks_mut(cols).zip(old.chunks(was).skip(skip)) {
+                let n = cols.min(was);
+                to[..n].copy_from_slice(&from[..n]);
+            }
+            new
+        };
+        if self.other.is_none() {
+            for line in self.cells.chunks(self.cols).take(drop) {
+                self.history.push_back(line.to_vec());
+            }
+        }
+        self.cells = fit(&self.cells, self.cols, drop);
+        if let Some((cells, x, y)) = &mut self.other {
+            *cells = fit(cells, self.cols, 0);
+            (*x, *y) = ((*x).min(cols - 1), (*y).min(rows - 1));
+        }
+        (self.cols, self.rows, self.top, self.bottom) = (cols, rows, 0, rows - 1);
+        self.goto(self.x, self.y - drop);
+    }
+
+    /// The cell shown at (x, y) when the view is `back` lines up in the history.
+    pub fn seen(&self, x: usize, y: usize, back: usize) -> Cell {
+        let back = back.min(self.history.len());
+        let line = self.history.len() - back + y;
+        match self.history.get(line) {
+            Some(l) => l.get(x).copied().unwrap_or(Cell { c: ' ', fg: FG, bg: BG, bold: false }),
+            None => self.cells[(line - self.history.len()) * self.cols + x],
+        }
     }
 
     fn sgr(&mut self, params: &Params) {
@@ -320,6 +370,19 @@ mod tests {
         let mut g = Grid::new(4, 2);
         feed(&mut g, "abcdef\r\ngh");
         assert_eq!((line(&g, 0), line(&g, 1)), ("ef".into(), "gh".into()));
+    }
+
+    #[test]
+    fn history_and_resizing() {
+        let mut g = Grid::new(4, 2);
+        feed(&mut g, "a\r\nb\r\nc");
+        assert_eq!(g.history.len(), 1);
+        assert_eq!((g.seen(0, 0, 1).c, g.seen(0, 1, 1).c), ('a', 'b'));
+        g.resize(6, 1);
+        assert_eq!((line(&g, 0), g.history.len()), ("c".into(), 2));
+        g.resize(6, 3);
+        feed(&mut g, "d");
+        assert_eq!(line(&g, 0), "cd");
     }
 
     #[test]

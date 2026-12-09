@@ -11,7 +11,7 @@ mod server;
 mod settings;
 mod term;
 
-use moorust_desk::{app, canvas, keys, ui};
+use moorust_desk::{app, canvas, clip, keys, ui};
 
 use std::process::Command;
 
@@ -23,7 +23,7 @@ fn run() -> Result<(), String> {
         Some("edit") => app::run(&mut editor::Editor::new(args.get(1).map(String::as_str))),
         Some("calc") => app::run(&mut calc::Calc::default()),
         Some("settings") => app::run(&mut settings::Settings::new()),
-        Some("browser") => browser::run(args.get(1).map(String::as_str)),
+        Some("browser") => browser::run(args.get(1).map(String::as_str), args.get(2).map(String::as_str)),
         Some("-h" | "--help") => {
             println!("usage: desk [COMMAND...]   start the desktop, with a terminal window per COMMAND\n       desk files|edit|calc|settings|browser [PATH or URL]  open an application on it\n       desk term [COMMAND]  open a terminal window on a running desktop\nLeave with the menu or Ctrl+Alt+Backspace.");
             Ok(())

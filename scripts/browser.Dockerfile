@@ -11,4 +11,4 @@ WORKDIR /work
 FROM ubuntu:24.04 AS runtime
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     ca-certificates libfontconfig1 libfreetype6 libstdc++6 libegl1 libegl-mesa0 libgl1 libgles2 libgl1-mesa-dri \
-    libunwind8 fonts-dejavu-core fonts-droid-fallback && rm -rf /var/lib/apt/lists/*
+    libunwind8 fontconfig fonts-dejavu-core fonts-droid-fallback && fc-cache -f && rm -rf /var/lib/apt/lists/*

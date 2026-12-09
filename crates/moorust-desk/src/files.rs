@@ -34,6 +34,8 @@ pub struct Files {
     message: String,
     hidden: bool,
     children: Vec<Child>,
+    width: i32,
+    rows: usize,
 }
 
 fn human(n: u64) -> String {
@@ -94,7 +96,7 @@ fn remove(path: &Path) -> io::Result<()> {
 impl Files {
     pub fn new(dir: Option<&str>) -> Files {
         let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
-        let mut f = Files { dir: dir.unwrap_or(&home).into(), entries: Vec::new(), chosen: 0, top: 0, clipboard: None, deleting: None, naming: None, message: String::new(), hidden: false, children: Vec::new() };
+        let mut f = Files { dir: dir.unwrap_or(&home).into(), entries: Vec::new(), chosen: 0, top: 0, clipboard: None, deleting: None, naming: None, message: String::new(), hidden: false, children: Vec::new(), width: W, rows: ROWS };
         f.reload();
         f
     }
@@ -130,7 +132,7 @@ impl Files {
     }
 
     fn follow(&mut self) {
-        self.top = self.top.clamp(self.chosen.saturating_sub(ROWS - 1), self.chosen);
+        self.top = self.top.clamp(self.chosen.saturating_sub(self.rows - 1), self.chosen);
     }
 
     fn open(&mut self) {
@@ -205,26 +207,35 @@ impl App for Files {
         (W, LIST_Y + ROWS as i32 * ROW_H + 28)
     }
 
+    fn resizable(&self) -> bool {
+        true
+    }
+
+    fn resize(&mut self, w: i32, h: i32) {
+        (self.width, self.rows) = (w.max(360), (((h - LIST_Y - 28) / ROW_H).max(2)) as usize);
+        self.follow();
+    }
+
     fn title(&self) -> String {
         "Files".into()
     }
 
     fn draw(&mut self, c: &mut Canvas) {
-        let room = ((W - 16) / glyph_w()) as usize;
+        let room = ((self.width - 16) / glyph_w()) as usize;
         c.fill(0, 0, c.w, c.h, ui::FIELD);
         c.fill(0, 0, c.w, LIST_Y, ui::BAR);
         for (r, label) in ui::row(8, 6, &TOOLS).into_iter().zip(TOOLS) {
             let armed = label == "Delete" && self.deleting.is_some();
             ui::button(c, r, label, if armed { ui::WARN } else { ui::BUTTON });
         }
-        c.fill(8, 38, W - 16, 24, ui::FIELD);
+        c.fill(8, 38, self.width - 16, 24, ui::FIELD);
         c.text(14, 42, &ui::clip(&self.dir.display().to_string(), room - 2), ui::TEXT);
         c.text(14, 66, "Name", ui::DIM);
-        c.text(W - 120, 66, "Size", ui::DIM);
-        for (row, (i, e)) in self.entries.iter().enumerate().skip(self.top).take(ROWS).enumerate() {
+        c.text(self.width - 120, 66, "Size", ui::DIM);
+        for (row, (i, e)) in self.entries.iter().enumerate().skip(self.top).take(self.rows).enumerate() {
             let y = LIST_Y + row as i32 * ROW_H;
             if i == self.chosen {
-                c.fill(0, y, W, ROW_H, ui::ACCENT);
+                c.fill(0, y, self.width, ROW_H, ui::ACCENT);
             }
             // A small folder or sheet of paper before the name.
             if e.dir {
@@ -233,12 +244,12 @@ impl App for Files {
             } else {
                 c.fill(14, y + 3, 10, 14, 0xc8ccd4);
             }
-            c.text(34, y + 2, &ui::clip(&e.name, 55), ui::TEXT);
+            c.text(34, y + 2, &ui::clip(&e.name, ((self.width - 180) / glyph_w()) as usize), ui::TEXT);
             let size = if e.dir { "folder".into() } else { human(e.size) };
-            c.text(W - 120, y + 2, &size, ui::TEXT);
+            c.text(self.width - 120, y + 2, &size, ui::TEXT);
         }
         let bottom = c.h - 24;
-        c.fill(0, bottom, W, 24, ui::BAR);
+        c.fill(0, bottom, self.width, 24, ui::BAR);
         let status = match &self.naming {
             Some(n) => format!("New folder name: {}_   (Enter, Esc)", n),
             None if self.message.is_empty() => format!("{} items   Ctrl+H shows hidden files", self.entries.len()),
@@ -291,7 +302,7 @@ impl App for Files {
             self.tool(i);
         } else if y >= LIST_Y {
             let i = self.top + ((y - LIST_Y) / ROW_H) as usize;
-            if i < self.entries.len() && y < LIST_Y + ROWS as i32 * ROW_H {
+            if i < self.entries.len() && y < LIST_Y + self.rows as i32 * ROW_H {
                 if self.deleting.is_some() && i != self.chosen {
                     self.deleting = None;
                 }
@@ -304,9 +315,9 @@ impl App for Files {
     }
 
     fn scroll(&mut self, steps: i32) {
-        let last = self.entries.len().saturating_sub(ROWS);
+        let last = self.entries.len().saturating_sub(self.rows);
         self.top = (self.top as i64 + steps as i64 * 3).clamp(0, last as i64) as usize;
-        self.chosen = self.chosen.clamp(self.top, (self.top + ROWS - 1).min(self.entries.len().saturating_sub(1)));
+        self.chosen = self.chosen.clamp(self.top, (self.top + self.rows - 1).min(self.entries.len().saturating_sub(1)));
     }
 }
 

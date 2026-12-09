@@ -27,6 +27,9 @@ const MENU_W: i32 = 220;
 const ITEM_H: i32 = 28;
 const BUTTON_W: i32 = 84;
 const TASK_W: i32 = 170;
+const MIN_W: i32 = 360;
+const MIN_H: i32 = 200;
+const GRIP: i32 = 14;
 /// Menu entries: label and the arguments `desk` is started with.
 const MENU: [(&str, &[&str]); 9] = [
     ("Web browser", &["browser"]),
@@ -47,6 +50,11 @@ struct Window {
     title: String,
     x: i32,
     y: i32,
+    minimized: bool,
+    /// Where it was before being maximized.
+    restore: Option<(i32, i32, i32, i32)>,
+    /// The application asked for one size only.
+    fixed: bool,
 }
 
 #[derive(Default)]
@@ -114,6 +122,8 @@ struct State {
     inside: Option<wl_surface::WlSurface>,
     focus: Option<wl_surface::WlSurface>,
     drag: Option<(wl_surface::WlSurface, i32, i32)>,
+    /// A window being resized by its corner: the size last asked for.
+    resize: Option<(wl_surface::WlSurface, i32, i32)>,
     /// A button went down in a window's contents: it keeps the pointer until released.
     held: bool,
     menu: bool,
@@ -124,6 +134,7 @@ struct State {
     started: Instant,
     children: Vec<Child>,
     next_place: i32,
+    last_title: Option<Instant>,
     clock: String,
     quit: bool,
 }
@@ -180,8 +191,62 @@ impl State {
     fn window_at(&self, x: i32, y: i32) -> Option<(usize, bool)> {
         self.windows.iter().enumerate().rev().find_map(|(i, w)| {
             let (ww, wh) = Self::size_of(&w.surface);
-            (ww > 0 && x >= w.x && x < w.x + ww && y >= w.y - TITLE_H && y < w.y + wh).then_some((i, y < w.y))
+            (!w.minimized && ww > 0 && x >= w.x && x < w.x + ww && y >= w.y - TITLE_H && y < w.y + wh).then_some((i, y < w.y))
         })
+    }
+
+    fn ask_size(&mut self, i: usize, w: i32, h: i32) {
+        let serial = self.serial();
+        let win = &self.windows[i];
+        win.toplevel.configure(w, h, Vec::new());
+        win.xdg.configure(serial);
+    }
+
+    fn toggle_maximized(&mut self, i: usize) {
+        if self.windows[i].fixed {
+            return;
+        }
+        let (ww, wh) = Self::size_of(&self.windows[i].surface);
+        let screen = self.screen;
+        let w = &mut self.windows[i];
+        let (width, height) = match w.restore.take() {
+            Some((x, y, width, height)) => {
+                (w.x, w.y) = (x, y);
+                (width, height)
+            }
+            None => {
+                w.restore = Some((w.x, w.y, ww, wh));
+                (w.x, w.y) = (0, TITLE_H);
+                (screen.0, screen.1 - PANEL_H - TITLE_H)
+            }
+        };
+        self.ask_size(i, width, height);
+        self.dirty = true;
+    }
+
+    fn minimize(&mut self, i: usize) {
+        self.windows[i].minimized = true;
+        if self.focus.as_ref() == Some(&self.windows[i].surface) {
+            let next = self.windows.iter().rev().find(|w| !w.minimized).map(|w| w.surface.clone());
+            self.focus_on(next);
+        }
+        self.dirty = true;
+    }
+
+    /// Windows in the order the task list shows them: as they were opened.
+    fn tasks(&self) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..self.windows.len()).collect();
+        order.sort_by_key(|&i| self.windows[i].toplevel.id().protocol_id());
+        order
+    }
+
+    fn task_width(&self) -> i32 {
+        TASK_W.min((self.screen.0 - BUTTON_W - 90) / (self.windows.len() as i32).max(1))
+    }
+
+    fn activate(&mut self, i: usize) {
+        self.windows[i].minimized = false;
+        self.raise(i);
     }
 
     fn launch(&mut self, args: &[&str]) {
@@ -207,6 +272,19 @@ impl State {
             let limit = self.screen.1 - PANEL_H;
             if let Some(w) = self.windows.iter_mut().find(|w| w.surface == surface) {
                 (w.x, w.y) = (x - dx, (y - dy).clamp(TITLE_H, limit));
+            }
+            return;
+        }
+        if let Some((surface, last_w, last_h)) = self.resize.clone() {
+            if let Some(i) = self.windows.iter().position(|w| w.surface == surface) {
+                let win = &self.windows[i];
+                let (w, h) = ((x - win.x).max(MIN_W), (y - win.y).clamp(MIN_H, self.screen.1 - PANEL_H));
+                // In steps, so that the application is not flooded.
+                let (w, h) = (w / 8 * 8, h / 8 * 8);
+                if (w, h) != (last_w, last_h) {
+                    self.resize = Some((surface, w, h));
+                    self.ask_size(i, w, h);
+                }
             }
             return;
         }
@@ -249,6 +327,7 @@ impl State {
         self.dirty = true;
         if !down {
             self.drag = None;
+            self.resize = None;
             if self.held {
                 self.held = false;
                 self.send_button(code, false);
@@ -270,12 +349,14 @@ impl State {
             if x < BUTTON_W {
                 self.menu = true;
             } else {
-                // The task list keeps the order in which windows were opened.
-                let i = ((x - BUTTON_W - 8) / TASK_W) as usize;
-                let mut order: Vec<usize> = (0..self.windows.len()).collect();
-                order.sort_by_key(|&i| self.windows[i].toplevel.id().protocol_id());
-                if let Some(&w) = order.get(i) {
-                    self.raise(w);
+                let at = (x - BUTTON_W - 8) / self.task_width();
+                if let Some(&i) = self.tasks().get(at as usize) {
+                    // The active window's button puts it away; any other brings it up.
+                    if !self.windows[i].minimized && self.focus.as_ref() == Some(&self.windows[i].surface) {
+                        self.minimize(i);
+                    } else {
+                        self.activate(i);
+                    }
                 }
             }
             return;
@@ -283,13 +364,30 @@ impl State {
         let Some((i, title)) = self.window_at(x, y) else { return };
         self.raise(i);
         let top = self.windows.len() - 1;
+        let (ww, wh) = Self::size_of(&self.windows[top].surface);
         let w = &self.windows[top];
         if title {
-            if x >= w.x + Self::size_of(&w.surface).0 - TITLE_H {
-                w.toplevel.close();
-            } else {
-                self.drag = Some((w.surface.clone(), x - w.x, y - w.y));
+            // Close, maximize and minimize, from the right.
+            match (w.x + ww - 1 - x) / TITLE_H {
+                0 => w.toplevel.close(),
+                1 if !w.fixed => self.toggle_maximized(top),
+                1 => self.minimize(top),
+                2 if !w.fixed => self.minimize(top),
+                _ => {
+                    let double = self.last_title.is_some_and(|t| t.elapsed().as_millis() < 500);
+                    self.last_title = (!double).then(Instant::now);
+                    if double {
+                        self.toggle_maximized(top);
+                    } else if self.windows[top].restore.is_none() {
+                        let w = &self.windows[top];
+                        self.drag = Some((w.surface.clone(), x - w.x, y - w.y));
+                    }
+                }
             }
+            return;
+        }
+        if !w.fixed && w.restore.is_none() && x >= w.x + ww - GRIP && y >= w.y + wh - GRIP {
+            self.resize = Some((w.surface.clone(), ww, wh));
             return;
         }
         self.pointer_moved();
@@ -329,6 +427,17 @@ impl State {
             // Ctrl+Alt+Backspace leaves the desktop; Super opens the menu.
             if code == 14 && self.mods & 12 == 12 {
                 self.quit = true;
+                return;
+            }
+            // Alt+Tab walks the windows, Alt+F4 closes one.
+            if code == 15 && self.mods & 8 != 0 && !self.windows.is_empty() {
+                self.activate(0);
+                return;
+            }
+            if code == 62 && self.mods & 8 != 0 {
+                if let Some(w) = self.windows.iter().find(|w| self.focus.as_ref() == Some(&w.surface)) {
+                    w.toplevel.close();
+                }
                 return;
             }
             if code == 125 {
@@ -397,7 +506,7 @@ impl State {
             let lift = |shift: u32, by: u32| (((base >> shift) & 255) + t / by).min(255) << shift;
             c.fill(0, y, w, 1, lift(16, 12) | lift(8, 9) | lift(0, 6));
         }
-        for win in &self.windows {
+        for win in self.windows.iter().filter(|w| !w.minimized) {
             let Some(data) = win.surface.data::<SurfaceData>() else { continue };
             let Ok(image) = data.image.lock() else { continue };
             let (iw, ih, px) = (image.0, image.1, &image.2);
@@ -407,25 +516,41 @@ impl State {
             let active = self.focus.as_ref() == Some(&win.surface);
             c.fill(win.x - 1, win.y - TITLE_H - 1, iw + 2, ih + TITLE_H + 2, 0x14161a);
             c.fill(win.x, win.y - TITLE_H, iw, TITLE_H, if active { 0x3c4250 } else { 0x2b2e36 });
-            let room = ((iw - TITLE_H - 16) / glyph_w()).max(0) as usize;
+            let buttons = if win.fixed { 2 } else { 3 };
+            let room = ((iw - buttons * TITLE_H - 16) / glyph_w()).max(0) as usize;
             let title: String = win.title.chars().take(room).collect();
             c.text(win.x + 8, win.y - TITLE_H + 5, &title, if active { 0xffffff } else { 0x9aa0aa });
             c.fill(win.x + iw - TITLE_H + 4, win.y - TITLE_H + 4, TITLE_H - 8, TITLE_H - 8, 0xc0504d);
             c.glyph(win.x + iw - TITLE_H + 9, win.y - TITLE_H + 5, '×', 0xffffff, true);
+            let at = |k: i32| win.x + iw - (k + 1) * TITLE_H;
+            let y = win.y - TITLE_H;
+            // Minimize: a line. Maximize: a box.
+            let low = at(if win.fixed { 1 } else { 2 });
+            c.fill(low + 8, y + TITLE_H - 9, TITLE_H - 16, 2, 0xe6e6e6);
+            if !win.fixed {
+                c.fill(at(1) + 7, y + 7, TITLE_H - 14, TITLE_H - 14, 0xe6e6e6);
+                c.fill(at(1) + 9, y + 10, TITLE_H - 18, TITLE_H - 19, if active { 0x3c4250 } else { 0x2b2e36 });
+            }
             c.blit(win.x, win.y, px, iw, ih);
+            if !win.fixed && win.restore.is_none() {
+                for k in 0..3 {
+                    c.fill(win.x + iw - 4 - k * 4, win.y + ih - 3, 2, 2, 0x8f96a3);
+                    c.fill(win.x + iw - 3, win.y + ih - 4 - k * 4, 2, 2, 0x8f96a3);
+                }
+            }
         }
         let top = h - PANEL_H;
         c.fill(0, top, w, PANEL_H, 0x202329);
         c.fill(4, top + 4, BUTTON_W - 8, PANEL_H - 8, if self.menu { 0x5a9e4b } else { 0x3f7a35 });
         c.text(22, top + 9, "Menu", 0xffffff);
-        let mut tasks: Vec<&Window> = self.windows.iter().collect();
-        tasks.sort_by_key(|w| w.toplevel.id().protocol_id());
-        for (i, win) in tasks.iter().enumerate() {
-            let x = BUTTON_W + 8 + i as i32 * TASK_W;
+        let task = self.task_width();
+        for (k, i) in self.tasks().into_iter().enumerate() {
+            let win = &self.windows[i];
+            let x = BUTTON_W + 8 + k as i32 * task;
             let active = self.focus.as_ref() == Some(&win.surface);
-            c.fill(x, top + 4, TASK_W - 6, PANEL_H - 8, if active { 0x434956 } else { 0x2d3139 });
-            let title: String = win.title.chars().take(((TASK_W - 20) / glyph_w()) as usize).collect();
-            c.text(x + 8, top + 9, &title, 0xe6e6e6);
+            c.fill(x, top + 4, task - 6, PANEL_H - 8, if active { 0x434956 } else { 0x2d3139 });
+            let title: String = win.title.chars().take(((task - 20) / glyph_w()).max(0) as usize).collect();
+            c.text(x + 8, top + 9, &title, if win.minimized { 0x8f96a3 } else { 0xe6e6e6 });
         }
         c.text(w - 10 - self.clock.len() as i32 * glyph_w(), top + 9, &self.clock, 0xe6e6e6);
         if self.menu {
@@ -700,7 +825,7 @@ impl Dispatch<xdg_surface::XdgSurface, wl_surface::WlSurface> for State {
                 // Size 0x0: the client chooses its own.
                 toplevel.configure(0, 0, Vec::new());
                 xdg.configure(state.serial());
-                state.windows.push(Window { toplevel, xdg: xdg.clone(), surface: surface.clone(), title: "Window".into(), x: 60 + step * 32, y: 60 + step * 28 });
+                state.windows.push(Window { toplevel, xdg: xdg.clone(), surface: surface.clone(), title: "Window".into(), x: 60 + step * 32, y: 60 + step * 28, minimized: false, restore: None, fixed: false });
             }
             xdg_surface::Request::GetPopup { id, .. } => {
                 init.init(id, ()).popup_done();
@@ -719,12 +844,20 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
                     state.dirty = true;
                 }
             }
-            // Every state change is answered, here by keeping the size.
             xdg_toplevel::Request::SetMaximized | xdg_toplevel::Request::UnsetMaximized => {
-                let serial = state.serial();
-                if let Some(w) = state.windows.iter().find(|w| &w.toplevel == toplevel) {
-                    w.toplevel.configure(0, 0, Vec::new());
-                    w.xdg.configure(serial);
+                if let Some(i) = state.windows.iter().position(|w| &w.toplevel == toplevel) {
+                    state.toggle_maximized(i);
+                }
+            }
+            xdg_toplevel::Request::SetMinimized => {
+                if let Some(i) = state.windows.iter().position(|w| &w.toplevel == toplevel) {
+                    state.minimize(i);
+                }
+            }
+            // A largest size means the window is not to be resized.
+            xdg_toplevel::Request::SetMaxSize { width, .. } => {
+                if let Some(w) = state.windows.iter_mut().find(|w| &w.toplevel == toplevel) {
+                    w.fixed = width > 0;
                 }
             }
             _ => {}
@@ -739,6 +872,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
             state.focus_on(next);
         }
         state.drag = None;
+        state.resize = None;
         state.held = false;
         state.dirty = true;
     }
@@ -777,6 +911,7 @@ pub fn run(autostart: &[String]) -> Result<(), String> {
         inside: None,
         focus: None,
         drag: None,
+        resize: None,
         held: false,
         menu: false,
         dirty: true,
@@ -786,6 +921,7 @@ pub fn run(autostart: &[String]) -> Result<(), String> {
         started: Instant::now(),
         children: Vec::new(),
         next_place: 0,
+        last_title: None,
         clock: String::new(),
         quit: false,
     };

@@ -341,10 +341,12 @@ Jam disetel otomatis oleh SNTP (`ntp status`, `ntp sync`). Manual: `date -s '202
 ## Desktop (awal): `desk`
 Ketik `desk` di konsol. Compositor Wayland sendiri (`crates/moorust-desk`, Rust, tanpa libwayland/xkbcommon, render CPU lewat DRM): panel bawah, tombol Menu (juga tombol Super), daftar jendela, jam; jendela bisa digeser, diklik untuk fokus, dan ditutup. Keluar: menu "Exit desktop" atau Ctrl+Alt+Backspace.
 - Aplikasi di menu: **File explorer** (`desk files`: buka, folder baru, copy/cut/paste, hapus dua kali tekan, Ctrl+H berkas tersembunyi), **Text editor** (`desk edit BERKAS`: Ctrl+S, Save as), **Terminal** (`desk term [PERINTAH]`, 80x25), **Calculator**, **Settings** (info sistem, zona waktu, warna latar di `/etc/desk.conf`, jaringan, restart/matikan). "System monitor" dan "Midnight Commander" adalah `top` dan `mc` di terminal.
-- Belum ada: resize/maximize jendela, copy-paste, scrollback, layout keyboard selain US, akselerasi GPU.
+- Jendela: geser, minimize, maximize (tombol atau klik dua kali judul), resize dari sudut kanan bawah; Alt+Tab, Alt+F4, tombol Super untuk menu.
+- Salin-tempel antar aplikasi: terminal (seret untuk menyalin, Ctrl+Shift+V menempel; roda mouse / Shift+PageUp untuk scrollback), editor (Shift+panah atau seret; Ctrl+C/X/V/A, Ctrl+Z, Ctrl+F lalu Ctrl+G).
+- Belum ada: layout keyboard selain US, akselerasi GPU, suara.
 
 
 ## Browser (Servo)
-Menu "Web browser" di `desk` (atau `desk browser [URL]`). Tombol `<` `>` `R`, address bar (klik atau Ctrl+L), Ctrl+R muat ulang; kata biasa dicari di DuckDuckGo.
-Servo butuh glibc dan Mesa, jadi **tidak** ada di ISO. Bundle terpisah: `./scripts/build-browser.sh` (Docker) menghasilkan `build/moorust-browser.tar.gz` (~150 MB; terpasang ~430 MB). Pasang di MooRust: `tar -xzf moorust-browser.tar.gz -C /data` (permanen bila ada disk MOOPERSIST; tanpa itu di RAM). Dijalankan lewat chroot di `/data/browser`.
-Batasan: render CPU (lambat, apalagi saat pertama dibuka), ukuran jendela tetap 1024x680, belum ada tab, unduhan, copy-paste, atau profil/cookie yang disimpan.
+Menu "Web browser" di `desk` (atau `desk browser [URL]`). Tab (Ctrl+T, Ctrl+W, Ctrl+Tab), `<` `>` `R`, address bar (klik atau Ctrl+L; Ctrl+V menempel), Ctrl+R muat ulang; kata biasa dicari di DuckDuckGo. Cookie dan data situs disimpan di `/data/browser-profile` saat browser ditutup.
+Servo butuh glibc dan Mesa, jadi **tidak** ada di ISO. Bundle terpisah: `./scripts/build-browser.sh` (Docker) menghasilkan `build/moorust-browser.tar.gz` (~150 MB; terpasang ~430 MB). Pasang: buka menu "Web browser" lalu isi alamat/berkas bundle, atau `desk browser install URL|BERKAS`. Tanpa disk MOOPERSIST pemasangan ada di RAM dan hilang saat reboot.
+Batasan: render CPU (halaman bisa butuh belasan detik di VM), belum ada unduhan atau bookmark.

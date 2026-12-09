@@ -5,6 +5,7 @@ use std::path::Path;
 
 use crate::app::{App, Press};
 use crate::canvas::{glyph_w, Canvas, GLYPH_H};
+use crate::clip;
 use crate::keys::bytes_for;
 use crate::ui::{self, Rect};
 
@@ -27,6 +28,17 @@ pub struct Editor {
     close_warned: bool,
     /// A file that could not be read must not be written over.
     locked: bool,
+    cols: usize,
+    rows: usize,
+    /// The other end of the selection; the cursor is one end.
+    mark: Option<(usize, usize)>,
+    dragging: bool,
+    undo: Vec<(Vec<Vec<char>>, (usize, usize))>,
+    /// The last change was typing a letter: more letters belong to the same step.
+    typing: bool,
+    /// The words being typed to search for, and the last searched for.
+    finding: Option<String>,
+    sought: String,
 }
 
 fn buttons() -> Vec<Rect> {
@@ -35,7 +47,7 @@ fn buttons() -> Vec<Rect> {
 
 impl Editor {
     pub fn new(path: Option<&str>) -> Editor {
-        let mut e = Editor { path: path.unwrap_or("").into(), lines: vec![Vec::new()], at: (0, 0), top: 0, left: 0, changed: false, naming: None, message: "Ctrl+S saves".into(), close_warned: false, locked: false };
+        let mut e = Editor { path: path.unwrap_or("").into(), lines: vec![Vec::new()], at: (0, 0), top: 0, left: 0, changed: false, naming: None, message: "Ctrl+S saves".into(), close_warned: false, locked: false, cols: COLS, rows: ROWS, mark: None, dragging: false, undo: Vec::new(), typing: false, finding: None, sought: String::new() };
         if let Some(p) = path {
             match fs::metadata(p) {
                 Ok(m) if !m.is_file() || m.len() > LIMIT => (e.locked, e.message) = (true, "not a text file, or over 2 MiB".into()),
@@ -68,10 +80,81 @@ impl Editor {
         }
     }
 
+    /// Put the cursor where the mouse is.
+    fn point(&mut self, x: i32, y: i32) {
+        let line = self.top + ((y - BAR_H - 4).max(0) / GLYPH_H) as usize;
+        self.move_to(line, self.left + ((x - 8 + glyph_w() / 2).max(0) / glyph_w()) as usize);
+    }
+
     fn follow(&mut self) {
         let (line, col) = self.at;
-        self.top = self.top.clamp(line.saturating_sub(ROWS - 1), line);
-        self.left = self.left.clamp(col.saturating_sub(COLS - 1), col);
+        self.top = self.top.clamp(line.saturating_sub(self.rows - 1), line);
+        self.left = self.left.clamp(col.saturating_sub(self.cols - 1), col);
+    }
+
+    fn selection(&self) -> Option<((usize, usize), (usize, usize))> {
+        self.mark.filter(|&m| m != self.at).map(|m| (m.min(self.at), m.max(self.at)))
+    }
+
+    fn selected_text(&self) -> String {
+        let Some((from, to)) = self.selection() else { return String::new() };
+        (from.0..=to.0)
+            .map(|l| {
+                let line = &self.lines[l];
+                let (a, b) = (if l == from.0 { from.1 } else { 0 }, if l == to.0 { to.1 } else { line.len() });
+                line[a..b].iter().collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Remember the text before a change.
+    fn remember(&mut self) {
+        if self.undo.len() == 200 {
+            self.undo.remove(0);
+        }
+        self.undo.push((self.lines.clone(), self.at));
+    }
+
+    fn delete_selection(&mut self) -> bool {
+        let Some((from, to)) = self.selection() else { return false };
+        let tail = self.lines[to.0].split_off(to.1);
+        self.lines[from.0].truncate(from.1);
+        self.lines[from.0].extend(tail);
+        self.lines.drain(from.0 + 1..=to.0);
+        (self.at, self.mark, self.changed) = (from, None, true);
+        true
+    }
+
+    fn paste(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.remember();
+        self.delete_selection();
+        for c in text.chars().filter(|&c| c != '\r') {
+            self.insert(c);
+        }
+    }
+
+    /// Select the next place the words are, after the cursor and around.
+    fn find(&mut self) {
+        let want: Vec<char> = self.sought.chars().collect();
+        if want.is_empty() {
+            return;
+        }
+        let n = self.lines.len();
+        for step in 0..=n {
+            let l = (self.at.0 + step) % n;
+            let from = if step == 0 { self.at.1 } else { 0 };
+            if let Some(c) = self.lines[l].windows(want.len()).enumerate().skip(from).find(|(_, w)| *w == want).map(|(c, _)| c) {
+                self.mark = Some((l, c));
+                self.at = (l, c + want.len());
+                self.follow();
+                return;
+            }
+        }
+        self.message = format!("not found: {}", self.sought);
     }
 
     fn insert(&mut self, c: char) {
@@ -129,6 +212,66 @@ impl Editor {
             }
             return;
         }
+        if let Some(words) = &mut self.finding {
+            match bytes {
+                [b'\r'] => {
+                    self.sought = std::mem::take(words);
+                    self.finding = None;
+                    self.find();
+                }
+                [0x1b] => self.finding = None,
+                [0x7f] => {
+                    words.pop();
+                }
+                [b] if (32..127).contains(b) => words.push(*b as char),
+                _ => {}
+            }
+            return;
+        }
+        match bytes {
+            // Ctrl+C, X, V, A, Z, F and G.
+            [3] => return clip::copy(&self.selected_text()),
+            [24] => {
+                if self.selection().is_some() {
+                    clip::copy(&self.selected_text());
+                    self.remember();
+                    self.delete_selection();
+                    self.follow();
+                }
+                return;
+            }
+            [22] => {
+                self.paste(&clip::paste());
+                return self.follow();
+            }
+            [1] => {
+                let end = self.lines.len() - 1;
+                (self.mark, self.at) = (Some((0, 0)), (end, self.lines[end].len()));
+                return;
+            }
+            [26] => {
+                if let Some((lines, at)) = self.undo.pop() {
+                    (self.lines, self.at, self.mark, self.changed, self.typing) = (lines, at, None, true, false);
+                    self.follow();
+                }
+                return;
+            }
+            [6] => return self.finding = Some(self.sought.clone()),
+            [7] => return self.find(),
+            _ => {}
+        }
+        // Anything that changes the text replaces the selection and can be undone.
+        let letter = matches!(bytes, [b] if (32..127).contains(b));
+        if letter || matches!(bytes, [b'\r'] | [b'\t'] | [0x7f] | b"\x1b[3~") {
+            if !(letter && self.typing && self.selection().is_none()) {
+                self.remember();
+            }
+            if self.delete_selection() && matches!(bytes, [0x7f] | b"\x1b[3~") {
+                self.typing = false;
+                return self.follow();
+            }
+        }
+        self.typing = letter;
         let (l, col) = self.at;
         match bytes {
             [19] => self.save(),
@@ -150,8 +293,8 @@ impl Editor {
             b"\x1b[D" => self.move_to(l, col.saturating_sub(1)),
             b"\x1b[H" => self.at.1 = 0,
             b"\x1b[F" => self.at.1 = self.lines[l].len(),
-            b"\x1b[5~" => self.move_to(l.saturating_sub(ROWS), col),
-            b"\x1b[6~" => self.move_to(l + ROWS, col),
+            b"\x1b[5~" => self.move_to(l.saturating_sub(self.rows), col),
+            b"\x1b[6~" => self.move_to(l + self.rows, col),
             [b] if (32..127).contains(b) => self.insert(*b as char),
             _ => {}
         }
@@ -162,6 +305,15 @@ impl Editor {
 impl App for Editor {
     fn size(&self) -> (i32, i32) {
         (COLS as i32 * glyph_w() + 16, BAR_H + ROWS as i32 * GLYPH_H + 32)
+    }
+
+    fn resizable(&self) -> bool {
+        true
+    }
+
+    fn resize(&mut self, w: i32, h: i32) {
+        (self.cols, self.rows) = ((((w - 16) / glyph_w()).max(20)) as usize, (((h - BAR_H - 32) / GLYPH_H).max(3)) as usize);
+        self.follow();
     }
 
     fn title(&self) -> String {
@@ -175,29 +327,52 @@ impl App for Editor {
         for (r, label) in buttons().into_iter().zip(["Save", "Save as", "New"]) {
             ui::button(c, r, label, ui::BUTTON);
         }
-        for (i, line) in self.lines.iter().skip(self.top).take(ROWS).enumerate() {
-            let shown: String = line.iter().skip(self.left).take(COLS).map(|&ch| if ch.is_control() { ' ' } else { ch }).collect();
+        if let Some((from, to)) = self.selection() {
+            for row in 0..self.rows {
+                let l = self.top + row;
+                if l < from.0 || l > to.0 || l >= self.lines.len() {
+                    continue;
+                }
+                let a = if l == from.0 { from.1 } else { 0 };
+                let b = if l == to.0 { to.1 } else { self.lines[l].len() + 1 };
+                let (a, b) = (a.saturating_sub(self.left).min(self.cols), b.saturating_sub(self.left).min(self.cols));
+                c.fill(8 + a as i32 * glyph_w(), BAR_H + 4 + row as i32 * GLYPH_H, (b - a) as i32 * glyph_w(), GLYPH_H, 0x3b5a8a);
+            }
+        }
+        for (i, line) in self.lines.iter().skip(self.top).take(self.rows).enumerate() {
+            let shown: String = line.iter().skip(self.left).take(self.cols).map(|&ch| if ch.is_control() { ' ' } else { ch }).collect();
             c.text(8, BAR_H + 4 + i as i32 * GLYPH_H, &shown, ui::TEXT);
         }
-        if self.naming.is_none() {
+        if self.naming.is_none() && self.at.0 >= self.top && self.at.0 < self.top + self.rows {
             let (x, y) = ((self.at.1 - self.left) as i32, (self.at.0 - self.top) as i32);
             c.fill(8 + x * glyph_w(), BAR_H + 4 + y * GLYPH_H, 2, GLYPH_H, 0x6fd86f);
         }
         let bottom = c.h - 24;
         c.fill(0, bottom, c.w, 24, ui::BAR);
         let status = match &self.naming {
+            _ if self.finding.is_some() => format!("Find: {}_   (Enter, Esc; Ctrl+G next)", self.finding.as_deref().unwrap_or("")),
             Some(n) => format!("Save as: {}_   (Enter, Esc)", n),
             None => format!("Line {}, column {}   {}", self.at.0 + 1, self.at.1 + 1, self.message),
         };
-        c.text(8, bottom + 4, &ui::clip(&status, COLS), ui::TEXT);
+        c.text(8, bottom + 4, &ui::clip(&status, self.cols), ui::TEXT);
     }
 
     fn key(&mut self, p: Press) {
         let bytes = bytes_for(p.code, p.mods, p.locked, false);
-        if !bytes.is_empty() {
-            self.message.clear();
-            self.edit(&bytes);
+        if bytes.is_empty() {
+            return;
         }
+        self.message.clear();
+        // Shift with a movement key stretches the selection; without it, lets it go.
+        if [102, 103, 104, 105, 106, 107, 108, 109].contains(&p.code) {
+            if p.mods & 1 == 0 {
+                self.mark = None;
+            } else if self.mark.is_none() {
+                self.mark = Some(self.at);
+            }
+            self.typing = false;
+        }
+        self.edit(&bytes);
     }
 
     fn click(&mut self, x: i32, y: i32, _: bool) {
@@ -209,15 +384,25 @@ impl App for Editor {
                 _ => *self = Editor::new(None),
             }
         } else if y >= BAR_H + 4 {
-            let line = self.top + ((y - BAR_H - 4) / GLYPH_H) as usize;
-            self.move_to(line, self.left + ((x - 8 + glyph_w() / 2).max(0) / glyph_w()) as usize);
+            self.point(x, y);
+            (self.mark, self.dragging, self.typing) = (Some(self.at), true, false);
         }
+    }
+
+    fn motion(&mut self, x: i32, y: i32) {
+        if self.dragging {
+            self.point(x, y);
+        }
+    }
+
+    fn release(&mut self, _: i32, _: i32) {
+        self.dragging = false;
     }
 
     fn scroll(&mut self, steps: i32) {
         self.top = (self.top as i64 + steps as i64 * 3).clamp(0, self.lines.len() as i64 - 1) as usize;
         // The cursor stays on screen.
-        self.move_to(self.at.0.clamp(self.top, self.top + ROWS - 1), self.at.1);
+        // (The cursor itself stays where it is, so that a selection is not changed.)
     }
 
     fn may_close(&mut self) -> bool {
@@ -232,6 +417,26 @@ impl App for Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_undo_and_find() {
+        let mut e = Editor::new(None);
+        for b in b"one two" {
+            e.edit(&[*b]);
+        }
+        e.edit(&[1]);
+        assert_eq!(e.selected_text(), "one two");
+        e.edit(b"x");
+        assert_eq!(e.text(), "x");
+        e.edit(&[26]);
+        assert_eq!(e.text(), "one two");
+        e.at = (0, 0);
+        e.sought = "two".into();
+        e.find();
+        assert_eq!(e.selected_text(), "two");
+        e.paste("2\n3");
+        assert_eq!(e.text(), "one 2\n3");
+    }
 
     #[test]
     fn typing_joining_and_saving() {

@@ -18,9 +18,9 @@ docker run --rm -v "$OUT":/out moorust-browser-runtime sh -c '
     mkdir -p /tmp/s/browser
     cd /
     tar -cf - --exclude=./proc --exclude=./sys --exclude=./dev --exclude=./out --exclude=./tmp \
-        --exclude=./usr/share/doc --exclude=./usr/share/man --exclude=./usr/share/locale --exclude=./var/lib/apt --exclude=./var/cache . |
+        --exclude=./usr/share/doc --exclude=./usr/share/man --exclude=./usr/share/locale --exclude=./var/lib/apt --exclude=./var/cache/apt . |
         tar -xf - -C /tmp/s/browser
-    mkdir -p /tmp/s/browser/proc /tmp/s/browser/dev /tmp/s/browser/run /tmp/s/browser/tmp
+    mkdir -p /tmp/s/browser/proc /tmp/s/browser/dev /tmp/s/browser/run /tmp/s/browser/tmp /tmp/s/browser/profile
     cp /out/target/x86_64-unknown-linux-gnu/release/moo-browser /tmp/s/browser/usr/bin/moo-browser
     tar -C /tmp/s -czf /out/moorust-browser.tar.gz browser'
 mv "$OUT/moorust-browser.tar.gz" "$ROOT_DIR/build/moorust-browser.tar.gz"

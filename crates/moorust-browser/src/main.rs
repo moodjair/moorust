@@ -1,24 +1,29 @@
-//! A small browser: back, forward, reload, an address bar, and Servo drawing the page.
+//! A small browser: tabs, back, forward, reload, an address bar, and Servo drawing the page.
 
 use std::cell::{Cell, RefCell};
 use std::os::fd::RawFd;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use keyboard_types::{Code, Key, KeyState, Location, Modifiers, NamedKey};
 use moorust_desk::app::{self, App, Press};
 use moorust_desk::canvas::{glyph_w, Canvas};
+use moorust_desk::clip;
 use moorust_desk::keys::bytes_for;
 use moorust_desk::ui::{self, Rect};
 use servo::{
     DeviceIntRect, DeviceIntSize, DevicePoint, EventLoopWaker, InputEvent, KeyboardEvent, MouseButton, MouseButtonAction,
     MouseButtonEvent, MouseMoveEvent, RenderingContext, Servo, ServoBuilder, SoftwareRenderingContext, WebView,
-    WebViewBuilder, WebViewDelegate, WebViewPoint, WheelDelta, WheelEvent, WheelMode,
+    CreateNewWebViewRequest, Opts, WebViewBuilder, WebViewDelegate, WebViewPoint, WheelDelta, WheelEvent, WheelMode,
 };
 use url::Url;
 
 const W: i32 = 1024;
 const H: i32 = 680;
-const BAR: i32 = 36;
+const TABS: i32 = 28;
+const BAR: i32 = TABS + 36;
+const TAB_W: i32 = 180;
+const MAX_TABS: usize = 12;
 const HOME: &str = "data:text/html,<meta charset=utf-8><body style='font-family:sans-serif;text-align:center;margin-top:120px'><h1>MooRust Browser</h1><p>Type an address or a search above and press Enter.</p>";
 
 /// Wakes the window's loop from Servo's threads through a pipe.
@@ -35,27 +40,64 @@ impl EventLoopWaker for Waker {
     }
 }
 
+/// What all tabs share: where they draw, and pages that asked for a new tab.
+struct Shared {
+    context: Rc<SoftwareRenderingContext>,
+    opened: RefCell<Vec<Tab>>,
+    changed: Cell<bool>,
+}
+
 #[derive(Default)]
 struct Seen {
     frame: Cell<bool>,
-    url: RefCell<Option<String>>,
+    url: RefCell<String>,
     title: RefCell<String>,
     loading: Cell<bool>,
 }
 
-impl WebViewDelegate for Seen {
+struct Delegate {
+    seen: Rc<Seen>,
+    shared: Rc<Shared>,
+}
+
+struct Tab {
+    view: WebView,
+    seen: Rc<Seen>,
+}
+
+impl Delegate {
+    fn new(shared: &Rc<Shared>) -> (Rc<Delegate>, Rc<Seen>) {
+        let seen = Rc::new(Seen::default());
+        (Rc::new(Delegate { seen: seen.clone(), shared: shared.clone() }), seen)
+    }
+}
+
+impl WebViewDelegate for Delegate {
     fn notify_new_frame_ready(&self, view: WebView) {
+        // Painting at once is what keeps further frames coming.
         view.paint();
-        self.frame.set(true);
+        self.seen.frame.set(true);
+        self.shared.changed.set(true);
     }
     fn notify_url_changed(&self, _: WebView, url: Url) {
-        *self.url.borrow_mut() = Some(url.to_string());
+        let url = url.to_string();
+        *self.seen.url.borrow_mut() = if url.starts_with("data:") { String::new() } else { url };
+        self.shared.changed.set(true);
     }
     fn notify_page_title_changed(&self, _: WebView, title: Option<String>) {
-        *self.title.borrow_mut() = title.unwrap_or_default();
+        *self.seen.title.borrow_mut() = title.unwrap_or_default();
+        self.shared.changed.set(true);
     }
     fn notify_load_status_changed(&self, _: WebView, status: servo::LoadStatus) {
-        self.loading.set(status != servo::LoadStatus::Complete);
+        self.seen.loading.set(status != servo::LoadStatus::Complete);
+        self.shared.changed.set(true);
+    }
+    /// A link that wants a window of its own gets a tab.
+    fn request_create_new(&self, _: WebView, request: CreateNewWebViewRequest) {
+        let (delegate, seen) = Delegate::new(&self.shared);
+        let view = request.builder(self.shared.context.clone()).delegate(delegate).build();
+        self.shared.opened.borrow_mut().push(Tab { view, seen });
+        self.shared.changed.set(true);
     }
 }
 
@@ -73,18 +115,25 @@ fn address(text: &str) -> Option<Url> {
 
 struct Browser {
     servo: Servo,
-    view: WebView,
-    context: Rc<SoftwareRenderingContext>,
-    seen: Rc<Seen>,
+    shared: Rc<Shared>,
+    tabs: Vec<Tab>,
+    active: usize,
     wake: RawFd,
     page: Vec<u32>,
+    /// Size of the page area.
+    size: (i32, i32),
     bar: String,
     typing: bool,
     pressed: bool,
+    closed: bool,
+    /// For a while after something happens the page is looked at again and again: Servo
+    /// does not always announce its last frame.
+    busy: Instant,
+    looked: Instant,
 }
 
 fn buttons() -> Vec<Rect> {
-    ui::row(8, 6, &["<", ">", "R"])
+    ui::row(8, TABS + 6, &["<", ">", "R"])
 }
 
 fn point(x: i32, y: i32) -> WebViewPoint {
@@ -92,13 +141,81 @@ fn point(x: i32, y: i32) -> WebViewPoint {
 }
 
 impl Browser {
-    fn send(&self, event: InputEvent) {
-        self.view.notify_input_event(event);
+    fn view(&self) -> &WebView {
+        &self.tabs[self.active].view
+    }
+
+    /// Copy what Servo has drawn; true if the picture is a different one.
+    fn capture(&mut self) -> bool {
+        let (w, h) = self.size;
+        let Some(image) = self.shared.context.read_to_image(DeviceIntRect::from_size(DeviceIntSize::new(w, h))) else { return false };
+        let page: Vec<u32> = image.pixels().map(|p| (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32).collect();
+        let changed = page != self.page;
+        self.page = page;
+        changed
+    }
+
+    fn send(&mut self, event: InputEvent) {
+        self.busy = Instant::now();
+        self.view().notify_input_event(event);
         self.servo.spin_event_loop();
     }
 
-    fn button(&self, action: MouseButtonAction, x: i32, y: i32) {
+    fn button(&mut self, action: MouseButtonAction, x: i32, y: i32) {
         self.send(InputEvent::MouseButton(MouseButtonEvent::new(action, MouseButton::Primary, point(x, y))));
+    }
+
+    fn open(&mut self, url: Url) {
+        if self.tabs.len() >= MAX_TABS {
+            return;
+        }
+        let (delegate, seen) = Delegate::new(&self.shared);
+        let view = WebViewBuilder::new(&self.servo, self.shared.context.clone()).url(url).delegate(delegate).build();
+        self.add(Tab { view, seen });
+    }
+
+    fn add(&mut self, tab: Tab) {
+        self.tabs.push(tab);
+        self.switch(self.tabs.len() - 1);
+    }
+
+    fn switch(&mut self, to: usize) {
+        for (i, t) in self.tabs.iter().enumerate() {
+            if i != to {
+                t.view.hide();
+            }
+        }
+        self.active = to;
+        self.busy = Instant::now();
+        let tab = &self.tabs[to];
+        tab.view.show();
+        tab.view.resize(dpi::PhysicalSize::new(self.size.0 as u32, self.size.1 as u32));
+        tab.view.paint();
+        tab.seen.frame.set(true);
+        (self.typing, self.pressed) = (false, false);
+        self.shared.changed.set(true);
+        self.servo.spin_event_loop();
+    }
+
+    fn close(&mut self, i: usize) {
+        self.tabs.remove(i);
+        if self.tabs.is_empty() {
+            self.closed = true;
+            return;
+        }
+        let next = if i < self.active { self.active - 1 } else { self.active.min(self.tabs.len() - 1) };
+        self.switch(next);
+    }
+
+    fn new_tab(&mut self) {
+        if let Ok(url) = Url::parse(HOME) {
+            self.open(url);
+            (self.typing, self.bar) = (true, String::new());
+        }
+    }
+
+    fn tab_width(&self) -> i32 {
+        TAB_W.min((self.size.0 - 36) / self.tabs.len().max(1) as i32)
     }
 }
 
@@ -134,63 +251,91 @@ impl App for Browser {
         (W, H)
     }
 
+    fn resizable(&self) -> bool {
+        true
+    }
+
+    fn resize(&mut self, w: i32, h: i32) {
+        self.size = (w.max(200), (h - BAR).max(100));
+        let size = dpi::PhysicalSize::new(self.size.0 as u32, self.size.1 as u32);
+        self.view().resize(size);
+        self.page.clear();
+        self.busy = Instant::now();
+        self.tabs[self.active].seen.frame.set(true);
+        self.servo.spin_event_loop();
+    }
+
     fn title(&self) -> String {
-        let t = self.seen.title.borrow();
+        let t = self.tabs.get(self.active).map(|t| t.seen.title.borrow().clone()).unwrap_or_default();
         if t.is_empty() { "Web browser".into() } else { format!("{} - Browser", t) }
     }
 
     fn draw(&mut self, c: &mut Canvas) {
-        if self.seen.frame.replace(false) {
-            let size = DeviceIntSize::new(W, H - BAR);
-            if let Some(image) = self.context.read_to_image(DeviceIntRect::from_size(size)) {
-                self.page = image.pixels().map(|p| (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32).collect();
-            }
+        let (w, h) = self.size;
+        if self.tabs[self.active].seen.frame.replace(false) {
+            self.capture();
         }
-        c.fill(0, 0, W, BAR, ui::BAR);
+        let tab = &self.tabs[self.active];
+        // The tabs.
+        c.fill(0, 0, c.w, TABS, ui::FIELD);
+        let width = self.tab_width();
+        for (i, t) in self.tabs.iter().enumerate() {
+            let x = i as i32 * width;
+            c.fill(x + 1, 2, width - 2, TABS - 2, if i == self.active { ui::BAR } else { ui::BACK });
+            let title = t.seen.title.borrow();
+            let name = if title.is_empty() { "New tab" } else { &title };
+            c.text(x + 8, 7, &ui::clip(name, ((width - 34) / glyph_w()).max(0) as usize), if i == self.active { ui::TEXT } else { ui::DIM });
+            c.glyph(x + width - 18, 7, '×', ui::DIM, true);
+        }
+        c.text(self.tabs.len() as i32 * width + 12, 7, "+", ui::TEXT);
+        // Back, forward, reload and the address.
+        c.fill(0, TABS, c.w, BAR - TABS, ui::BAR);
         for (r, label) in buttons().into_iter().zip(["<", ">", "R"]) {
             ui::button(c, r, label, ui::BUTTON);
         }
         let x = buttons()[2].x + buttons()[2].w + 10;
-        c.fill(x, 6, W - x - 8, 24, if self.typing { 0xffffff } else { ui::FIELD });
-        if let Some(url) = self.seen.url.borrow_mut().take() {
-            if !self.typing {
-                self.bar = if url.starts_with("data:") { String::new() } else { url };
-            }
-        }
-        let room = ((W - x - 20) / glyph_w()) as usize;
+        c.fill(x, TABS + 6, c.w - x - 8, 24, if self.typing { 0xffffff } else { ui::FIELD });
+        let room = ((c.w - x - 20) / glyph_w()).max(2) as usize;
+        let url = tab.seen.url.borrow();
         let shown: String = if self.typing {
             let tail: String = self.bar.chars().skip(self.bar.chars().count().saturating_sub(room - 1)).collect();
             tail + "_"
-        } else if self.seen.loading.get() {
-            ui::clip(&format!("Loading... {}", self.bar), room)
+        } else if tab.seen.loading.get() {
+            ui::clip(&format!("Loading... {}", url), room)
         } else {
-            ui::clip(&self.bar, room)
+            ui::clip(&url, room)
         };
-        c.text(x + 6, 10, &shown, if self.typing { 0x16181d } else { ui::TEXT });
-        if self.page.len() == (W * (H - BAR)) as usize {
-            c.blit(0, BAR, &self.page, W, H - BAR);
+        c.text(x + 6, TABS + 10, &shown, if self.typing { 0x16181d } else { ui::TEXT });
+        if self.page.len() == (w * h) as usize {
+            c.blit(0, BAR, &self.page, w, h);
         } else {
-            c.fill(0, BAR, W, H - BAR, 0xffffff);
+            c.fill(0, BAR, w, h, 0xffffff);
         }
     }
 
     fn key(&mut self, p: Press) {
         let ctrl = p.mods & 4 != 0;
-        // Ctrl+L: to the address bar.
-        if ctrl && p.code == 38 {
-            (self.typing, self.bar) = (true, String::new());
-            return;
-        }
-        if ctrl && p.code == 19 {
-            self.view.reload();
-            return;
+        if ctrl {
+            match p.code {
+                // Ctrl+T, W, Tab, L, R.
+                20 => return self.new_tab(),
+                17 => return self.close(self.active),
+                15 => return self.switch((self.active + 1) % self.tabs.len()),
+                38 => return (self.typing, self.bar) = (true, String::new()),
+                19 => return self.view().reload(),
+                // Ctrl+C copies the address (or what is typed in the bar).
+                46 if self.typing => return clip::copy(&self.bar),
+                46 if p.mods & 1 != 0 => return clip::copy(&self.tabs[self.active].seen.url.borrow()),
+                47 if self.typing => return self.bar.push_str(clip::paste().lines().next().unwrap_or("")),
+                _ => {}
+            }
         }
         if self.typing {
             match bytes_for(p.code, p.mods, p.locked, false).as_slice() {
                 [b'\r'] => {
                     self.typing = false;
                     if let Some(url) = address(&self.bar) {
-                        self.view.load(url);
+                        self.view().load(url);
                     }
                 }
                 [0x1b] => self.typing = false,
@@ -203,14 +348,23 @@ impl App for Browser {
             self.servo.spin_event_loop();
             return;
         }
-        let Some(key) = key_of(p) else { return };
+        // Ctrl+V in a page types the clipboard.
+        let typed: Vec<Key> = if ctrl && p.code == 47 {
+            clip::paste().chars().take(4096).map(|c| if c == '\n' { Key::Named(NamedKey::Enter) } else { Key::Character(c.to_string()) }).collect()
+        } else {
+            key_of(p).into_iter().collect()
+        };
         let mut mods = Modifiers::empty();
-        mods.set(Modifiers::SHIFT, p.mods & 1 != 0);
-        mods.set(Modifiers::CONTROL, ctrl);
-        mods.set(Modifiers::ALT, p.mods & 8 != 0);
+        if !(ctrl && p.code == 47) {
+            mods.set(Modifiers::SHIFT, p.mods & 1 != 0);
+            mods.set(Modifiers::CONTROL, ctrl);
+            mods.set(Modifiers::ALT, p.mods & 8 != 0);
+        }
         // The window reports presses only; the page gets the release at once.
-        for state in [KeyState::Down, KeyState::Up] {
-            self.send(InputEvent::Keyboard(KeyboardEvent::new_without_event(state, key.clone(), Code::Unidentified, Location::Standard, mods, false, false)));
+        for key in typed {
+            for state in [KeyState::Down, KeyState::Up] {
+                self.send(InputEvent::Keyboard(KeyboardEvent::new_without_event(state, key.clone(), Code::Unidentified, Location::Standard, mods, false, false)));
+            }
         }
     }
 
@@ -221,10 +375,24 @@ impl App for Browser {
             self.button(MouseButtonAction::Down, x, y);
             return;
         }
+        if y < TABS {
+            let width = self.tab_width();
+            let i = (x / width.max(1)) as usize;
+            if i < self.tabs.len() {
+                if x % width >= width - 24 {
+                    self.close(i);
+                } else {
+                    self.switch(i);
+                }
+            } else if x < self.tabs.len() as i32 * width + 36 {
+                self.new_tab();
+            }
+            return;
+        }
         match buttons().iter().position(|r| r.has(x, y)) {
-            Some(0) => drop(self.view.go_back(1)),
-            Some(1) => drop(self.view.go_forward(1)),
-            Some(_) => self.view.reload(),
+            Some(0) => drop(self.view().go_back(1)),
+            Some(1) => drop(self.view().go_forward(1)),
+            Some(_) => self.view().reload(),
             None => {
                 if !self.typing {
                     (self.typing, self.bar) = (true, String::new());
@@ -248,11 +416,11 @@ impl App for Browser {
 
     fn scroll(&mut self, steps: i32) {
         let delta = WheelDelta { x: 0.0, y: -60.0 * steps as f64, z: 0.0, mode: WheelMode::DeltaPixel };
-        self.send(InputEvent::Wheel(WheelEvent::new(delta, point(W / 2, H / 2))));
+        self.send(InputEvent::Wheel(WheelEvent::new(delta, point(self.size.0 / 2, BAR + self.size.1 / 2))));
     }
 
-    fn tick(&self) -> Option<std::time::Duration> {
-        Some(std::time::Duration::from_millis(100))
+    fn tick(&self) -> Option<Duration> {
+        Some(Duration::from_millis(100))
     }
 
     fn fd(&self) -> Option<RawFd> {
@@ -264,7 +432,24 @@ impl App for Browser {
         // SAFETY: reads into the buffer from the non-blocking pipe.
         while unsafe { libc::read(self.wake, drain.as_mut_ptr().cast(), drain.len()) } > 0 {}
         self.servo.spin_event_loop();
-        self.seen.frame.get() || self.seen.url.borrow().is_some()
+        let opened = std::mem::take(&mut *self.shared.opened.borrow_mut());
+        for tab in opened {
+            self.add(tab);
+        }
+        let mut redraw = self.shared.changed.replace(false);
+        if redraw {
+            self.busy = Instant::now();
+        }
+        if !self.tabs.is_empty() && self.busy.elapsed() < Duration::from_secs(8) && self.looked.elapsed() > Duration::from_millis(300) {
+            self.looked = Instant::now();
+            self.view().paint();
+            redraw |= self.capture();
+        }
+        redraw
+    }
+
+    fn done(&self) -> bool {
+        self.closed
     }
 }
 
@@ -278,12 +463,14 @@ fn run() -> Result<(), String> {
     let size = dpi::PhysicalSize::new(W as u32, (H - BAR) as u32);
     let context = Rc::new(SoftwareRenderingContext::new(size).map_err(|e| format!("rendering: {:?}", e))?);
     context.make_current().map_err(|e| format!("rendering: {:?}", e))?;
-    let servo = ServoBuilder::default().event_loop_waker(Box::new(Waker(pipe[1]))).build();
-    let seen = Rc::new(Seen::default());
+    // Cookies and site storage are kept here when the browser is closed.
+    let mut opts = Opts::default();
+    opts.config_dir = std::path::Path::new("/profile").is_dir().then(|| "/profile".into());
+    let servo = ServoBuilder::default().opts(opts).event_loop_waker(Box::new(Waker(pipe[1]))).build();
+    let shared = Rc::new(Shared { context, opened: RefCell::new(Vec::new()), changed: Cell::new(true) });
     let start = std::env::args().nth(1).and_then(|a| address(&a)).or_else(|| Url::parse(HOME).ok()).ok_or("no start page")?;
-    let view = WebViewBuilder::new(&servo, context.clone()).url(start).delegate(seen.clone()).build();
-
-    let mut browser = Browser { servo, view, context, seen, wake: pipe[0], page: Vec::new(), bar: String::new(), typing: false, pressed: false };
+    let mut browser = Browser { servo, shared, tabs: Vec::new(), active: 0, wake: pipe[0], page: Vec::new(), size: (W, H - BAR), bar: String::new(), typing: false, pressed: false, closed: false, busy: Instant::now(), looked: Instant::now() };
+    browser.open(start);
     app::run(&mut browser)
 }
 

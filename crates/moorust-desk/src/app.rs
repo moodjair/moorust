@@ -19,7 +19,13 @@ pub struct Press {
 }
 
 pub trait App {
+    /// The size the window opens with.
     fn size(&self) -> (i32, i32);
+    /// Applications that can change size say so and handle `resize`.
+    fn resizable(&self) -> bool {
+        false
+    }
+    fn resize(&mut self, _w: i32, _h: i32) {}
     fn title(&self) -> String;
     fn draw(&mut self, c: &mut Canvas);
     fn key(&mut self, press: Press);
@@ -58,6 +64,8 @@ struct State {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
     configured: bool,
+    /// The size the compositor last asked for.
+    wanted: (i32, i32),
     close_asked: bool,
     /// The compositor has let go of our one buffer.
     free: bool,
@@ -71,6 +79,7 @@ struct State {
     wheel: i32,
     moved: bool,
     released: bool,
+    button_down: bool,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for State {
@@ -123,8 +132,10 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for State {
 
 impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
     fn event(s: &mut Self, _: &xdg_toplevel::XdgToplevel, e: xdg_toplevel::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        if let xdg_toplevel::Event::Close = e {
-            s.close_asked = true;
+        match e {
+            xdg_toplevel::Event::Close => s.close_asked = true,
+            xdg_toplevel::Event::Configure { width, height, .. } => s.wanted = (width, height),
+            _ => {}
         }
     }
 }
@@ -173,11 +184,62 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 let double = s.last_click.is_some_and(|(t, px, py)| t.elapsed() < Duration::from_millis(500) && (px - x).abs() < 5 && (py - y).abs() < 5);
                 s.last_click = (!double).then(|| (Instant::now(), x, y));
                 s.clicks.push((x, y, double));
+                s.button_down = true;
             }
-            wl_pointer::Event::Button { button: 0x110, state: WEnum::Value(wl_pointer::ButtonState::Released), .. } => s.released = true,
+            wl_pointer::Event::Button { button: 0x110, state: WEnum::Value(wl_pointer::ButtonState::Released), .. } => (s.released, s.button_down) = (true, false),
             wl_pointer::Event::Axis { value, .. } => s.wheel += if value > 0.0 { 1 } else { -1 },
             _ => {}
         }
+    }
+}
+
+/// The pixels shared with the compositor.
+struct Pixels {
+    w: i32,
+    h: i32,
+    map: *mut u32,
+    pool: wl_shm_pool::WlShmPool,
+    buffer: wl_buffer::WlBuffer,
+    _file: File,
+}
+
+impl Pixels {
+    fn new(shm: &wl_shm::WlShm, qh: &QueueHandle<State>, w: i32, h: i32) -> Result<Pixels, String> {
+        let bytes = (w * h * 4) as usize;
+        // SAFETY: a new anonymous file, sized and then mapped; failures are checked.
+        let (file, map) = unsafe {
+            let fd = libc::memfd_create(c"window".as_ptr(), libc::MFD_CLOEXEC);
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            let file = File::from_raw_fd(fd);
+            if libc::ftruncate(fd, bytes as _) != 0 {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            let map = libc::mmap(std::ptr::null_mut(), bytes, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0);
+            if map == libc::MAP_FAILED {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            (file, map.cast::<u32>())
+        };
+        let pool = shm.create_pool(file.as_fd(), bytes as i32, qh, ());
+        let buffer = pool.create_buffer(0, w, h, w * 4, wl_shm::Format::Xrgb8888, qh, ());
+        Ok(Pixels { w, h, map, pool, buffer, _file: file })
+    }
+
+    fn canvas(&mut self) -> Canvas<'_> {
+        // SAFETY: the mapping holds exactly w x h pixels and lives as long as self.
+        let px = unsafe { std::slice::from_raw_parts_mut(self.map, (self.w * self.h) as usize) };
+        Canvas { px, w: self.w, h: self.h }
+    }
+}
+
+impl Drop for Pixels {
+    fn drop(&mut self) {
+        self.buffer.destroy();
+        self.pool.destroy();
+        // SAFETY: the mapping made in `new`.
+        unsafe { libc::munmap(self.map.cast(), (self.w * self.h * 4) as usize) };
     }
 }
 
@@ -205,28 +267,23 @@ pub fn run(app: &mut dyn App) -> Result<(), String> {
     }
 
     let (w, h) = app.size();
-    let bytes = (w * h * 4) as usize;
-    // SAFETY: a new anonymous file, sized and then mapped; failures are checked.
-    let (file, px) = unsafe {
-        let fd = libc::memfd_create(c"window".as_ptr(), libc::MFD_CLOEXEC);
-        if fd < 0 || libc::ftruncate(fd, bytes as _) != 0 {
-            return Err(std::io::Error::last_os_error().to_string());
-        }
-        let map = libc::mmap(std::ptr::null_mut(), bytes, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0);
-        if map == libc::MAP_FAILED {
-            return Err(std::io::Error::last_os_error().to_string());
-        }
-        (File::from_raw_fd(fd), std::slice::from_raw_parts_mut(map.cast::<u32>(), (w * h) as usize))
-    };
-    let pool = shm.create_pool(file.as_fd(), bytes as i32, &qh, ());
-    let buffer = pool.create_buffer(0, w, h, w * 4, wl_shm::Format::Xrgb8888, &qh, ());
-
+    if !app.resizable() {
+        top.set_min_size(w, h);
+        top.set_max_size(w, h);
+    }
+    let mut pixels = Pixels::new(&shm, &qh, w, h)?;
     let mut dirty = true;
     while !app.done() {
+        let (w, h) = s.wanted;
+        if app.resizable() && w > 0 && h > 0 && (w, h) != (pixels.w, pixels.h) {
+            pixels = Pixels::new(&shm, &qh, w.min(4096), h.min(4096))?;
+            app.resize(pixels.w, pixels.h);
+            (s.free, dirty) = (true, true);
+        }
         if dirty && s.free {
-            app.draw(&mut Canvas { px: &mut *px, w, h });
-            surface.attach(Some(&buffer), 0, 0);
-            surface.damage(0, 0, w, h);
+            app.draw(&mut pixels.canvas());
+            surface.attach(Some(&pixels.buffer), 0, 0);
+            surface.damage(0, 0, pixels.w, pixels.h);
             surface.commit();
             (s.free, dirty) = (false, false);
         }
@@ -241,20 +298,21 @@ pub fn run(app: &mut dyn App) -> Result<(), String> {
         let mut fds = [read.connection_fd().as_raw_fd(), app.fd().unwrap_or(-1)].map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
         // SAFETY: two valid pollfd; a negative one is ignored.
         unsafe { libc::poll(fds.as_mut_ptr(), 2, wait) };
-        if fds[0].revents != 0 {
+        let heard = fds[0].revents != 0;
+        if heard {
             read.read().map_err(|x| format!("the desktop went away: {}", x))?;
         } else {
             drop(read);
         }
         queue.dispatch_pending(&mut s).map_err(|x| e(&x))?;
-        if fds[1].revents != 0 || app.tick().is_some() {
-            dirty |= app.ready();
-        }
         if let Some((code, at)) = s.held {
-            if Instant::now() >= at {
+            if Instant::now() >= at && !heard {
                 s.keys.push(Press { code, mods: s.mods, locked: s.locked });
                 s.held = Some((code, Instant::now() + Duration::from_millis(33)));
             }
+        }
+        if fds[1].revents != 0 || app.tick().is_some() {
+            dirty |= app.ready();
         }
         for press in std::mem::take(&mut s.keys) {
             app.key(press);
@@ -262,6 +320,7 @@ pub fn run(app: &mut dyn App) -> Result<(), String> {
         }
         if std::mem::take(&mut s.moved) {
             app.motion(s.at.0, s.at.1);
+            dirty |= s.button_down;
         }
         for (x, y, double) in std::mem::take(&mut s.clicks) {
             app.click(x, y, double);
@@ -269,6 +328,7 @@ pub fn run(app: &mut dyn App) -> Result<(), String> {
         }
         if std::mem::take(&mut s.released) {
             app.release(s.at.0, s.at.1);
+            dirty = true;
         }
         let wheel = std::mem::take(&mut s.wheel);
         if wheel != 0 {

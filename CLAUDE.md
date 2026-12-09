@@ -29,7 +29,10 @@ v0.7.0 Complete: server features (`service`, `box`, logs, SNTP, console login, k
   - `moorust-svc` (`/bin/svc` + symlinks `service`, `svcd`, `ntp`)
   - `moorust-box` (`/bin/box`, containers)
   - `moorust-os` (`/bin/moorust`: `install`, `update`, `status`, `rollback`, `confirm`)
-- All 7 binaries are static-pie musl executables packed into `build/initramfs.cpio.gz` (about 8.4M with modules and installer files).
+  - `moorust-wifi` (`/bin/wifi`: TUI, nl80211, WPA2 and EAP-TTLS; test with `python3 tests/qemu.py wifi`, which needs the lts image)
+- Drivers: add new ones to `WANTED` in `scripts/fetch-kernel.sh`. They load on demand (`crates/moorust-sh/src/applets/modules.rs`); do not go back to loading everything. After touching it run the whole `tests/run.sh` (disks, USB, NICs and install depend on it).
+- WiFi: never add a way to skip server certificate verification, never reinstall keys on retransmitted handshake messages, and never retry a rejected password in a loop (accounts get locked).
+- All 8 binaries are static-pie musl executables packed into `build/initramfs.cpio.gz`.
 - The update path must never brick a remote server: keep `init=/init panic=10`, the trial boot and `moorust confirm`, and run `python3 tests/qemu.py install` after touching them.
 - `scripts/fetch-kernel.sh` verifies the Alpine signature (`scripts/verify-apk.py`, key in `scripts/keys/`). Never skip that check.
 - Shell applets live in `crates/moorust-sh/src/applets/`; when adding one, also add its name to `APPLETS` and to the symlink loop in `scripts/build-initramfs.sh`.

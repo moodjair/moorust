@@ -9,6 +9,7 @@ name = "sh"
 path = "src/main.rs"
 
 [dependencies]
+flate2 = "1"
 libc = "0.2"
 rustix = { version = "0.38", features = ["event", "fs", "mount", "process", "pty", "stdio", "system", "termios", "thread", "time"] }
 sha2 = "0.11"

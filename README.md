@@ -56,6 +56,45 @@ Needs `grub-pc-bin`, `grub-efi-amd64-bin`, `xorriso` and `mtools` on the build h
 
 ---
 
+## Drivers and memory
+
+Only the drivers for hardware that is present are loaded, at boot and when something is
+plugged in later (`modprobe --watch`). The kernel asks `modprobe` for the rest (file
+systems, firewall, encryption) when first used. Module files stay compressed in RAM. A
+module that nothing asks for can be named in `/etc/modules`. In a 1 GiB VM an idle system
+uses about 160 MiB with the `lts` kernel.
+
+## WiFi
+
+Run `wifi` for a full-screen list of networks: choose one, type the password, done. The
+choice is saved in `/etc/wifi.conf` (root only) and reconnected at every boot; on a live
+USB it persists once `moorust usb-data` has been run. Everything is written in Rust: no
+wpa_supplicant.
+
+```
+wifi                      interactive screen
+wifi scan | status
+wifi connect "Name"       WPA2 password network
+wifi connect "Name" --identity user@example.com --domain example.com [--ca file.pem]
+wifi forget "Name"
+```
+
+- **Supported:** open, WPA2-Personal (also with protected management frames) and
+  WPA2-Enterprise with EAP-TTLS + MSCHAPv2.
+- **Not supported:** WPA3 (SAE), WEP, PEAP, certificate logins (EAP-TLS), captive portals.
+- **Enterprise server check:** the login server's certificate is always verified, by CA
+  and domain or by a SHA-256 fingerprint you confirm. A server that fails the check never
+  receives the password.
+- **Stored secrets:** WPA2 keeps the derived key and Enterprise the NT hash, not the
+  password. Either is still enough to join the network, so protect the file.
+- **Adapters:** Realtek USB `rtw89` (8851B, 8852A, 8852B; includes the D-Link 2001:3321)
+  and Intel `iwlwifi` (3168, 7265D, 8260, 8265, 9000, 9260, AX200, AX201) on the `lts`
+  image. When no adapter is recognised, `wifi` lists the device IDs it sees. Other chips need their module and firmware added to
+  `scripts/fetch-kernel.sh`.
+- **Limits:** tested against hostapd on a simulated radio, not yet on a physical adapter.
+  The TLS cryptography (`rustls-rustcrypto`) is an alpha release without an audit. With a
+  LAN cable also connected, traffic keeps using the cable.
+
 ## Running a server
 
 Attach a persistent disk (below): programs go in `/data`, logs in `/var/log`.

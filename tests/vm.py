@@ -25,7 +25,7 @@ def user_nic(name='net0', ssh_port=None):
             '-device', 'virtio-net-pci,netdev=%s' % name]
 
 
-def initrd_with(directory, files):
+def initrd_with(directory, files, base=None, executable=()):
     """A copy of the image with extra files, appended as a second cpio archive.
 
     `files` maps a path inside the guest to its bytes; the real image is not touched.
@@ -37,12 +37,14 @@ def initrd_with(directory, files):
         os.makedirs(os.path.dirname(full), exist_ok=True)
         with open(full, 'wb') as f:
             f.write(data)
+        if path in executable:
+            os.chmod(full, 0o755)
     names = subprocess.run(['find', '.'], cwd=tree, capture_output=True, check=True).stdout
     archive = subprocess.run(['cpio', '-o', '-H', 'newc', '-R', '0:0', '--quiet'], cwd=tree,
                              input=names, capture_output=True, check=True).stdout
     out = directory + '/initramfs.cpio.gz'
-    with open(INITRD, 'rb') as base, open(out, 'wb') as f:
-        f.write(base.read())
+    with open(base or INITRD, 'rb') as first, open(out, 'wb') as f:
+        f.write(first.read())
         f.write(gzip.compress(archive))
     return out
 

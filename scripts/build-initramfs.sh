@@ -41,15 +41,16 @@ cp "$BIN_DIR/sshd" "$ROOTFS_DIR/bin/sshd"
 cp "$BIN_DIR/svc" "$ROOTFS_DIR/bin/svc"
 cp "$BIN_DIR/box" "$ROOTFS_DIR/bin/box"
 cp "$BIN_DIR/moorust" "$ROOTFS_DIR/bin/moorust"
+cp "$BIN_DIR/wifi" "$ROOTFS_DIR/bin/wifi"
 
 chmod 0755 "$ROOTFS_DIR/init" "$ROOTFS_DIR/bin/sh" "$ROOTFS_DIR/bin/netctl" "$ROOTFS_DIR/bin/sshd" "$ROOTFS_DIR/bin/svc" \
-    "$ROOTFS_DIR/bin/box" "$ROOTFS_DIR/bin/moorust"
+    "$ROOTFS_DIR/bin/box" "$ROOTFS_DIR/bin/moorust" "$ROOTFS_DIR/bin/wifi"
 chmod 0700 "$ROOTFS_DIR/etc/ssh"
 
 # Multi-call applets handled by /bin/sh (list mirrors APPLETS in moorust-sh)
 for applet in '[' basename cat chmod chown clear cp cut date df dirname dmesg \
     du echo edit env false find free grep halt head htop id insmod kill \
-    killall less ln ls lsmod mc mkdir more mount mv nano poweroff printf ps \
+    killall less ln ls lsmod mc mkdir modprobe more mount mv nano poweroff printf ps \
     pwd readlink realpath reboot rm rmdir rmmod sed seq sha256sum sleep sort \
     stat sync tail tee test top touch tr true umount uname uniq uptime wc \
     which whoami xargs yes; do
@@ -135,7 +136,16 @@ if [ -f "$AUTH_DST" ]; then
 fi
 
 if [ -d "$MODULES_DIR" ]; then
-    cp "$MODULES_DIR"/*.ko "$ROOTFS_DIR/lib/modules/" 2>/dev/null || true
+    if [ ! -f "$MODULES_DIR/modules.dep" ]; then
+        echo "[build] $MODULES_DIR is from an older version: run scripts/fetch-kernel.sh again" >&2
+        exit 1
+    fi
+    cp "$MODULES_DIR"/*.ko.gz "$MODULES_DIR/modules.dep" "$MODULES_DIR/modules.alias" "$ROOTFS_DIR/lib/modules/"
+    FIRMWARE_DIR="$(dirname "$MODULES_DIR")/firmware"
+    if [ -d "$FIRMWARE_DIR" ]; then
+        mkdir -p "$ROOTFS_DIR/lib/firmware"
+        cp -a "$FIRMWARE_DIR/." "$ROOTFS_DIR/lib/firmware/"
+    fi
 fi
 
 mkdir -p "$(dirname "$OUTPUT")"

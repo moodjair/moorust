@@ -8,6 +8,7 @@ import hashlib
 import http.server
 import io
 import os
+import re
 import shutil
 import signal
 import socket
@@ -22,6 +23,7 @@ import urllib.request
 
 from common import ANSI, ROOT, check, finish
 from vm import VM, free_port, initrd_with, user_nic
+import wifi
 
 # On disk, not /tmp: that is often held in RAM, and an installed test disk takes gigabytes.
 os.makedirs(ROOT + '/build', exist_ok=True)
@@ -765,7 +767,152 @@ def usb():
     session('next boot', kept)
 
 
-GROUPS = {'usb': usb, 'firewall': firewall, 'install': install, 'box': box, 'server': server, 'basic': basic, 'storage': storage, 'router': router, 'iso': iso}
+def wifi_vm():
+    """The real-hardware kernel with a simulated radio."""
+    initrd = wifi.build_initrd(WORK, ROOT + '/build/lts/initramfs.cpio.gz')
+    return ['-kernel', ROOT + '/build/lts/bzImage', '-initrd', initrd, '-m', '768M',
+            '-append', 'console=ttyS0 panic=10']
+
+
+def usb_eject():
+    """Hotplug, and the SCSI eject that switches adapters out of "CD" mode."""
+    disc = WORK + '/driver-cd.iso'
+    with open(disc, 'wb') as f:
+        f.write(b'x' * 2048 * 64)
+    mon = WORK + '/eject.sock'
+    vm = VM(extra=['-device', 'qemu-xhci', '-drive', 'if=none,id=cd,media=cdrom,format=raw,file=' + disc,
+                   '-device', 'usb-storage,drive=cd,removable=on',
+                   '-monitor', 'unix:%s,server,nowait' % mon])
+    try:
+        if not check('boots', vm.wait_boot(), vm.log):
+            return
+        out = vm.run('sleep 5; cat /sys/class/block/sr0/size', 60)
+        check('the virtual CD is there', re.search(r'^[1-9][0-9]*\s*$', out, re.M), out)
+        out = vm.run('wifi usb-eject 1111:2222')
+        check('other devices are left alone', 'no drive on USB device' in out, out)
+        out = vm.run('wifi usb-eject 46f4:0001; sleep 3; head -c 16 /dev/sr0', 60)
+        check('the eject command opens the drive', 'No medium' in out, out)
+
+        loaded = vm.run('cat /proc/modules')
+        extra = [m for m in ('e1000', 'nvme', 'mlx5_core', 'megaraid_sas', 'bnxt_en', 'vmxnet3')
+                 if re.search('^%s ' % m, loaded, re.M)]
+        check('drivers for absent hardware are not loaded', not extra and 'virtio_net' in loaded,
+              str(extra) + loaded)
+        monitor(mon, 'device_add e1000,id=hot')
+        out = vm.run('sleep 8; cat /proc/modules; ls /sys/class/net', 60)
+        check('a card plugged in later gets its driver',
+              re.search('^e1000 ', out, re.M) and 'eth1' in out, out)
+    finally:
+        vm.kill()
+
+
+def wireless():
+    """WPA2, PMF and Enterprise logins against a real hostapd."""
+    if not os.path.exists(ROOT + '/build/lts/initramfs.cpio.gz'):
+        check('lts image present', False, 'KERNEL_FLAVOR=lts ./scripts/make-iso.sh')
+        return
+    # The access point logs to a second serial port, which the host can read.
+    ap_log = WORK + '/hostapd.log'
+    vm = VM(boot=wifi_vm() + ['-serial', 'mon:stdio', '-serial', 'file:' + ap_log])
+    try:
+        if not check('boots', vm.wait_boot(300), vm.log):
+            return
+        out = vm.run('modprobe rtw89_8852au rtw89_8852bu rtw89_8851bu iwlmvm && echo all-loaded', 120)
+        check('all wireless drivers load', re.search(r'^all-loaded', out, re.M), out)
+        out = vm.run('ls /sys/class/net')
+        if not check('the simulated radios exist', 'wlan0' in out and 'wlan1' in out, out + vm.log[-2000:]):
+            return
+
+        def access_point(kind):
+            vm.run('kill $(ps | grep "[h]ostapd " | sed "s/^ *//" | cut -d" " -f1); sleep 1')
+            # In the foreground mode its output is not discarded.
+            out = vm.run('hostapd /etc/hostapd/%s.conf > /dev/ttyS1 2>&1 & sleep 3' % kind, 40)
+            return out
+
+        def connect(arguments, password, expect, timeout=100):
+            vm.send('wifi connect %s\r' % arguments, 40, r'Password: ')
+            return vm.send(password + '\r', timeout, expect + r'[\s\S]*# $')
+
+        def station_log():
+            if not os.path.exists(ap_log):
+                return ''
+            with open(ap_log, errors='replace') as f:
+                return f.read()
+
+        def encrypted_traffic():
+            """Frames from the station arrive at the access point, so the keys match."""
+            count = 'cat /sys/class/net/wlan1/statistics/rx_packets'
+            before = int(vm.run(count).split()[-1])
+            vm.run('netctl dhclient wlan0 > /dev/null 2>&1', 60)
+            return int(vm.run(count).split()[-1]) > before
+
+        out = access_point('psk')
+        running = vm.run('hostapd_cli -p /run/hostapd -i wlan1 status | grep state')
+        if not check('the test access point is up', 'state=ENABLED' in running, out + running):
+            return
+        out = vm.run('wifi scan', 40)
+        check('scan lists the network', 'Rumah Uji' in out and 'WPA2' in out, out)
+
+        out = connect('"Rumah Uji"', 'sandi-yang-salah', r'wifi: ')
+        check('a wrong WPA2 password is reported', 'wrong password' in out or 'no answer' in out, out)
+        out = vm.run('ls /etc/wifi.conf')
+        check('and nothing is saved', 'No such file' in out, out)
+
+        out = connect('"Rumah Uji"', wifi.PASSWORD, r'connected to Rumah Uji on wlan0')
+        check('WPA2 connects', 'connected to Rumah Uji on wlan0' in out, out + station_log())
+        out = vm.run('hostapd_cli -p /run/hostapd -i wlan1 all_sta | grep flags')
+        check('the access point sees an authorised station', '[AUTHORIZED]' in out, out)
+        check('encrypted traffic gets through', encrypted_traffic())
+        out = vm.run('cat /etc/wifi.conf; ls -l /etc/wifi.conf')
+        check('the password is not stored, the file is private',
+              wifi.PASSWORD not in out and '-rw-------' in out, out)
+        out = vm.run('sleep 30; wifi status', 60)
+        check('group key renewal is answered',
+              'connected to Rumah Uji' in out and 'group key handshake completed' in station_log(),
+              out + station_log()[-2000:])
+        check('traffic still works after the renewal', encrypted_traffic())
+        out = vm.run('hostapd_cli -p /run/hostapd -i wlan1 deauthenticate $(cat /sys/class/net/wlan0/address);'
+                     ' sleep 12; wifi status', 60)
+        check('reconnects after being thrown off', 'connected to Rumah Uji' in out, out)
+        vm.run('wifi forget "Rumah Uji"')
+
+        access_point('pmf')
+        out = connect('"Rumah PMF"', wifi.PASSWORD, r'connected to Rumah PMF on')
+        check('protected management frames (SHA-256) connect', 'connected to Rumah PMF' in out,
+              out + station_log())
+        check('PMF traffic gets through', encrypted_traffic())
+        vm.run('wifi forget "Rumah PMF"')
+
+        access_point('eap')
+        base = '"Kantor Uji" --identity %s' % wifi.USER
+        out = connect(base + ' --domain lain.test --ca /etc/hostapd/test-ca.pem', wifi.USER_PASSWORD,
+                      r'wifi: [\s\S]*sha256')
+        check('a server for another domain is refused', 'not for lain.test' in out, out)
+        out = connect(base + ' --domain contoh.test', wifi.USER_PASSWORD, r'wifi: [\s\S]*sha256')
+        check('an unknown certificate authority is refused', 'UnknownIssuer' in out, out)
+        good = base + ' --domain contoh.test --ca /etc/hostapd/test-ca.pem'
+        out = connect(good, 'sandi-salah', r'wifi: ')
+        check('a wrong Enterprise password is reported', 'wrong user name' in out, out)
+        out = connect(good, wifi.USER_PASSWORD, r'connected to Kantor Uji on')
+        check('Enterprise EAP-TTLS/MSCHAPv2 connects', 'connected to Kantor Uji' in out,
+              out + station_log())
+        check('Enterprise traffic gets through', encrypted_traffic())
+        out = vm.run('cat /etc/wifi.conf')
+        check('only the NT hash is stored', wifi.USER_PASSWORD not in out and 'nt-hash' in out, out)
+        vm.run('wifi forget "Kantor Uji"')
+
+        out = connect(base + ' --domain lain.test', wifi.USER_PASSWORD, r'sha256: [0-9a-f]{64}')
+        pin = out.split('sha256:')[-1].split()[0]
+        out = connect(base + ' --pin ' + pin, wifi.USER_PASSWORD, r'connected to Kantor Uji on')
+        check('a certificate trusted by fingerprint connects', 'connected to Kantor Uji' in out, out)
+        out = vm.run('dmesg | grep -c "Call Trace"')
+        check('no kernel errors', re.search(r'^0\s*$', out, re.M) and 'Kernel panic' not in vm.log,
+              out + vm.log)
+    finally:
+        vm.kill()
+
+
+GROUPS = {'eject': usb_eject, 'wifi': wireless, 'usb': usb, 'firewall': firewall, 'install': install, 'box': box, 'server': server, 'basic': basic, 'storage': storage, 'router': router, 'iso': iso}
 
 if __name__ == '__main__':
     try:

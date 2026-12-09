@@ -2,6 +2,7 @@ mod storage;
 mod tune;
 
 use std::fs;
+use std::time::Instant;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -10,7 +11,7 @@ use std::time::Duration;
 
 use rustix::mount::{mount, MountFlags};
 use rustix::process::{waitpid, Pid, WaitOptions};
-use rustix::system::{finit_module, reboot, sethostname, uname, RebootCommand};
+use rustix::system::{reboot, sethostname, uname, RebootCommand};
 
 struct MountSpec {
     source: &'static str,
@@ -114,23 +115,40 @@ fn print_banner() {
     println!();
 }
 
-fn load_kernel_modules() {
-    let Ok(entries) = fs::read_dir("/lib/modules") else {
-        return;
-    };
-    let mut paths: Vec<_> = entries
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("ko"))
-        .collect();
-    paths.sort();
+/// Start the program that loads drivers for the hardware present and plugged in later,
+/// and wait until those present now are in (disks must exist before they are mounted).
+fn load_kernel_modules() -> Option<Child> {
+    // The kernel runs this when it needs a filesystem, a firewall expression and so on.
+    let _ = fs::write("/proc/sys/kernel/modprobe", "/bin/modprobe");
+    if fs::metadata("/lib/modules/modules.dep").is_err() {
+        return None;
+    }
+    let mut child = spawn_watcher()?;
+    let end = Instant::now() + Duration::from_secs(25);
+    while fs::metadata("/run/modules.settled").is_err() && Instant::now() < end {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    Some(child)
+}
 
-    for path in paths {
-        if let Ok(file) = fs::File::open(&path) {
-            if let Err(err) = finit_module(&file, c"", 0) {
-                if err != rustix::io::Errno::EXIST && err != rustix::io::Errno::NODEV {
-                    eprintln!("[init] module {} failed: {}", path.display(), err);
-                }
-            }
+fn spawn_watcher() -> Option<Child> {
+    Command::new("/bin/modprobe")
+        .arg("--watch")
+        .env("PATH", "/bin")
+        .spawn()
+        .map_err(|e| eprintln!("[init] failed to start modprobe: {}", e))
+        .ok()
+}
+
+/// Modules named in /etc/modules are loaded even without matching hardware.
+fn load_listed_modules() {
+    let list = fs::read_to_string("/etc/modules").unwrap_or_default();
+    for name in list.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        if let Err(e) = Command::new("/bin/modprobe").arg(name).status() {
+            eprintln!("[init] modprobe {}: {}", name, e);
         }
     }
 }
@@ -264,6 +282,7 @@ fn supervise_forever() -> ! {
     let mut router: Option<Child> = None;
     let mut services: Option<Child> = None;
     let mut confirming = false;
+    let mut wireless: Option<Child> = None;
     let mut sshd: Option<Child> = spawn_service("/bin/sshd");
     let mut shell: Option<Child> = spawn_console_shell();
 
@@ -289,8 +308,21 @@ fn supervise_forever() -> ! {
             services = None;
         }
 
+        if wireless.as_mut().is_some_and(|c| !matches!(c.try_wait(), Ok(None))) {
+            wireless = None;
+        }
+
         reap_zombies();
 
+        // `wifi` saves networks here; the daemon connects while the file exists.
+        if wireless.is_none() && fs::metadata("/etc/wifi.conf").is_ok() {
+            wireless = Command::new("/bin/wifi")
+                .arg("daemon")
+                .env("PATH", "/bin")
+                .spawn()
+                .map_err(|e| eprintln!("[init] failed to start wifi: {}", e))
+                .ok();
+        }
         if services.is_none() {
             services = spawn_service("/bin/svcd");
         }
@@ -326,9 +358,11 @@ fn main() {
             libc::signal(signal, request_shutdown as extern "C" fn(libc::c_int) as libc::sighandler_t)
         };
     }
-    load_kernel_modules();
+    // Kept for as long as init runs; if it dies, hardware plugged in later is ignored.
+    let _watcher = load_kernel_modules();
     // Before anything reads /etc.
     let disk = storage::mount_persistent();
+    load_listed_modules();
     if let Ok(name) = fs::read_to_string("/etc/hostname") {
         let _ = sethostname(name.trim().as_bytes());
     }

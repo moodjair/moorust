@@ -8,6 +8,7 @@ members = [
     "crates/moorust-svc",
     "crates/moorust-box",
     "crates/moorust-os",
+    "crates/moorust-wifi",
 ]
 
 [profile.release]

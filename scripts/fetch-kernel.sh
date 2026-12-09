@@ -22,7 +22,10 @@ WANTED="virtio_pci virtio_net virtio_blk virtio_scsi
     ahci nvme sd_mod sr_mod usb_storage uas xhci_pci ehci_pci usbhid hid_generic
     ext4 overlay vfat nls_cp437 nls_ascii nls_iso8859_1 nls_utf8 isofs
     nf_tables nft_ct nft_nat nft_masq nft_chain_nat
-    simpledrm bochs virtio_gpu"
+    simpledrm bochs virtio_gpu
+    af_packet rfkill cfg80211 mac80211 ccm cmac gcm ctr ghash_generic
+    rtw89_8852au rtw89_8852bu rtw89_8851bu
+    iwlwifi iwlmvm"
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -64,11 +67,58 @@ tar -xzf "$WORK/$PKG" -C "$WORK" -T "$WORK/files" 2>/dev/null
 
 rm -rf "$OUT/modules"
 mkdir -p "$OUT/modules"
-index=0
-while read -r path; do
-    index=$((index + 1))
-    name="$(basename "$path" .gz)"
-    gzip -dc "$WORK/lib/modules/$KVER/$path" > "$OUT/modules/$(printf '%03d' "$index")-$name"
-done < "$WORK/order"
+# Kept compressed; modprobe unpacks them. Names use '_' as the kernel does.
+awk '{ file = $1; name = file; sub(/.*\//, "", name); sub(/\.ko.*/, "", name); gsub(/-/, "_", name); print file, name }' \
+    "$WORK/order" > "$WORK/names"
+while read -r path name; do
+    cp "$WORK/lib/modules/$KVER/$path" "$OUT/modules/$name.ko.gz"
+done < "$WORK/names"
+# Dependencies and device aliases, for the shipped modules only.
+awk '
+    function norm(path,   n) { n = path; sub(/.*\//, "", n); sub(/\.ko.*/, "", n); gsub(/-/, "_", n); return n }
+    FNR == NR { shipped[$2] = 1; next }
+    { m = $1; sub(/:$/, "", m); m = norm(m); if (!(m in shipped)) next
+      line = m ":"; for (i = 2; i <= NF; i++) line = line " " norm($i); print line }
+' "$WORK/names" "$WORK/modules.dep" > "$OUT/modules/modules.dep"
+tar -xzf "$WORK/$PKG" -O "lib/modules/$KVER/modules.alias" 2>/dev/null > "$WORK/modules.alias"
+awk 'FNR == NR { shipped[$2] = 1; next } $1 == "alias" && ($NF in shipped)' \
+    "$WORK/names" "$WORK/modules.alias" > "$OUT/modules/modules.alias"
+index="$(wc -l < "$WORK/names")"
+
+rm -rf "$OUT/firmware" "$OUT/test-modules"
+if grep -q 'cfg80211' "$WORK/order"; then
+    # Firmware for the wireless adapters, and the signed list of legal radio channels.
+    # Intel: the newest file this kernel can use for each common chip, 7th gen and up.
+    intel=""
+    for chip in 3168-29 7265D-29 8000C-36 8265-36 9000-pu-b0-jf-b0-46 9260-th-b0-jf-b0-46 \
+        cc-a0-77 QuZ-a0-hr-b0-77 QuZ-a0-jf-b0-77; do
+        intel="$intel lib/firmware/*iwlwifi-$chip.ucode.zst"
+    done
+    for entry in "linux-firmware-rtw89:lib/firmware/rtw89/rtw885[12]*" \
+        "linux-firmware-intel:$intel" \
+        "wireless-regdb:lib/firmware/regulatory.db*"; do
+        name="${entry%%:*}"
+        patterns="${entry#*:}"
+        version="$(python3 "$VERIFY" index "$WORK/APKINDEX.tar.gz" "$name")"
+        curl -fsSL "$MIRROR/$name-$version.apk" -o "$WORK/$name.apk"
+        python3 "$VERIFY" package "$WORK/APKINDEX.tar.gz" "$name" "$WORK/$name.apk"
+        mkdir -p "$WORK/fw"
+        # The patterns are for tar, not for this shell to expand.
+        set -f
+        tar -xzf "$WORK/$name.apk" -C "$WORK/fw" --wildcards $patterns 2>/dev/null
+        set +f
+    done
+    mkdir -p "$OUT/firmware"
+    cp -a "$WORK/fw/lib/firmware/." "$OUT/firmware/"
+    echo "[kernel] Wireless firmware: $(du -sh "$OUT/firmware" | cut -f1)"
+    # A simulated radio for the tests only; never part of the system image.
+    hwsim="$(grep '/mac80211_hwsim\.ko' "$WORK/modules.dep" | head -n 1 | cut -d: -f1)"
+    if [ -n "$hwsim" ]; then
+        mkdir -p "$OUT/test-modules"
+        tar -xzf "$WORK/$PKG" -O "lib/modules/$KVER/$hwsim" 2>/dev/null \
+            > "$OUT/test-modules/mac80211_hwsim.ko.gz"
+        echo "mac80211_hwsim: mac80211 cfg80211 rfkill" > "$OUT/test-modules/modules.dep"
+    fi
+fi
 
 echo "[kernel] Done: $OUT/bzImage ($(du -h "$OUT/bzImage" | cut -f1)), $index modules ($(du -sh "$OUT/modules" | cut -f1))"

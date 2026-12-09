@@ -1,6 +1,7 @@
 //! Multi-call applets: every command here is reachable as `/bin/<name>` (symlink to `sh`).
 
 mod files;
+mod modules;
 mod system;
 mod text;
 
@@ -13,6 +14,7 @@ pub const APPLETS: &[&str] = &[
     "[", "basename", "cat", "chmod", "chown", "clear", "cp", "cut", "date", "df", "dirname",
     "dmesg", "du", "echo", "edit", "env", "false", "find", "free", "grep", "halt", "head",
     "htop", "id", "insmod", "kill", "killall", "less", "ln", "ls", "lsmod", "mc", "mkdir",
+    "modprobe",
     "more", "mount", "mv", "nano", "poweroff", "printf", "ps", "pwd", "readlink", "realpath",
     "reboot", "rm", "rmdir", "rmmod", "sed", "seq", "sha256sum", "sleep", "sort", "stat",
     "sync", "tail", "tee", "test", "top", "touch", "tr", "true", "umount", "uname", "uniq",

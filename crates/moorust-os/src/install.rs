@@ -90,6 +90,7 @@ pub fn keep_settings(data: &str, enable_firewall: bool) -> Result<(), String> {
     for path in [
         "etc/ssh",
         "etc/network.conf",
+        "etc/wifi.conf",
         "etc/hostname",
         "etc/router.conf",
         "etc/firewall.conf",

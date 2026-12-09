@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustix::fs::{open, statvfs, Mode, OFlags};
-use rustix::system::{finit_module, reboot, uname, RebootCommand};
+use rustix::system::{reboot, uname, RebootCommand};
 
 use super::Opts;
 use crate::cmds::format_bytes;
@@ -74,6 +74,7 @@ pub fn run(name: &str, args: &[String]) -> Option<Res> {
         "umount" => umount(args),
         "lsmod" => lsmod(),
         "insmod" => insmod(args),
+        "modprobe" => super::modules::modprobe(args),
         "rmmod" => rmmod(args),
         _ => return None,
     })
@@ -761,9 +762,7 @@ fn lsmod() -> Res {
 
 fn insmod(args: &[String]) -> Res {
     let path = args.first().ok_or("usage: insmod FILE.ko [params]")?;
-    let file = fs::File::open(path).map_err(|e| format!("{}: {}", path, e))?;
-    let params = CString::new(args[1..].join(" ")).map_err(|e| e.to_string())?;
-    finit_module(&file, &params, 0).map_err(|e| format!("{}: {}", path, io::Error::from(e)))?;
+    super::modules::insert(Path::new(path), &super::modules::params(&args[1..])?)?;
     Ok(0)
 }
 

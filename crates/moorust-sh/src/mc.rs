@@ -11,6 +11,8 @@ use std::process::Command;
 use crate::applets::fmt_time;
 use crate::cmds::{copy_recursive, move_path, remove_path};
 use crate::regex::glob_match;
+use crate::remote::{self, Remote};
+use crate::subshell::Subshell;
 use crate::term::{
     self, is_tty_stdin, str_width, term_size, truncate_pad, truncate_width, write_out,
     AltScreenGuard, Key, RawModeGuard,
@@ -35,6 +37,7 @@ enum Action {
     Invert,
     Chmod,
     Symlink,
+    Link,
     Hidden,
     Separator,
 }
@@ -50,6 +53,7 @@ const PANEL_MENU: &[MenuItem] = &[
     ("Sort by modify time", "", Action::Sort(Sort::Time)),
     ("Reverse order", "", Action::Reverse),
     SEPARATOR,
+    ("Remote link (ssh)...", "M-l", Action::Link),
     ("Reread", "^R", Action::Reread),
 ];
 
@@ -138,6 +142,11 @@ struct Panel {
     tagged: BTreeSet<String>,
     sort: Sort,
     reverse: bool,
+    /// Set while the panel shows a directory on another machine (over ssh).
+    remote: Option<Remote>,
+    /// Where to go back to when the remote link is closed.
+    local_dir: PathBuf,
+    error: Option<String>,
 }
 
 fn read_entry(dir: &Path, name: String) -> Option<Entry> {
@@ -182,6 +191,9 @@ fn read_entry(dir: &Path, name: String) -> Option<Entry> {
 impl Panel {
     fn new(cwd: PathBuf) -> Panel {
         let mut p = Panel {
+            local_dir: cwd.clone(),
+            remote: None,
+            error: None,
             cwd,
             entries: Vec::new(),
             selected: 0,
@@ -196,14 +208,35 @@ impl Panel {
 
     fn reload(&mut self, hidden: bool) {
         let current = self.current().map(|e| e.name.clone());
-        let mut v: Vec<Entry> = fs::read_dir(&self.cwd)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| hidden || !n.starts_with('.'))
-            .filter_map(|n| read_entry(&self.cwd, n))
-            .collect();
+        let mut v: Vec<Entry> = if let Some(r) = &self.remote {
+            match r.list(&self.cwd) {
+                Ok(list) => list
+                    .into_iter()
+                    .filter(|e| hidden || !e.name.starts_with('.'))
+                    .map(|e| Entry {
+                        marker: if e.is_dir { '/' } else if e.mode & 0o111 != 0 { '*' } else { ' ' },
+                        name: e.name,
+                        is_dir: e.is_dir,
+                        size: e.size,
+                        mtime: e.mtime,
+                        mode: e.mode,
+                    })
+                    .collect(),
+                Err(e) => {
+                    self.error = Some(e.to_string());
+                    Vec::new()
+                }
+            }
+        } else {
+            fs::read_dir(&self.cwd)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| hidden || !n.starts_with('.'))
+                .filter_map(|n| read_entry(&self.cwd, n))
+                .collect()
+        };
         let (sort, reverse) = (self.sort, self.reverse);
         v.sort_by(|a, b| {
             let ext = |n: &str| n.rsplit_once('.').map(|x| x.1.to_string()).unwrap_or_default();
@@ -217,7 +250,10 @@ impl Panel {
             let ord = if reverse { ord.reverse() } else { ord };
             b.is_dir.cmp(&a.is_dir).then(ord)
         });
-        if self.cwd.parent().is_some() {
+        if self.remote.is_some() {
+            // The first "/" of a remote tree leads back to the local directory.
+            v.insert(0, Entry { name: "..".into(), is_dir: true, size: 0, mtime: 0, mode: 0o755, marker: '/' });
+        } else if self.cwd.parent().is_some() {
             if let Some(mut up) = read_entry(&self.cwd, "..".into()) {
                 up.marker = '/';
                 v.insert(0, up);
@@ -243,8 +279,18 @@ impl Panel {
     }
 
     fn chdir(&mut self, to: &Path, hidden: bool) -> io::Result<()> {
-        let target = fs::canonicalize(self.cwd.join(to))?;
-        fs::read_dir(&target)?;
+        let target = match &self.remote {
+            Some(r) => {
+                let t = remote::join(&self.cwd, to);
+                r.list(&t)?;
+                t
+            }
+            None => {
+                let t = fs::canonicalize(self.cwd.join(to))?;
+                fs::read_dir(&t)?;
+                t
+            }
+        };
         // Going up leaves the cursor on the directory we came from.
         let came_from = (self.cwd.parent() == Some(&target))
             .then(|| self.cwd.file_name().map(|n| n.to_string_lossy().into_owned()))
@@ -301,6 +347,10 @@ struct Mc {
     prefix_x: bool,
     quit: bool,
     raw: Option<RawModeGuard>,
+    /// The shell shown by Ctrl+O.
+    subshell: Option<Subshell>,
+    /// Hide what is typed in the input box (passwords).
+    mask: bool,
 }
 
 /// Centred dialog box. Returns the screen position of the first body line.
@@ -353,6 +403,10 @@ impl Mc {
         for p in &mut self.panels {
             p.reload(self.hidden);
         }
+        let errors: Vec<String> = self.panels.iter_mut().filter_map(|p| p.error.take()).collect();
+        for e in errors {
+            self.error(e);
+        }
     }
 
     // ───────────── drawing ─────────────
@@ -387,7 +441,10 @@ impl Mc {
             s
         };
 
-        let path = p.cwd.display().to_string();
+        let path = match &p.remote {
+            Some(r) => format!("{}:{}", r.label(), p.cwd.display()),
+            None => p.cwd.display().to_string(),
+        };
         let shown: String = if str_width(&path) > inner.saturating_sub(3) {
             let skip = path.chars().count() + 4 - inner.min(path.chars().count() + 4);
             format!("~{}", path.chars().skip(skip).collect::<String>())
@@ -477,6 +534,8 @@ impl Mc {
             truncate_pad(&info, inner)
         ));
         let free = rustix::fs::statvfs(&p.cwd)
+            .ok()
+            .filter(|_| p.remote.is_none())
             .map(|s| {
                 format!(
                     " {}/{} free ",
@@ -514,7 +573,11 @@ impl Mc {
             format!("Search: {}", q)
         } else {
             let host = rustix::system::uname().nodename().to_string_lossy().into_owned();
-            format!("root@{}:{}# ", host, self.panels[self.active].cwd.display())
+            let p = &self.panels[self.active];
+            match &p.remote {
+                Some(r) => format!("{}:{}# ", r.label(), p.cwd.display()),
+                None => format!("root@{}:{}# ", host, p.cwd.display()),
+            }
         };
         // Message line sits above the key bar only when there is something to say.
         let prompt = if self.message.is_empty() || !self.command.buf.is_empty() {
@@ -562,6 +625,7 @@ impl Mc {
             let mut f = self.screen();
             let width = term_size().0.saturating_sub(12).clamp(20, 70);
             let (view, at) = input.view(width);
+            let view = if self.mask { "*".repeat(view.chars().count()) } else { view };
             let body = vec![
                 label.to_string(),
                 truncate_pad(&view, width),
@@ -678,6 +742,14 @@ impl Mc {
         let words: Vec<&str> = line.split_whitespace().collect();
         if let Some(&"cd") = words.first() {
             let to = words.get(1).copied().unwrap_or("/root");
+            if words.get(1).is_some() && remote::parse(to).is_some() {
+                self.link(Some(to.to_string()));
+                return;
+            }
+            if self.panels[self.active].remote.is_some() && (words.len() == 1 || to == "local") {
+                self.unlink();
+                return;
+            }
             let hidden = self.hidden;
             if let Err(e) = self.panel().chdir(Path::new(to), hidden) {
                 self.error(format!("cd {}: {}", to, e));
@@ -685,6 +757,10 @@ impl Mc {
             return;
         }
         if matches!(words.first(), Some(&"exit")) {
+            return;
+        }
+        if self.panels[self.active].remote.is_some() {
+            self.error("Commands run on this machine. Ctrl+O opens a shell on the remote one.".into());
             return;
         }
         let cwd = self.panels[self.active].cwd.clone();
@@ -722,6 +798,10 @@ impl Mc {
         if e.is_dir {
             return;
         }
+        if p.remote.is_some() {
+            self.remote_view_or_edit(edit);
+            return;
+        }
         // Devices and pipes would block or never end.
         let path = p.cwd.join(&e.name);
         if !fs::metadata(&path).map(|m| m.is_file()).unwrap_or(edit) {
@@ -735,15 +815,183 @@ impl Mc {
             if status != 0 {
                 self.error(format!("Cannot edit {} (binary or unreadable)", path));
             }
+        } else if is_text(&path) {
+            // Like the editor, but read-only; q or F10 comes back.
+            self.outside(|| {
+                crate::nano::run_nano_args(&["-v", &path]);
+            });
         } else if let Err(e) = crate::viewer::view(&path) {
             self.error(format!("{}: {}", path, e));
         }
         self.reload();
     }
 
+    /// Fetch the file, look at or change it, and send it back if it was changed.
+    fn remote_view_or_edit(&mut self, edit: bool) {
+        let p = &self.panels[self.active];
+        let (Some(r), Some(e)) = (p.remote.clone(), p.current()) else { return };
+        let (name, path) = (e.name.clone(), p.cwd.join(&e.name));
+        let dir = std::env::temp_dir().join(format!("mc-ssh-{}", std::process::id()));
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let _ = fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir);
+        }
+        let local = dir.join(&name);
+        self.message = format!("Downloading {}...", name);
+        self.draw();
+        if let Err(err) = r.download(&path, &local) {
+            self.error(format!("{}: {}", name, err));
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let before = fs::read(&local).unwrap_or_default();
+        let lp = local.to_string_lossy().into_owned();
+        if edit {
+            let mut status = 0;
+            self.outside(|| status = crate::nano::run_nano(Some(&lp)));
+            if status != 0 {
+                self.error(format!("Cannot edit {} (binary or unreadable)", name));
+            } else if fs::read(&local).unwrap_or_default() != before {
+                match r.upload(&local, &path) {
+                    Ok(()) => self.message = format!("{} saved on {}", name, r.label()),
+                    Err(err) => self.error(format!("Cannot save {}: {}", name, err)),
+                }
+            }
+        } else if is_text(&lp) {
+            self.outside(|| {
+                crate::nano::run_nano_args(&["-v", &lp]);
+            });
+        } else if let Err(err) = crate::viewer::view(&lp) {
+            self.error(format!("{}: {}", name, err));
+        }
+        let _ = fs::remove_dir_all(&dir);
+        self.reload();
+    }
+
+    /// Open a remote directory in the active panel.
+    fn link(&mut self, target: Option<String>) {
+        let text = match target {
+            Some(t) => t,
+            None => match self.input_box("Remote link", "ssh://user@host[:port][/path]", "") {
+                Some(t) if !t.trim().is_empty() => t.trim().to_string(),
+                _ => return,
+            },
+        };
+        let Some((mut r, path)) = remote::parse(&text) else {
+            self.error(format!("Not a remote address: {}", text));
+            return;
+        };
+        let path = remote::join(Path::new("/"), Path::new(&path));
+        self.message = format!("Connecting to {}...", r.label());
+        self.draw();
+        let mut result = r.list(&path);
+        if result.as_ref().err().is_some_and(|e| e.to_string().contains("password needed")) {
+            self.mask = true;
+            let pw = self.input_box("Password", &format!("{}'s password:", r.label()), "");
+            self.mask = false;
+            let Some(pw) = pw else { return };
+            r.password = Some(pw);
+            self.message = format!("Connecting to {}...", r.label());
+            self.draw();
+            result = r.list(&path);
+        }
+        if let Err(e) = result {
+            self.error(format!("{}: {}", r.label(), e));
+            return;
+        }
+        let hidden = self.hidden;
+        let p = self.panel();
+        if p.remote.is_none() {
+            p.local_dir = p.cwd.clone();
+        }
+        p.remote = Some(r);
+        p.cwd = path;
+        p.entries.clear();
+        p.tagged.clear();
+        p.selected = 0;
+        p.scroll = 0;
+        p.reload(hidden);
+    }
+
+    /// Close the remote link; the panel goes back to the local directory.
+    fn unlink(&mut self) {
+        let hidden = self.hidden;
+        let p = self.panel();
+        p.remote = None;
+        p.cwd = p.local_dir.clone();
+        p.entries.clear();
+        p.tagged.clear();
+        p.selected = 0;
+        p.scroll = 0;
+        p.reload(hidden);
+    }
+
+    /// Copy or move files between a remote panel and a local one (files only).
+    fn remote_transfer(&mut self, rename: bool) {
+        let (a, b) = (self.active, 1 - self.active);
+        let (src, dst) = (self.panels[a].remote.clone(), self.panels[b].remote.clone());
+        if src.is_some() && dst.is_some() {
+            self.error("Copy to a local folder first: two remote panels are not supported".into());
+            return;
+        }
+        let names = self.panels[a].targets();
+        if names.is_empty() {
+            return;
+        }
+        let verb = if rename { "Move" } else { "Copy" };
+        let (from, to) = (self.panels[a].cwd.clone(), self.panels[b].cwd.clone());
+        let line = match names.as_slice() {
+            [n] => format!("{} \"{}\" to {}?", verb, n, to.display()),
+            _ => format!("{} {} files to {}?", verb, names.len(), to.display()),
+        };
+        if self.choose(verb, &[line], &["Yes", "No"]) != Some(0) {
+            return;
+        }
+        let (mut overwrite_all, mut done) = (false, 0);
+        for name in &names {
+            if self.panels[a].entries.iter().any(|e| e.name == *name && e.is_dir) {
+                self.error(format!("\"{}\" is a directory: only files can be copied to or from a remote panel", name));
+                continue;
+            }
+            if self.panels[b].entries.iter().any(|e| e.name == *name) && !overwrite_all {
+                let lines = [format!("{} already exists", to.join(name).display())];
+                match self.choose("Overwrite?", &lines, &["Yes", "No", "All"]) {
+                    Some(0) => {}
+                    Some(2) => overwrite_all = true,
+                    Some(1) => continue,
+                    _ => break,
+                }
+            }
+            self.message = format!("{}: {}", verb, name);
+            self.draw();
+            let (s, d) = (from.join(name), to.join(name));
+            let result = match (&src, &dst) {
+                (Some(r), None) => r.download(&s, &d),
+                (None, Some(r)) => r.upload(&s, &d),
+                _ => Ok(()),
+            }
+            .and_then(|()| match (&src, rename) {
+                (Some(r), true) => r.remove(&s),
+                (None, true) => fs::remove_file(&s),
+                _ => Ok(()),
+            });
+            match result {
+                Ok(()) => done += 1,
+                Err(e) => self.error(format!("{} {}: {}", verb, name, e)),
+            }
+        }
+        self.panel().tagged.clear();
+        self.reload();
+        self.message = format!("{}: {} file(s) done", verb, done);
+    }
+
     // ───────────── file operations ─────────────
 
     fn transfer(&mut self, rename: bool) {
+        if self.panels.iter().any(|p| p.remote.is_some()) {
+            self.remote_transfer(rename);
+            return;
+        }
         let names = self.panels[self.active].targets();
         if names.is_empty() {
             return;
@@ -826,9 +1074,16 @@ impl Mc {
             return;
         }
         let from = self.panels[self.active].cwd.clone();
+        let remote = self.panels[self.active].remote.clone();
         let mut delete_all = false;
         for name in &names {
             let path = from.join(name);
+            if let Some(r) = &remote {
+                if let Err(e) = r.remove(&path) {
+                    self.error(format!("{}: {}", name, e));
+                }
+                continue;
+            }
             let full = !delete_all
                 && path.is_dir()
                 && !path.is_symlink()
@@ -859,7 +1114,11 @@ impl Mc {
             return;
         }
         let path = self.panels[self.active].cwd.join(&name);
-        if let Err(e) = fs::create_dir_all(&path) {
+        let made = match self.panels[self.active].remote.clone() {
+            Some(r) => r.mkdir(&path),
+            None => fs::create_dir_all(&path),
+        };
+        if let Err(e) = made {
             self.error(format!("{}: {}", name, e));
         }
         self.reload();
@@ -867,6 +1126,10 @@ impl Mc {
     }
 
     fn chmod(&mut self) {
+        if self.panels[self.active].remote.is_some() {
+            self.error("Not available on a remote panel".into());
+            return;
+        }
         let names = self.panels[self.active].targets();
         let Some(first) = names.first() else { return };
         let from = self.panels[self.active].cwd.clone();
@@ -889,6 +1152,10 @@ impl Mc {
     }
 
     fn symlink(&mut self) {
+        if self.panels[self.active].remote.is_some() {
+            self.error("Not available on a remote panel".into());
+            return;
+        }
         let Some(name) = self.panels[self.active].targets().first().cloned() else {
             return;
         };
@@ -999,6 +1266,7 @@ impl Mc {
             Action::Invert => self.invert_tags(),
             Action::Chmod => self.chmod(),
             Action::Symlink => self.symlink(),
+            Action::Link => self.link(None),
             Action::Hidden => self.toggle_hidden(),
             Action::Separator => {}
         }
@@ -1018,13 +1286,43 @@ impl Mc {
         self.reload();
     }
 
+    /// Ctrl+O: the shell behind the panels, in the directory shown. It keeps running.
     fn shell_screen(&mut self) {
-        self.outside(|| {
-            println!("Press Enter to return to mc.");
-            if let Ok(_raw) = RawModeGuard::acquire() {
-                while !matches!(term::wait_key(), Key::Enter | Key::Esc | Key::Ctrl('o')) {}
+        let here = self.panels[self.active].cwd.clone();
+        if let Some(r) = self.panels[self.active].remote.clone() {
+            // A login on the remote machine, in the directory shown.
+            self.outside(|| {
+                println!("# ssh {}", r.label());
+                if let Err(e) = r.login(&here).status() {
+                    eprintln!("mc: ssh: {}", e);
+                }
+            });
+            self.reload();
+            return;
+        }
+        let mut shell = match self.subshell.take().and_then(|mut s| s.alive().then_some(s)) {
+            Some(mut s) => {
+                s.change_directory(&here);
+                s
             }
-        });
+            None => match Subshell::start(&here) {
+                Ok(s) => s,
+                Err(e) => {
+                    self.error(format!("Cannot start a shell: {}", e));
+                    return;
+                }
+            },
+        };
+        let mut running = true;
+        self.outside(|| running = shell.show());
+        if running {
+            if let Some(dir) = shell.directory().filter(|d| *d != here) {
+                let hidden = self.hidden;
+                let _ = self.panel().chdir(&dir, hidden);
+            }
+            self.subshell = Some(shell);
+        }
+        self.reload();
     }
 
     fn user_menu(&mut self) {
@@ -1080,12 +1378,14 @@ impl Mc {
         let p = &self.panels[self.active];
         let Some(e) = p.current() else { return };
         let (name, is_dir, exec) = (e.name.clone(), e.is_dir, e.mode & 0o111 != 0);
-        if is_dir {
+        if is_dir && name == ".." && p.remote.is_some() && p.cwd == Path::new("/") {
+            self.unlink();
+        } else if is_dir {
             let hidden = self.hidden;
             if let Err(err) = self.panel().chdir(Path::new(&name), hidden) {
                 self.error(format!("{}: {}", name, err));
             }
-        } else if exec {
+        } else if exec && self.panels[self.active].remote.is_none() {
             self.run_command(format!("./'{}'", name.replace('\'', "'\\''")));
         } else {
             self.view_or_edit(false);
@@ -1172,6 +1472,7 @@ impl Mc {
             Key::Ctrl('r') => self.reload(),
             Key::Ctrl('u') => self.swap(),
             Key::Ctrl('o') => self.shell_screen(),
+            Key::Alt('l') => self.link(None),
             Key::Ctrl('x') => self.prefix_x = true,
             Key::Alt('.') => self.toggle_hidden(),
             Key::Alt('i') => {
@@ -1209,6 +1510,20 @@ impl Mc {
 }
 
 /// `mc [DIR [OTHERDIR]]`
+/// Looks like text (and is not huge): worth opening in the editor's view mode.
+fn is_text(path: &str) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    if file.metadata().is_ok_and(|m| m.len() > 32 << 20) {
+        return false;
+    }
+    let mut head = [0u8; 4096];
+    let n = file.read(&mut head).unwrap_or(0);
+    !head[..n].contains(&0) && std::str::from_utf8(&head[..n]).is_ok() || n == 0
+}
+
 pub fn run_mc_args(args: &[&str]) -> i32 {
     if !is_tty_stdin() {
         eprintln!("mc: standard input is not a TTY");
@@ -1237,6 +1552,8 @@ pub fn run_mc_args(args: &[&str]) -> i32 {
         prefix_x: false,
         quit: false,
         raw: Some(raw),
+        subshell: None,
+        mask: false,
     };
     let _alt = AltScreenGuard::enter();
     loop {

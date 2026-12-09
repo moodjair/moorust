@@ -259,7 +259,12 @@ pub async fn run_ssh_client(args: &[String]) -> i32 {
         }
     }
 
-    // 2. Fallback to password authentication
+    // 2. Fallback to password authentication (never when a program drives us: MOORUST_SSH_BATCH)
+    let batch = env::var_os("MOORUST_SSH_BATCH").is_some();
+    if !authed && batch && password_opt.is_none() {
+        eprintln!("{}@{}: Permission denied (password needed).", user, host);
+        return 255;
+    }
     if !authed {
         for attempt in 0..3 {
             let pw = if attempt == 0 {
@@ -320,24 +325,51 @@ pub async fn run_ssh_client(args: &[String]) -> i32 {
             eprintln!("ssh: exec failed: {}", e);
             return 255;
         }
+        // Standard input goes to the remote command (`ssh host 'cat > file' < local`).
+        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            let mut stdin = io::stdin();
+            let mut buf = [0u8; 32768];
+            while let Ok(n) = stdin.read(&mut buf) {
+                if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
         let mut exit_code: i32 = 0;
-        while let Some(msg) = channel.wait().await {
-            match msg {
-                ChannelMsg::Data { ref data } => {
-                    let _ = io::stdout().write_all(data);
-                    let _ = io::stdout().flush();
-                }
-                ChannelMsg::ExtendedData { ref data, ext: 1 } => {
-                    let _ = io::stderr().write_all(data);
-                    let _ = io::stderr().flush();
-                }
-                ChannelMsg::ExitStatus { exit_status } => {
-                    exit_code = exit_status as i32;
-                }
-                ChannelMsg::Close => break,
-                _ => {}
+        let mut stdin_open = true;
+        loop {
+            tokio::select! {
+                maybe_in = rx.recv(), if stdin_open => match maybe_in {
+                    Some(bytes) => {
+                        if channel.data_bytes(Bytes::from(bytes)).await.is_err() {
+                            stdin_open = false;
+                        }
+                    }
+                    None => {
+                        stdin_open = false;
+                        let _ = channel.eof().await;
+                    }
+                },
+                msg = channel.wait() => match msg {
+                    Some(ChannelMsg::Data { ref data }) => {
+                        if io::stdout().write_all(data).is_err() {
+                            exit_code = 1;
+                            break;
+                        }
+                    }
+                    Some(ChannelMsg::ExtendedData { ref data, ext: 1 }) => {
+                        let _ = io::stderr().write_all(data);
+                    }
+                    Some(ChannelMsg::ExitStatus { exit_status }) => {
+                        exit_code = exit_status as i32;
+                    }
+                    Some(ChannelMsg::Close) | None => break,
+                    _ => {}
+                },
             }
         }
+        let _ = io::stdout().flush();
         return exit_code;
     }
 

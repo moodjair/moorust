@@ -11,6 +11,13 @@ use crate::term::{
 use crate::ui::{LineInput, RESET, REV};
 
 const TAB: usize = 8;
+// Colours of the screen furniture (the text itself is coloured by `syntax`).
+const TITLE: &str = "\x1b[1;37;44m";
+const TITLE_FLAG: &str = "\x1b[1;33;44m";
+const STATUS: &str = "\x1b[30;42m";
+const PROMPT: &str = "\x1b[30;43m";
+const HELP_KEY: &str = "\x1b[30;46m";
+const HELP_TEXT: &str = "\x1b[36m";
 const UNDO_LIMIT: usize = 200;
 
 const HELP: &str = "\
@@ -90,6 +97,8 @@ struct Editor {
     autoindent: bool,
     crlf: bool,
     final_newline: bool,
+    /// Read-only: for looking at a file, as in the file manager's viewer.
+    view: bool,
 }
 
 /// Display column of character index `cx`.
@@ -176,6 +185,7 @@ impl Editor {
             autoindent: false,
             crlf: false,
             final_newline: true,
+            view: false,
         }
     }
 
@@ -645,13 +655,18 @@ impl Editor {
 
         let mut f = String::from("\x1b[?25l\x1b[H");
         let name = self.name.as_deref().unwrap_or("New Buffer");
-        let title = format!(
-            "  MooRust nano    {}{}",
-            name,
-            if self.modified() { "  Modified" } else { "" }
-        );
-        f.push_str(REV);
-        f.push_str(&truncate_pad(&title, cols));
+        let flag = if self.view {
+            "  View"
+        } else if self.modified() {
+            "  Modified"
+        } else {
+            ""
+        };
+        let title = truncate_pad(&format!("  MooRust nano    {}", name), cols.saturating_sub(flag.len()));
+        f.push_str(TITLE);
+        f.push_str(&title);
+        f.push_str(TITLE_FLAG);
+        f.push_str(&truncate_pad(flag, cols.saturating_sub(term::str_width(&title))));
         f.push_str(RESET);
         f.push_str("\r\n\x1b[2K\r\n");
 
@@ -675,7 +690,8 @@ impl Editor {
                 }
                 if gutter > 0 {
                     let number = if row == 0 { (y + 1).to_string() } else { String::new() };
-                    f.push_str(&format!("\x1b[90m{:>w$}\x1b[0m ", number, w = gutter - 1));
+                    let tone = if y == self.cy { "\x1b[1;33m" } else { "\x1b[33m" };
+                    f.push_str(&format!("{}{:>w$}\x1b[0m ", tone, number, w = gutter - 1));
                 }
                 // Without wrapping only the cursor line scrolls sideways, as in nano.
                 let left = if self.softwrap {
@@ -708,14 +724,14 @@ impl Editor {
             let label = truncate_width(label, cols.saturating_sub(12));
             let used = term::str_width(&label) + 2;
             let (view, at) = input.view(cols.saturating_sub(used).max(1));
-            f.push_str(REV);
+            f.push_str(PROMPT);
             f.push_str(&truncate_pad(&format!("{}: {}", label, view), cols));
             f.push_str(RESET);
             cursor = (status_row, used + at + 1);
         } else if !self.status.is_empty() {
             let s = truncate_width(&self.status, cols);
             let pad = (cols - term::str_width(&s)) / 2;
-            f.push_str(&format!("{}{}{}{}", " ".repeat(pad), REV, s, RESET));
+            f.push_str(&format!("{}{}{}{}", " ".repeat(pad), STATUS, s, RESET));
         }
 
         if self.help_bar {
@@ -731,18 +747,78 @@ impl Editor {
                     let (k, label) = pair.get(row).copied().unwrap_or(("", ""));
                     let rest = cell - k.len().min(cell);
                     f.push_str(&format!(
-                        "{}{}{}{}",
-                        REV,
+                        "{}{}{}{}{}",
+                        HELP_KEY,
                         k,
                         RESET,
+                        HELP_TEXT,
                         truncate_pad(&format!(" {}", label), rest)
                     ));
+                    f.push_str(RESET);
                     used += cell;
                 }
             }
         }
         f.push_str(&format!("\x1b[{};{}H\x1b[?25h", cursor.0, cursor.1));
         write_out(&f);
+    }
+
+    fn view_keys() -> &'static [(&'static str, &'static str)] {
+        &[
+            ("q", "Quit"),
+            ("/", "Search"),
+            ("n", "Next"),
+            ("?", "Search back"),
+            ("Space", "Page down"),
+            ("b", "Page up"),
+            ("g", "Top"),
+            ("G", "Bottom"),
+            ("^G", "Help"),
+            ("^C", "Location"),
+            ("M-N", "Line numbers"),
+            ("M-S", "Soft wrap"),
+        ]
+    }
+
+    /// Keys of read-only mode. `Some(true)` closes the editor, `Some(false)` means handled,
+    /// `None` leaves the key to the usual handling (moving, searching, help).
+    fn view_key(&mut self, key: Key) -> Option<bool> {
+        let page = self.text_rows().saturating_sub(1).max(1);
+        let last = self.lines.len() - 1;
+        match key {
+            Key::Char('q') | Key::Esc | Key::F(10) | Key::Ctrl('x') => return Some(true),
+            Key::Char(' ') => self.cy = (self.cy + page).min(last),
+            Key::Char('b') => self.cy = self.cy.saturating_sub(page),
+            Key::Char('j') => self.cy = (self.cy + 1).min(last),
+            Key::Char('k') => self.cy = self.cy.saturating_sub(1),
+            Key::Char('g') => self.cy = 0,
+            Key::Char('G') => self.cy = last,
+            Key::Char('/') => self.search_prompt(),
+            Key::Char('?') => {
+                self.backward = true;
+                self.search_prompt();
+                self.backward = false;
+            }
+            Key::Char('n') => self.repeat_search(),
+            // Anything that would change the text.
+            Key::Enter
+            | Key::Backspace
+            | Key::Delete
+            | Key::Tab
+            | Key::Char(_)
+            | Key::Ctrl('d' | 'k' | 'u' | 'o' | 'r' | 's')
+            | Key::F(3)
+            | Key::F(5)
+            | Key::CtrlBackslash
+            | Key::Alt('r' | 'u' | 'e' | '6') => {
+                self.status = "[ Read-only: this is only for looking ]".into();
+                return Some(false);
+            }
+            _ => return None,
+        }
+        self.cx = 0;
+        self.want = 0;
+        Some(false)
     }
 
     fn main_keys() -> &'static [(&'static str, &'static str)] {
@@ -1011,6 +1087,11 @@ impl Editor {
                 | Key::Ctrl('p' | 'n' | 'y' | 'v')
         );
         self.status.clear();
+        if self.view {
+            if let Some(done) = self.view_key(key) {
+                return done;
+            }
+        }
         let edit_before = self.revision;
         match key {
             Key::Ctrl('x') | Key::F(2) => return self.exit(),
@@ -1138,7 +1219,7 @@ fn run(mut ed: Editor, line: Option<(i64, usize)>) -> i32 {
         ed.want = column(&ed.lines[ed.cy], ed.cx);
     }
     loop {
-        ed.draw(None, Editor::main_keys());
+        ed.draw(None, if ed.view { Editor::view_keys() } else { Editor::main_keys() });
         let key = term::wait_key();
         // The terminal went away: leave without touching any file.
         if term::eof() || ed.key(key) {
@@ -1147,7 +1228,7 @@ fn run(mut ed: Editor, line: Option<(i64, usize)>) -> i32 {
     }
 }
 
-/// `nano [-l] [-i] [-S] [+LINE[,COL]] [FILE]`
+/// `nano [-l] [-i] [-S] [-v] [+LINE[,COL]] [FILE]`
 pub fn run_nano_args(args: &[&str]) -> i32 {
     let mut ed = Editor::new();
     let (mut file, mut line) = (None, None);
@@ -1161,9 +1242,11 @@ pub fn run_nano_args(args: &[&str]) -> i32 {
             ed.autoindent = true;
         } else if a == "-S" || a == "--softwrap" {
             ed.softwrap = true;
+        } else if a == "-v" || a == "--view" {
+            ed.view = true;
         } else if a.starts_with('-') && a.len() > 1 {
             eprintln!("nano: unknown option '{}'", a);
-            eprintln!("usage: nano [-l] [-i] [-S] [+LINE[,COL]] [FILE]");
+            eprintln!("usage: nano [-l] [-i] [-S] [-v] [+LINE[,COL]] [FILE]");
             return 1;
         } else {
             file = Some(a);

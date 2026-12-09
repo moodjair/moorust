@@ -224,11 +224,13 @@ Only static x86_64 binaries are accepted, and they may not replace a built-in co
 | Program | Main keys |
 |---|---|
 | `nano [-l] [-S] [+LINE] file` | syntax colours (`M-Y`), soft wrap (`M-S`), `^O` save, `^X` exit, `^W` search, `^\` replace, `^K`/`^U` cut/paste, `M-U`/`M-E` undo/redo, `^G` help |
-| `mc [dir [dir2]]` | `F3`-`F8` view/edit/copy/move/mkdir/delete, `F9` pull-down menus, viewer with hex mode (`F3`, then `F4`), `Insert` tag, `F1` help (`Esc` + digit replaces F-keys) |
+| `mc [dir [dir2]]` | `F3` view (read-only `nano -v`; hex viewer for binaries) / `F4` edit in `nano`, `F5`-`F8` copy/move/mkdir/delete, `F9` pull-down menus, `Ctrl+O` a real shell that keeps running (on a remote panel: a login on that machine), `Insert` tag, `F1` help (`Esc` + digit replaces F-keys). **SSH panels:** `Alt+L` or `cd ssh://user@host[:port]/path` opens a remote directory in the active panel (key auth, or a password prompt); browse, view/edit (downloaded, saved back when changed), copy/move files to or from the other panel, mkdir, delete. Done with plain `ls`/`cat`/`rm` over `ssh`, so any SSH server works. Directories cannot be copied yet; `..` at `/` or `cd local` closes the link |
 | `top` / `htop` | `/` search, `\` filter, `t` tree, `<` sort, `Space` tag, `F2` setup, `k` signal, `h` help; `top -b -n 1` for scripts |
 | `less file` | `/` search, `q` quit |
 
-Not implemented yet: `.nanorc` and custom syntax rules, mouse support, and the `mc` archive/FTP virtual filesystems.
+`nano` is coloured (UI and syntax for Rust, C-like, Go, JS, shell, Python, YAML, TOML, JSON, Markdown, HTML/XML, SQL, Makefile, Dockerfile, diff, systemd units) and has a read-only view mode (`nano -v`).
+
+Not implemented yet: `.nanorc` and custom syntax rules, mouse support, SSH host-key checking in the `ssh` client (any key is accepted), and the `mc` archive virtual filesystems.
 
 ---
 

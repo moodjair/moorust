@@ -15,7 +15,14 @@ const USAGE: &str = "usage:
       --pids N         maximum number of processes
       --env K=V        may be repeated
       --volume HOST:INSIDE   make a host directory visible
-      --dir DIR        working directory inside";
+      --dir DIR        working directory inside
+
+examples:
+  box import alpine alpine-minirootfs.tar.gz       (download the tar.gz once, reuse it)
+  docker export CID | gzip | ssh moorust \"box import nginx -\"
+  box run --memory 256M --cpus 0.5 alpine /bin/sh
+  box run --volume /root/html:/usr/share/nginx/html nginx nginx -g 'daemon off;'
+  box list | box remove nginx";
 
 fn main() {
     // SAFETY: restoring the default disposition before any other thread exists.
@@ -27,6 +34,10 @@ fn main() {
         None | Some("list") => image::list().map(|()| 0),
         Some("remove") => image::remove(rest).map(|()| 0),
         Some("run") => run::run(rest),
+        Some("help" | "-h" | "--help") => {
+            println!("{}", USAGE);
+            Ok(0)
+        }
         _ => Err(USAGE.into()),
     };
     match result {

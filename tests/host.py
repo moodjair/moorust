@@ -154,12 +154,52 @@ def top():
             v.kill()
 
 
+def nano_view():
+    print('nano view mode')
+    d = folder('nanoview')
+    write(d + '/t.conf', '[main]\nkey = value\n')
+    a = start(['nano', '-v', 't.conf'], d)
+    check('shows the file and its mode', 'key = value' in a.screen() and 'View' in a.screen(), a.screen())
+    a.key('x', '\x0b', '\r', 'Z')
+    check('typing does not change anything', 'Read-only' in a.screen() and 'Modified' not in a.screen(), a.screen())
+    a.key('G')
+    check('movement keys work', 'key = value' in a.screen())
+    a.key('q')
+    check('q quits without asking', a.exited())
+    check('the file is untouched', read(d + '/t.conf') == '[main]\nkey = value\n')
+    a.kill()
+
+
+def subshell():
+    print('mc shell')
+    d = folder('subshell')
+    folder('subshell', 'L', 'sub')
+    folder('subshell', 'R')
+    a = start(['mc', 'L', 'R'], d)
+    # Ctrl+O shows a real shell, in the directory of the panel.
+    a.key('\x0f', wait=1.5)
+    a.key('X=kept; pwd > where.txt; cd sub\r', wait=1.0)
+    check('Ctrl+O gives a shell in the panel directory', read(d + '/L/where.txt').strip() == d + '/L')
+    a.key('\x0f', wait=1.0)
+    check('back in mc, in the directory the shell moved to', 'L/sub' in a.screen(), a.screen())
+    # mc goes up a directory; the same shell comes back there, with its variables.
+    a.key('cd ..\r', wait=0.8)
+    a.key('\x0f', wait=1.0)
+    a.key('echo $X > x.txt; pwd > here.txt\r', wait=1.0)
+    check('the shell keeps running between visits', os.path.exists(d + '/L/x.txt') and read(d + '/L/x.txt').strip() == 'kept')
+    check('and follows the panel directory', os.path.exists(d + '/L/here.txt') and read(d + '/L/here.txt').strip() == d + '/L')
+    a.key('\x0f', wait=0.5)
+    a.kill()
+
+
 if __name__ == '__main__':
     try:
         setup()
         shell()
         nano()
+        nano_view()
         mc()
+        subshell()
         top()
     finally:
         shutil.rmtree(WORK, ignore_errors=True)

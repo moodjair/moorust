@@ -90,10 +90,18 @@ fn run_plain(cmd: &str, args: &[String]) -> Option<Result<(), String>> {
     Some(match cmd {
         "ping" => run_ping_cli(args),
         "dns" | "nslookup" => match args.first() {
+            Some(h) if matches!(h.as_str(), "help" | "-h" | "--help") => {
+                println!("usage: nslookup <domain>");
+                Ok(())
+            }
             Some(h) => diag::cmd_dns(h),
             None => Err("usage: nslookup <domain>".into()),
         },
         "http" => match args.first() {
+            Some(u) if matches!(u.as_str(), "help" | "-h" | "--help") => {
+                println!("usage: http <http://host[:port][/path]>");
+                Ok(())
+            }
             Some(u) => diag::cmd_http(u),
             None => Err("usage: http <http://host[:port][/path]>".into()),
         },

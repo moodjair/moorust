@@ -34,7 +34,7 @@ const MIN_W: i32 = 360;
 const MIN_H: i32 = 200;
 const GRIP: i32 = 14;
 /// Menu entries: label and the arguments `desk` is started with.
-const MENU: [(&str, &[&str]); 10] = [
+const MENU: [(&str, &[&str]); 11] = [
     ("Web browser", &["browser"]),
     ("File explorer", &["files"]),
     ("Text editor", &["edit"]),
@@ -44,6 +44,7 @@ const MENU: [(&str, &[&str]); 10] = [
     ("Software", &["store"]),
     ("Settings", &["settings"]),
     ("System monitor", &["term", "top"]),
+    ("Midnight Commander", &["term", "mc"]),
     ("Log out", &["logout"]),
 ];
 /// Shortcuts on the panel, and the icons on the desktop.

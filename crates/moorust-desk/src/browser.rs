@@ -123,8 +123,8 @@ pub fn run(url: Option<&str>, from: Option<&str>) -> Result<(), String> {
         };
     }
     // SAFETY: plain getter.
-    if unsafe { libc::getuid() } != 0 {
-        // Only the desktop can start it: ask it to.
+    if unsafe { libc::getuid() } != 0 || std::env::var_os("DESK_UID").is_none() {
+        // Only the desktop starts it properly (also for root at a terminal): ask it to.
         let mut args = vec!["browser"];
         args.extend(url);
         return crate::ipc::open(&args);
@@ -158,16 +158,6 @@ pub fn run(url: Option<&str>, from: Option<&str>) -> Result<(), String> {
         let _ = std::fs::create_dir_all(at(to));
         mount(from, &at(to), "none", libc::MS_BIND)?;
     }
-    // The desktop's socket belongs to the user; connect while still root and pass it on.
-    let socket = std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| crate::session::SOCKET.into());
-    let socket = UnixStream::connect(&socket).map_err(|e| format!("{}: {}", socket, e))?.into_raw_fd();
-    // SAFETY: let the browser inherit this one descriptor.
-    unsafe { libc::fcntl(socket, libc::F_SETFD, 0) };
-    let _ = std::fs::create_dir_all("/dev/shm");
-    mount("tmpfs", &at("/dev/shm"), "tmpfs", 0)?;
-    let _ = std::fs::copy("/etc/resolv.conf", at("/etc/resolv.conf"));
-    std::os::unix::fs::chroot(ROOT).map_err(|e| e.to_string())?;
-    std::env::set_current_dir("/tmp").map_err(|e| e.to_string())?;
     // A helper outside, running as the user, does the downloading.
     let (ours, theirs) = socket_pair()?;
     let mut helper = Command::new("/proc/self/exe");
@@ -188,6 +178,16 @@ pub fn run(url: Option<&str>, from: Option<&str>) -> Result<(), String> {
     let ours = ours.into_raw_fd();
     // SAFETY: let the browser inherit this end.
     unsafe { libc::fcntl(ours, libc::F_SETFD, 0) };
+    // The desktop's socket belongs to the user; connect while still root and pass it on.
+    let socket = std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| crate::session::SOCKET.into());
+    let socket = UnixStream::connect(&socket).map_err(|e| format!("{}: {}", socket, e))?.into_raw_fd();
+    // SAFETY: let the browser inherit this one descriptor.
+    unsafe { libc::fcntl(socket, libc::F_SETFD, 0) };
+    let _ = std::fs::create_dir_all("/dev/shm");
+    mount("tmpfs", &at("/dev/shm"), "tmpfs", 0)?;
+    let _ = std::fs::copy("/etc/resolv.conf", at("/etc/resolv.conf"));
+    std::os::unix::fs::chroot(ROOT).map_err(|e| e.to_string())?;
+    std::env::set_current_dir("/tmp").map_err(|e| e.to_string())?;
     // SAFETY: dropping privileges for good, groups first.
     if unsafe { libc::setgroups(0, std::ptr::null()) != 0 || libc::setgid(gid) != 0 || libc::setuid(uid) != 0 } {
         return Err(format!("cannot drop privileges: {}", std::io::Error::last_os_error()));

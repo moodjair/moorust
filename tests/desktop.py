@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""The desktop edition in QEMU, driven by keyboard and mouse and checked from the serial shell.
+
+Needs build/lts (KERNEL_FLAVOR=lts EDITION=gui scripts/make-iso.sh). The browser steps run
+only when build/moorust-browser.tar.gz is there. DESK_SHOTS=DIR keeps the screenshots.
+"""
+import functools
+import http.server
+import os
+import shutil
+import struct
+import tempfile
+import threading
+import time
+import zlib
+
+from common import ROOT, check, finish
+from qemu import monitor
+from vm import VM, initrd_with
+
+KERNEL = ROOT + '/build/lts/bzImage'
+INITRD = ROOT + '/build/lts/initramfs-gui.cpio.gz'
+BUNDLE = ROOT + '/build/moorust-browser.tar.gz'
+WORK = tempfile.mkdtemp(prefix='moorust-desktop-')
+SHOTS = os.environ.get('DESK_SHOTS', WORK)
+SOCKET = WORK + '/monitor.sock'
+KEYS = {' ': 'spc', '.': 'dot', '/': 'slash', '\n': 'ret', '-': 'minus', '>': 'shift-dot',
+        ':': 'shift-semicolon', '_': 'shift-minus', '&': 'shift-7', '=': 'equal', '"': 'shift-apostrophe'}
+
+
+def png(width, height, rgb):
+    def chunk(kind, data):
+        return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
+    rows = (b'\x00' + bytes(rgb) * width) * height
+    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, 2, 0, 0, 0))
+            + chunk(b'IDAT', zlib.compress(rows)) + chunk(b'IEND', b''))
+
+
+def key(*names, wait=1.0):
+    for name in names:
+        monitor(SOCKET, 'sendkey ' + name)
+    time.sleep(wait)
+
+
+def type_text(text, wait=1.5):
+    key(*[KEYS.get(c, 'shift-' + c.lower() if c.isupper() else c) for c in text], wait=wait)
+
+
+def click(x, y, wait=1.5):
+    # Relative mouse: into the corner, then out to the place.
+    monitor(SOCKET, *['mouse_move -120 -120'] * 14)
+    time.sleep(0.3)
+    while x or y:
+        dx, dy = min(x, 60), min(y, 60)
+        monitor(SOCKET, 'mouse_move %d %d' % (dx, dy))
+        x, y = x - dx, y - dy
+    time.sleep(0.5)
+    monitor(SOCKET, 'mouse_button 1', 'mouse_button 0')
+    time.sleep(wait)
+
+
+def screen(name):
+    """A screenshot, as (width, height, raw RGB)."""
+    path = '%s/%s.ppm' % (SHOTS, name)
+    monitor(SOCKET, 'screendump ' + path)
+    time.sleep(1.5)
+    with open(path, 'rb') as f:
+        data = f.read()
+    _, size, _, pixels = data.split(b'\n', 3)
+    width, height = map(int, size.split())
+    return width, height, pixels
+
+
+def count(shot, rgb):
+    pixels, wanted = shot[2], bytes(rgb)
+    return sum(pixels[i:i + 3] == wanted for i in range(0, len(pixels), 3))
+
+
+def machine(initrd, console):
+    return VM(nics=[], boot=[
+        '-kernel', KERNEL, '-initrd', initrd, '-m', '3G', '-smp', '4', '-append', console + ' panic=10',
+        '-vga', 'std', '-display', 'none', '-monitor', 'unix:%s,server,nowait' % SOCKET,
+        '-netdev', 'user,id=n', '-device', 'virtio-net-pci,netdev=n'])
+
+
+def until(vm, command, wanted, seconds=20):
+    """Repeat a command in the serial shell until it prints what is wanted."""
+    end = time.time() + seconds
+    while True:
+        out = vm.run(command)
+        if wanted in out or time.time() > end:
+            return out
+        time.sleep(1)
+
+
+def expect(vm, name, command, wanted, seconds=20):
+    out = until(vm, command, wanted, seconds)
+    return check(name, wanted in out, out)
+
+
+def desktop():
+    initrd = initrd_with(WORK, {'usr/share/test/red.png': png(200, 120, (220, 20, 30))}, base=INITRD)
+    web = WORK + '/web'
+    os.makedirs(web)
+    with open(web + '/hello.zip', 'wb') as f:
+        f.write(b'unduhan-berhasil\n')
+    with open(web + '/page.html', 'w') as f:
+        f.write('<title>Halaman uji</title><p>uji<script>setTimeout(()=>location="hello.zip",8000)</script>')
+    if os.path.exists(BUNDLE):
+        os.symlink(BUNDLE, web + '/browser.tar.gz')
+
+    class Quiet(http.server.SimpleHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), functools.partial(Quiet, directory=web))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    host = 'http://10.0.2.2:%d' % server.server_port
+
+    vm = machine(initrd, 'console=tty0 console=ttyS0')
+    try:
+        vm.term.read(90, until=r'# ', idle=6)
+        vm.send('\r')
+        vm.run('adduser --admin budi')
+        vm.send('passwd budi\r', until=r'New password')
+        vm.send('rahasia123\r', until=r'Retype')
+        out = vm.send('rahasia123\r')
+        check('account with a password', 'password updated' in out, out)
+        vm.send('desk --boot 2>/tmp/desk.log &\r')
+        time.sleep(5)
+
+        key('tab')
+        type_text('salah\n', 4)
+        out = vm.run('ls /run/user 2>/dev/null | wc -l')
+        check('wrong password stays on the login screen', out.split()[:1] == ['0'], out)
+        type_text('rahasia123\n', 4)
+        expect(vm, 'login opens a session', 'ls /run/user/1000', 'desk.sock')
+
+        click(84 + 8 + 2 * 34 + 15, 783, 3)  # terminal on the panel: window 0
+        type_text('id -u > /tmp/who\n')
+        expect(vm, 'programs run as the user', 'cat /tmp/who', '1000')
+        type_text('sudo id -u > /tmp/sudo\n', 3)
+        type_text('rahasia123\n', 4)
+        expect(vm, 'sudo works for an administrator', 'cat /tmp/sudo', '0')
+        type_text('cat /etc/ssh/password.budi > /tmp/secret\n')
+        out = vm.run('wc -c < /tmp/secret')
+        check('password files stay private', out.split()[:1] == ['0'], out)
+
+        home = '/data/home/budi'
+        type_text('echo satu > a.txt\necho dua > b.txt\n')
+        type_text('desk files &\n', 4)  # window 1
+        type_text('a', 1)
+        key('f2')
+        key(*['backspace'] * 5)
+        type_text('c.txt\n')
+        expect(vm, 'files: rename', 'ls ' + home, 'c.txt')
+        type_text('b', 1)
+        key('delete', wait=2)
+        expect(vm, 'files: delete goes to the trash', 'ls %s/.Trash; ls %s' % (home, home), 'b.txt')
+        out = vm.run('test -e %s/b.txt && echo ada || echo hilang' % home)
+        check('files: the original is gone', 'hilang' in out, out)
+        type_text('c', 1)
+        key('ctrl-c', 'ctrl-v', wait=2)
+        expect(vm, 'files: copy and paste', 'ls ' + home, 'c (2).txt')
+        screen('files')
+        key('alt-f4')
+
+        type_text('desk view /usr/share/test/red.png &\n', 4)  # window 2
+        shot = screen('viewer')
+        check('image viewer shows the picture', count(shot, (220, 20, 30)) > 20000)
+        key('alt-f4')
+
+        type_text('desk settings &\n', 4)  # window 3, its content at (156, 144)
+        click(220, 293)                    # Users
+        click(556, 252, 0.5)
+        type_text('siti')
+        click(556, 282, 0.5)
+        type_text('sandibaru1')
+        click(556, 564, 0.5)
+        type_text('rahasia123')
+        screen('users')
+        click(696, 312, 6)                 # Add user
+        expect(vm, 'settings: add a user', 'grep -c ^siti: /etc/passwd; ls /etc/ssh', 'password.siti')
+        key('alt-f4')
+
+        type_text('desk store &\n', 4)  # window 4
+        screen('store')
+        key('alt-f4')
+
+        if os.path.exists(BUNDLE):
+            out = vm.run('desk browser install %s/browser.tar.gz' % host, 600)
+            check('browser installs', 'installed' in out, out)
+            type_text('desk browser %s/page.html &\n' % host, 6)
+            expect(vm, 'browser: download into the user folder', 'cat %s/Downloads/hello.zip' % home,
+                   'unduhan-berhasil', 120)
+            expect(vm, 'browser: history', 'cat /data/browser-profile/budi/history', 'page.html')
+            key('ctrl-d', wait=2)
+            expect(vm, 'browser: bookmark', 'cat /data/browser-profile/budi/bookmarks', 'page.html')
+            out = vm.run('for p in /proc/[0-9]*; do grep -q "^Name:.moo-browser" $p/status && grep ^Uid $p/status; done')
+            check('browser does not run as root', '1000' in out, out)
+            screen('browser')
+            key('alt-f4', wait=3)
+
+        click(40, 783)                      # menu
+        click(60, 800 - 34 - 28 // 2, 4)    # its last entry: log out
+        out = vm.run('ps | grep -c "[d]esk term"')
+        check('logging out closes the applications', out.split()[:1] == ['0'], out)
+        screen('logout')
+        out = vm.run('cat /tmp/desk.log')
+        check('the desktop reported no errors', 'rror' not in out and 'panic' not in out, out)
+    finally:
+        vm.kill()
+        server.shutdown()
+
+
+def autostart():
+    """With only an open root account the desktop edition boots straight into the desktop."""
+    vm = machine(INITRD, 'console=ttyS0 console=tty0')
+    try:
+        end = time.time() + 120
+        while True:
+            time.sleep(5)
+            width, _, pixels = screen('autostart')
+            r, g, b = pixels[(10 * width + width // 2) * 3:][:3]
+            if (b > 30 and b > r) or time.time() > end:
+                break
+        check('the desktop starts at boot', b > 30 and b > r, 'pixel %s' % ((r, g, b),))
+    finally:
+        vm.kill()
+
+
+if __name__ == '__main__':
+    try:
+        autostart()
+        desktop()
+    finally:
+        shutil.rmtree(WORK, ignore_errors=True)
+    finish()

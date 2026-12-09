@@ -250,9 +250,18 @@ impl Drop for Pixels {
 }
 
 /// Open a window for the application and run it until it is closed.
+/// Reach the desktop. A program that loads libraries which may use the connection it was
+/// handed for themselves (the browser) calls this before them.
+pub fn connect() -> Result<Connection, String> {
+    Connection::connect_to_env().map_err(|x| format!("no desktop to open a window on: {}", x))
+}
+
 pub fn run(app: &mut dyn App) -> Result<(), String> {
+    run_on(connect()?, app)
+}
+
+pub fn run_on(conn: Connection, app: &mut dyn App) -> Result<(), String> {
     let e = |e: &dyn std::fmt::Display| e.to_string();
-    let conn = Connection::connect_to_env().map_err(|x| format!("no desktop to open a window on: {}", x))?;
     let mut queue = conn.new_event_queue::<State>();
     let qh = queue.handle();
     conn.display().get_registry(&qh, ());

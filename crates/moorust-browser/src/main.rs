@@ -500,6 +500,8 @@ impl App for Browser {
 }
 
 fn run() -> Result<(), String> {
+    // First: the renderer would otherwise take the connection we were handed.
+    let desktop = app::connect()?;
     rustls::crypto::aws_lc_rs::default_provider().install_default().map_err(|_| "no crypto provider")?;
     let mut pipe = [0; 2];
     // SAFETY: pipe2 fills two descriptors.
@@ -517,7 +519,7 @@ fn run() -> Result<(), String> {
     let start = std::env::args().nth(1).and_then(|a| address(&a)).or_else(|| Url::parse(HOME).ok()).ok_or("no start page")?;
     let mut browser = Browser { servo, shared, tabs: Vec::new(), active: 0, wake: pipe[0], page: Vec::new(), size: (W, H - BAR), bar: String::new(), typing: false, pressed: false, closed: false, busy: Instant::now(), looked: Instant::now() };
     browser.open(start);
-    app::run(&mut browser)
+    app::run_on(desktop, &mut browser)
 }
 
 fn main() {

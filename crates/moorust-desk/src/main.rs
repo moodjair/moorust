@@ -4,6 +4,7 @@ mod admin;
 mod browser;
 mod calc;
 mod download;
+mod media;
 mod editor;
 mod files;
 mod grid;

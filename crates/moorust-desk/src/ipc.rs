@@ -25,6 +25,11 @@ pub fn power(how: &str) -> Result<(), String> {
     send(&["power", how])
 }
 
+/// Ask the desktop to unmount a stick, by device name.
+pub fn eject(device: &str) -> Result<(), String> {
+    send(&["eject", device])
+}
+
 /// Show a short message in the corner of the screen.
 pub fn notify(text: &str) {
     let _ = send(&["notify", text]);

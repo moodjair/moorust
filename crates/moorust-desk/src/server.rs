@@ -18,6 +18,7 @@ use wayland_server::{Client, DataInit, Dispatch, Display, DisplayHandle, GlobalD
 use crate::canvas::{glyph_w, Canvas, GLYPH_H};
 use crate::input::{self, Event};
 use crate::keys::bytes_for;
+use crate::media::Media;
 use crate::output::Output;
 use crate::session::{Choice, Greeter, Session, APPS, SOCKET};
 use crate::settings;
@@ -164,6 +165,7 @@ struct State {
     /// Where the next release of a dragged window would snap it: 0 left, 1 top, 2 right.
     snap: Option<u8>,
     clicked_icon: Option<(usize, Instant)>,
+    media: Media,
     /// The screen is locked: the greeter is shown over a session that goes on.
     screen_locked: bool,
     last_input: Instant,
@@ -389,6 +391,7 @@ impl State {
             let _ = child.kill();
             let _ = child.wait();
         }
+        self.media.release();
         self.session = None;
         self.screen_locked = false;
         self.notes.clear();
@@ -432,6 +435,10 @@ impl State {
             }
             Some((&"power", ["restart"])) => self.choose(Choice::Restart),
             Some((&"power", ["off"])) => self.choose(Choice::ShutDown),
+            Some((&"eject", [device])) => {
+                let said = self.media.eject(device);
+                self.notify(said);
+            }
             Some((&"notify", [text])) => self.notify(text.chars().take(80).collect()),
             _ => {}
         }
@@ -1246,6 +1253,7 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
         notes: Vec::new(),
         snap: None,
         clicked_icon: None,
+        media: Media::default(),
         screen_locked: false,
         last_input: Instant::now(),
         selecting: None,
@@ -1264,6 +1272,7 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
     }
     let mut back = vec![0u32; (screen.0 * screen.1) as usize];
     let mut lock_after: Option<u64> = Some(10);
+    let mut media_looked = Instant::now();
     let mut asked = Instant::now();
     let mut scanned = Instant::now();
     state.clock = clock();
@@ -1312,6 +1321,14 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
         }
         for r in requests {
             state.request(&r);
+        }
+        if media_looked.elapsed().as_secs() >= 2 {
+            media_looked = Instant::now();
+            if let Some((uid, gid)) = state.session.as_ref().map(|s| (s.user.uid, s.user.gid)) {
+                for news in state.media.scan(uid, gid) {
+                    state.notify(news);
+                }
+            }
         }
         if state.notes.iter().any(|(_, t)| t.elapsed().as_secs() >= 5) {
             state.notes.retain(|(_, t)| t.elapsed().as_secs() < 5);

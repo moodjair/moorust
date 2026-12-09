@@ -99,6 +99,7 @@ pub struct Files {
     properties: Option<Vec<String>>,
     /// Paths waiting for a second press before they are destroyed.
     deleting: Vec<PathBuf>,
+    shown_sticks: Vec<String>,
 }
 
 fn human(n: u64) -> String {
@@ -259,13 +260,19 @@ impl Files {
             None => home.clone(),
         };
         let _ = fs::create_dir_all(home.join(".Trash"));
-        let mut f = Files { home, dir, past: Vec::new(), entries: Vec::new(), chosen: BTreeSet::new(), cursor: 0, top: 0, list: false, hidden: false, size: (760, 480), mods: 0, typing: Typing::None, message: String::new(), popup: None, properties: None, deleting: Vec::new() };
+        let mut f = Files { home, dir, past: Vec::new(), entries: Vec::new(), chosen: BTreeSet::new(), cursor: 0, top: 0, list: false, hidden: false, size: (760, 480), mods: 0, typing: Typing::None, message: String::new(), popup: None, properties: None, deleting: Vec::new(), shown_sticks: Self::sticks() };
         f.reload();
         f
     }
 
-    fn places(&self) -> Vec<(&'static str, PathBuf)> {
-        vec![
+    /// The sticks that are mounted now, by device name.
+    fn sticks() -> Vec<String> {
+        let mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
+        mounts.lines().filter_map(|l| l.split_whitespace().nth(1)?.strip_prefix("/media/").map(String::from)).collect()
+    }
+
+    fn places(&self) -> Vec<(String, PathBuf)> {
+        let mut all: Vec<(String, PathBuf)> = [
             ("Home", self.home.clone()),
             ("Documents", self.home.join("Documents")),
             ("Downloads", self.home.join("Downloads")),
@@ -274,6 +281,20 @@ impl Files {
             ("Computer", "/".into()),
             ("Trash", self.home.join(".Trash")),
         ]
+        .into_iter()
+        .map(|(n, p): (&str, PathBuf)| (n.to_string(), p))
+        .collect();
+        all.extend(Self::sticks().into_iter().map(|s| (format!("USB {}", s), Path::new("/media").join(s))));
+        all
+    }
+
+    fn eject(&mut self, path: &Path) {
+        let Some(device) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { return };
+        // Standing inside it would keep it busy.
+        if self.dir.starts_with(path) {
+            self.go(self.home.clone(), false);
+        }
+        self.message = ipc::eject(&device).err().unwrap_or_else(|| format!("ejecting {}...", device));
     }
 
     fn in_trash(&self) -> bool {
@@ -605,6 +626,23 @@ impl App for Files {
         format!("{} - Files", if self.in_trash() { "Trash".into() } else { name })
     }
 
+    fn tick(&self) -> Option<std::time::Duration> {
+        Some(std::time::Duration::from_secs(2))
+    }
+
+    fn ready(&mut self) -> bool {
+        // Sticks come and go on their own.
+        let sticks = Self::sticks();
+        let changed = sticks != self.shown_sticks;
+        if changed {
+            self.shown_sticks = sticks;
+            if !self.dir.exists() || (self.dir.starts_with("/media") && !self.shown_sticks.iter().any(|s| self.dir.starts_with(Path::new("/media").join(s)))) {
+                self.go(self.home.clone(), false);
+            }
+        }
+        changed
+    }
+
     fn draw(&mut self, c: &mut Canvas) {
         let (w, h) = (c.w, c.h);
         c.fill(0, 0, w, h, ui::FIELD);
@@ -652,7 +690,12 @@ impl App for Files {
             if path == self.dir {
                 c.fill(4, y, SIDE - 8, 24, ui::ACCENT);
             }
-            c.text(14, y + 4, name, ui::TEXT);
+            c.text(14, y + 4, &name, ui::TEXT);
+            if name.starts_with("USB ") {
+                // Eject.
+                c.fill(SIDE - 22, y + 15, 12, 3, ui::TEXT);
+                c.glyph(SIDE - 20, y + 1, '^', ui::TEXT, true);
+            }
         }
         c.fill(SIDE, h - BOTTOM, w - SIDE, BOTTOM, ui::BAR);
         let status = match &self.typing {
@@ -759,7 +802,11 @@ impl App for Files {
         }
         if x < SIDE {
             if let Some((_, path)) = self.places().into_iter().nth(((y - TOP - 6) / 26).max(0) as usize).filter(|_| y >= TOP + 6) {
-                self.go(path, true);
+                if path.starts_with("/media") && x >= SIDE - 30 {
+                    self.eject(&path);
+                } else {
+                    self.go(path, true);
+                }
             }
             return;
         }

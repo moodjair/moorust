@@ -1009,7 +1009,8 @@ def datadisk():
         disks += ['-drive', 'file=%s,format=raw,if=virtio' % path]
 
     def live(install, wanted):
-        vm = VM(boot=['-cdrom', iso_image], extra=disks)
+        # The CD first: after the first install the disk is bootable too.
+        vm = VM(boot=['-cdrom', iso_image, '-boot', 'd'], extra=disks)
         try:
             if not check('live system boots', serial_entry(vm), vm.term.screen()):
                 return False

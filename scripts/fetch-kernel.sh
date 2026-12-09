@@ -21,7 +21,7 @@ WANTED="virtio_pci virtio_net virtio_blk virtio_scsi
     veth tcp_bbr sch_fq
     ahci nvme sd_mod sr_mod usb_storage uas xhci_pci ehci_pci usbhid hid_generic
     evdev psmouse virtio_input hid_multitouch i2c_hid_acpi
-    ext4 overlay vfat nls_cp437 nls_ascii nls_iso8859_1 nls_utf8 isofs
+    ext4 overlay vfat exfat ntfs3 nls_cp437 nls_ascii nls_iso8859_1 nls_utf8 isofs
     nf_tables nft_ct nft_nat nft_masq nft_chain_nat
     simpledrm bochs virtio_gpu
     af_packet rfkill cfg80211 mac80211 ccm cmac gcm ctr ghash_generic

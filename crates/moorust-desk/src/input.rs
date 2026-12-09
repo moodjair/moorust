@@ -24,13 +24,17 @@ pub enum Event {
 }
 
 pub struct Device {
+    number: u32,
     pub file: File,
     abs: [(i32, i32); 2],
 }
 
-pub fn open_all() -> Vec<Device> {
-    let mut found = Vec::new();
+/// Add the devices that are not open yet: drivers can take a while, and things get plugged in.
+pub fn scan(found: &mut Vec<Device>) {
     for n in 0..32 {
+        if found.iter().any(|d| d.number == n) {
+            continue;
+        }
         let Ok(file) = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(format!("/dev/input/event{}", n)) else {
             continue;
         };
@@ -45,9 +49,8 @@ pub fn open_all() -> Vec<Device> {
         // Keep the text console from receiving what is typed on the desktop.
         // SAFETY: a plain integer argument.
         unsafe { libc::ioctl(file.as_raw_fd(), EVIOCGRAB as _, 1) };
-        found.push(Device { file, abs });
+        found.push(Device { number: n, file, abs });
     }
-    found
 }
 
 impl Device {

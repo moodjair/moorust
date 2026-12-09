@@ -24,13 +24,23 @@ pub trait App {
     fn draw(&mut self, c: &mut Canvas);
     fn key(&mut self, press: Press);
     fn click(&mut self, _x: i32, _y: i32, _double: bool) {}
+    /// The left button was let go.
+    fn release(&mut self, _x: i32, _y: i32) {}
+    fn motion(&mut self, _x: i32, _y: i32) {}
     fn scroll(&mut self, _steps: i32) {}
     /// Another descriptor to wait for, and what to do when it can be read.
     fn fd(&self) -> Option<RawFd> {
         None
     }
-    fn ready(&mut self) {}
+    /// Returns whether the window has to be drawn again.
+    fn ready(&mut self) -> bool {
+        false
+    }
     /// The close button was pressed: may the window go?
+    /// Call `ready` at least this often, for work that does not announce itself.
+    fn tick(&self) -> Option<Duration> {
+        None
+    }
     fn may_close(&mut self) -> bool {
         true
     }
@@ -59,6 +69,8 @@ struct State {
     clicks: Vec<(i32, i32, bool)>,
     last_click: Option<(Instant, i32, i32)>,
     wheel: i32,
+    moved: bool,
+    released: bool,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for State {
@@ -155,13 +167,14 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
     fn event(s: &mut Self, _: &wl_pointer::WlPointer, e: wl_pointer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         match e {
             wl_pointer::Event::Enter { surface_x, surface_y, .. } => s.at = (surface_x as i32, surface_y as i32),
-            wl_pointer::Event::Motion { surface_x, surface_y, .. } => s.at = (surface_x as i32, surface_y as i32),
+            wl_pointer::Event::Motion { surface_x, surface_y, .. } => (s.at, s.moved) = ((surface_x as i32, surface_y as i32), true),
             wl_pointer::Event::Button { button: 0x110, state: WEnum::Value(wl_pointer::ButtonState::Pressed), .. } => {
                 let (x, y) = s.at;
                 let double = s.last_click.is_some_and(|(t, px, py)| t.elapsed() < Duration::from_millis(500) && (px - x).abs() < 5 && (py - y).abs() < 5);
                 s.last_click = (!double).then(|| (Instant::now(), x, y));
                 s.clicks.push((x, y, double));
             }
+            wl_pointer::Event::Button { button: 0x110, state: WEnum::Value(wl_pointer::ButtonState::Released), .. } => s.released = true,
             wl_pointer::Event::Axis { value, .. } => s.wheel += if value > 0.0 { 1 } else { -1 },
             _ => {}
         }
@@ -220,7 +233,11 @@ pub fn run(app: &mut dyn App) -> Result<(), String> {
         queue.dispatch_pending(&mut s).map_err(|x| e(&x))?;
         conn.flush().map_err(|x| e(&x))?;
         let Some(read) = queue.prepare_read() else { continue };
-        let wait = s.held.map_or(-1, |(_, at)| at.saturating_duration_since(Instant::now()).as_millis() as i32);
+        let mut wait = s.held.map_or(-1, |(_, at)| at.saturating_duration_since(Instant::now()).as_millis() as i32);
+        if let Some(every) = app.tick() {
+            let every = every.as_millis() as i32;
+            wait = if wait < 0 { every } else { wait.min(every) };
+        }
         let mut fds = [read.connection_fd().as_raw_fd(), app.fd().unwrap_or(-1)].map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
         // SAFETY: two valid pollfd; a negative one is ignored.
         unsafe { libc::poll(fds.as_mut_ptr(), 2, wait) };
@@ -230,9 +247,8 @@ pub fn run(app: &mut dyn App) -> Result<(), String> {
             drop(read);
         }
         queue.dispatch_pending(&mut s).map_err(|x| e(&x))?;
-        if fds[1].revents != 0 {
-            app.ready();
-            dirty = true;
+        if fds[1].revents != 0 || app.tick().is_some() {
+            dirty |= app.ready();
         }
         if let Some((code, at)) = s.held {
             if Instant::now() >= at {
@@ -244,9 +260,15 @@ pub fn run(app: &mut dyn App) -> Result<(), String> {
             app.key(press);
             dirty = true;
         }
+        if std::mem::take(&mut s.moved) {
+            app.motion(s.at.0, s.at.1);
+        }
         for (x, y, double) in std::mem::take(&mut s.clicks) {
             app.click(x, y, double);
             dirty = true;
+        }
+        if std::mem::take(&mut s.released) {
+            app.release(s.at.0, s.at.1);
         }
         let wheel = std::mem::take(&mut s.wheel);
         if wheel != 0 {

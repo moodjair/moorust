@@ -1,0 +1,22 @@
+[package]
+name = "moorust-browser"
+version = "0.1.0"
+edition = "2021"
+description = "MooRust web browser: Servo in a desktop window"
+
+[[bin]]
+name = "moo-browser"
+path = "src/main.rs"
+
+[dependencies]
+servo = "=0.8.0"
+moorust-desk = { path = "../moorust-desk" }
+dpi = "0.1"
+url = "2"
+keyboard-types = "0.8"
+libc = "0.2"
+rustls = { version = "0.23", features = ["aws-lc-rs"] }
+
+[profile.release]
+strip = true
+panic = "unwind"

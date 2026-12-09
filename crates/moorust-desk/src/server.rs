@@ -28,7 +28,8 @@ const ITEM_H: i32 = 28;
 const BUTTON_W: i32 = 84;
 const TASK_W: i32 = 170;
 /// Menu entries: label and the arguments `desk` is started with.
-const MENU: [(&str, &[&str]); 8] = [
+const MENU: [(&str, &[&str]); 9] = [
+    ("Web browser", &["browser"]),
     ("File explorer", &["files"]),
     ("Text editor", &["edit"]),
     ("Terminal", &["term"]),
@@ -745,7 +746,8 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
 
 pub fn run(autostart: &[String]) -> Result<(), String> {
     let mut output = Output::open()?;
-    let mut devices = input::open_all();
+    let mut devices = Vec::new();
+    input::scan(&mut devices);
     if devices.is_empty() {
         return Err("no keyboard or mouse in /dev/input (modprobe evdev)".into());
     }
@@ -792,6 +794,7 @@ pub fn run(autostart: &[String]) -> Result<(), String> {
     }
     let mut back = vec![0u32; (screen.0 * screen.1) as usize];
     let mut asked = Instant::now();
+    let mut scanned = Instant::now();
     state.clock = clock();
     let mut events = Vec::new();
     while !state.quit {
@@ -812,6 +815,10 @@ pub fn run(autostart: &[String]) -> Result<(), String> {
         let gone: Vec<usize> = (0..devices.len()).filter(|&i| fds[i + 2].revents & (libc::POLLHUP | libc::POLLERR) != 0).collect();
         for i in gone.into_iter().rev() {
             devices.remove(i);
+        }
+        if scanned.elapsed().as_secs() >= 2 {
+            scanned = Instant::now();
+            input::scan(&mut devices);
         }
         for e in events.drain(..) {
             state.input(e);

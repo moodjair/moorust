@@ -248,7 +248,7 @@ impl App for Files {
     }
 
     fn key(&mut self, p: Press) {
-        let bytes = crate::term::bytes_for(p.code, p.mods, p.locked, false);
+        let bytes = crate::keys::bytes_for(p.code, p.mods, p.locked, false);
         if let Some(name) = &mut self.naming {
             match bytes.as_slice() {
                 [b'\r'] => {

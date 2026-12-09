@@ -1,0 +1,75 @@
+//! The US keyboard: from key codes to what programs read.
+
+/// What a key sends to the program, on a US keyboard.
+pub fn bytes_for(code: u32, mods: u32, locked: u32, app_cursor: bool) -> Vec<u8> {
+    let (shift, ctrl, alt) = (mods & 1 != 0, mods & 4 != 0, mods & 8 != 0);
+    let special: Option<&str> = match code {
+        1 => Some("\x1b"),
+        14 => Some("\x7f"),
+        15 => Some(if shift { "\x1b[Z" } else { "\t" }),
+        28 | 96 => Some("\r"),
+        103 => Some(if app_cursor { "\x1bOA" } else { "\x1b[A" }),
+        108 => Some(if app_cursor { "\x1bOB" } else { "\x1b[B" }),
+        106 => Some(if app_cursor { "\x1bOC" } else { "\x1b[C" }),
+        105 => Some(if app_cursor { "\x1bOD" } else { "\x1b[D" }),
+        102 => Some("\x1b[H"),
+        107 => Some("\x1b[F"),
+        104 => Some("\x1b[5~"),
+        109 => Some("\x1b[6~"),
+        110 => Some("\x1b[2~"),
+        111 => Some("\x1b[3~"),
+        59 => Some("\x1bOP"),
+        60 => Some("\x1bOQ"),
+        61 => Some("\x1bOR"),
+        62 => Some("\x1bOS"),
+        63 => Some("\x1b[15~"),
+        64 => Some("\x1b[17~"),
+        65 => Some("\x1b[18~"),
+        66 => Some("\x1b[19~"),
+        67 => Some("\x1b[20~"),
+        68 => Some("\x1b[21~"),
+        _ => None,
+    };
+    if let Some(s) = special {
+        return s.as_bytes().to_vec();
+    }
+    // Rows of the keyboard by key code, plain and shifted.
+    let rows: [(u32, &str, &str); 5] = [
+        (2, "1234567890-=", "!@#$%^&*()_+"),
+        (16, "qwertyuiop[]", "QWERTYUIOP{}"),
+        (30, "asdfghjkl;'`", "ASDFGHJKL:\"~"),
+        (43, "\\zxcvbnm,./", "|ZXCVBNM<>?"),
+        (57, " ", " "),
+    ];
+    for (first, plain, shifted) in rows {
+        let Some(mut c) = code.checked_sub(first).and_then(|i| plain.chars().nth(i as usize)) else { continue };
+        let upper = shift != (locked & 2 != 0 && c.is_ascii_lowercase());
+        if upper {
+            c = shifted.chars().nth((code - first) as usize).unwrap_or(c);
+        }
+        let mut out = if alt { vec![0x1b] } else { Vec::new() };
+        match c {
+            'a'..='z' | 'A'..='Z' | '[' | '\\' | ']' if ctrl => out.push(c as u8 & 0x1f),
+            ' ' if ctrl => out.push(0),
+            _ => out.push(c as u8),
+        }
+        return out;
+    }
+    Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bytes_for;
+
+    #[test]
+    fn keys() {
+        assert_eq!(bytes_for(30, 0, 0, false), b"a");
+        assert_eq!(bytes_for(30, 1, 0, false), b"A");
+        assert_eq!(bytes_for(30, 0, 2, false), b"A");
+        assert_eq!(bytes_for(46, 4, 0, false), [3]);
+        assert_eq!(bytes_for(3, 1, 0, false), b"@");
+        assert_eq!(bytes_for(53, 0, 0, false), b"/");
+        assert_eq!(bytes_for(103, 0, 0, true), b"\x1bOA");
+    }
+}

@@ -1,8 +1,7 @@
 //! `desk`: the MooRust desktop. `desk` starts it; `desk term [CMD]` opens a terminal window.
 
-mod app;
+mod browser;
 mod calc;
-mod canvas;
 mod editor;
 mod files;
 mod grid;
@@ -11,7 +10,8 @@ mod output;
 mod server;
 mod settings;
 mod term;
-mod ui;
+
+use moorust_desk::{app, canvas, keys, ui};
 
 use std::process::Command;
 
@@ -23,8 +23,9 @@ fn run() -> Result<(), String> {
         Some("edit") => app::run(&mut editor::Editor::new(args.get(1).map(String::as_str))),
         Some("calc") => app::run(&mut calc::Calc::default()),
         Some("settings") => app::run(&mut settings::Settings::new()),
+        Some("browser") => browser::run(args.get(1).map(String::as_str)),
         Some("-h" | "--help") => {
-            println!("usage: desk [COMMAND...]   start the desktop, with a terminal window per COMMAND\n       desk files|edit|calc|settings [PATH]  open an application on it\n       desk term [COMMAND]  open a terminal window on a running desktop\nLeave with the menu or Ctrl+Alt+Backspace.");
+            println!("usage: desk [COMMAND...]   start the desktop, with a terminal window per COMMAND\n       desk files|edit|calc|settings|browser [PATH or URL]  open an application on it\n       desk term [COMMAND]  open a terminal window on a running desktop\nLeave with the menu or Ctrl+Alt+Backspace.");
             Ok(())
         }
         _ => {

@@ -1,5 +1,7 @@
 [workspace]
 resolver = "2"
+# The browser needs glibc and a C toolchain; scripts/build-browser.sh builds it.
+exclude = ["crates/moorust-browser"]
 members = [
     "crates/moorust-init",
     "crates/moorust-sh",

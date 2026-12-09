@@ -5,7 +5,7 @@ use std::path::Path;
 
 use crate::app::{App, Press};
 use crate::canvas::{glyph_w, Canvas, GLYPH_H};
-use crate::term::bytes_for;
+use crate::keys::bytes_for;
 use crate::ui::{self, Rect};
 
 const COLS: usize = 84;

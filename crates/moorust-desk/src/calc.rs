@@ -2,7 +2,7 @@
 
 use crate::app::{App, Press};
 use crate::canvas::{glyph_w, Canvas};
-use crate::term::bytes_for;
+use crate::keys::bytes_for;
 use crate::ui::{self, Rect};
 
 const KEYS: [[&str; 4]; 5] = [["C", "(", ")", "/"], ["7", "8", "9", "*"], ["4", "5", "6", "-"], ["1", "2", "3", "+"], ["0", ".", "<-", "="]];

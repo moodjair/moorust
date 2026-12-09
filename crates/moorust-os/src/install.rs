@@ -96,6 +96,10 @@ pub fn keep_settings(data: &str, enable_firewall: bool) -> Result<(), String> {
         "etc/firewall.conf",
         "etc/services",
         "etc/ntp.conf",
+        "etc/passwd",
+        "etc/sudo.users",
+        "etc/desk.conf",
+        "etc/TZ",
         "root/.ssh",
     ] {
         let from = Path::new("/").join(path);

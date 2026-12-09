@@ -8,10 +8,11 @@ mod grid;
 mod input;
 mod output;
 mod server;
+mod session;
 mod settings;
 mod term;
 
-use moorust_desk::{app, canvas, clip, keys, ui};
+use moorust_desk::{app, canvas, clip, ipc, keys, ui};
 
 use std::process::Command;
 
@@ -34,8 +35,10 @@ fn run() -> Result<(), String> {
                 let _ = Command::new("/bin/modprobe").arg(module).stderr(std::process::Stdio::null()).status();
             }
             std::thread::sleep(std::time::Duration::from_millis(500));
+            // `--boot` is how init starts the desktop: with the login screen.
+            let boot = args.first().is_some_and(|a| a == "--boot");
             let console = Console::graphics();
-            let result = server::run(&args);
+            let result = server::run(if boot { &args[1..] } else { &args }, boot);
             drop(console);
             result
         }

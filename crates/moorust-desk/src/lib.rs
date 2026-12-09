@@ -3,5 +3,6 @@
 pub mod app;
 pub mod canvas;
 pub mod clip;
+pub mod ipc;
 pub mod keys;
 pub mod ui;

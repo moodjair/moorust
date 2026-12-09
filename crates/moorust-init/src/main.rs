@@ -211,6 +211,15 @@ fn numlock_on() {
 
 /// The serial console cannot be a controlling terminal, so Ctrl+C would never arrive.
 /// Run the shell on the real tty behind it, in its own session.
+/// The desktop edition starts its desktop once, unless asked not to (`moorust.text`).
+/// When it ends, the console login takes over as on the text edition.
+fn desktop_wanted() -> bool {
+    static TRIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    !TRIED.swap(true, Ordering::SeqCst)
+        && std::path::Path::new("/bin/desk").exists()
+        && !fs::read_to_string("/proc/cmdline").unwrap_or_default().split_whitespace().any(|w| w == "moorust.text")
+}
+
 fn spawn_console_shell() -> Option<Child> {
     let active = fs::read_to_string("/sys/class/tty/console/active").unwrap_or_default();
     // tty0 means "whichever VT is in front" and cannot be a controlling terminal.
@@ -238,7 +247,12 @@ fn spawn_console_shell() -> Option<Child> {
     let (Ok(input), Ok(output)) = (tty.try_clone(), tty.try_clone()) else {
         return spawn_service("/bin/login");
     };
-    let mut cmd = Command::new("/bin/login");
+    // Only on a real screen: a serial console has none to draw on.
+    let desktop = term == "linux" && desktop_wanted();
+    let mut cmd = Command::new(if desktop { "/bin/desk" } else { "/bin/login" });
+    if desktop {
+        cmd.arg("--boot");
+    }
     cmd.env("PATH", "/bin")
         .env("HOME", "/root")
         .env("TERM", term)

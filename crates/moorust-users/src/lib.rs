@@ -2,8 +2,12 @@
 //! Only `root` exists until `adduser` makes another.
 
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::{chown, PermissionsExt};
+use std::io::{self, Write};
+use std::os::unix::fs::{chown, OpenOptionsExt, PermissionsExt};
+use std::path::Path;
+
+use argon2::password_hash::{rand_core::OsRng, PasswordHash, SaltString};
+use argon2::{Argon2, PasswordHasher, PasswordVerifier};
 
 const PASSWD: &str = "/etc/passwd";
 const HOMES: &str = "/data/home";
@@ -105,45 +109,64 @@ pub fn remove(name: &str, purge: bool) -> Result<(), String> {
         .collect();
     fs::write(PASSWD, format!("root:x:0:0:root:/root:/bin/sh\n{}", text)).map_err(|e| e.to_string())?;
     let _ = fs::remove_file(password_path(name));
+    let _ = set_admin(name, false);
     if purge && gone.home.starts_with(HOMES) {
         let _ = fs::remove_dir_all(&gone.home);
     }
     Ok(())
 }
 
-pub fn run_adduser(args: &[String]) -> i32 {
-    let [name] = args else {
-        eprintln!("usage: adduser NAME   (then set its password with: passwd NAME)");
-        return 1;
-    };
-    match add(name) {
-        Ok(u) => {
-            println!("adduser: {} created (uid {}, home {}); set a password with: passwd {}", u.name, u.uid, u.home, u.name);
-            0
-        }
-        Err(e) => {
-            eprintln!("adduser: {}", e);
-            1
-        }
-    }
+/// Accounts that may use `sudo`, one name per line.
+const ADMINS: &str = "/etc/sudo.users";
+pub const MIN_PASSWORD: usize = 8;
+
+pub fn is_admin(name: &str) -> bool {
+    name == "root" || fs::read_to_string(ADMINS).unwrap_or_default().lines().any(|l| l.trim() == name)
 }
 
-pub fn run_deluser(args: &[String]) -> i32 {
-    let (purge, names): (Vec<&String>, Vec<&String>) = args.iter().partition(|a| *a == "--remove-home");
-    let [name] = names[..] else {
-        eprintln!("usage: deluser [--remove-home] NAME");
-        return 1;
-    };
-    match remove(name, !purge.is_empty()) {
-        Ok(()) => {
-            println!("deluser: {} removed", name);
-            0
-        }
-        Err(e) => {
-            eprintln!("deluser: {}", e);
-            1
-        }
+pub fn set_admin(name: &str, admin: bool) -> Result<(), String> {
+    let mut names: Vec<String> = fs::read_to_string(ADMINS).unwrap_or_default().lines().map(str::trim).filter(|l| !l.is_empty() && *l != name).map(String::from).collect();
+    if admin {
+        names.push(name.into());
     }
+    fs::write(ADMINS, names.iter().map(|n| format!("{}\n", n)).collect::<String>()).map_err(|e| format!("{}: {}", ADMINS, e))
+}
+
+pub fn has_password(name: &str) -> bool {
+    fs::read_to_string(password_path(name)).is_ok_and(|s| PasswordHash::new(s.trim()).is_ok())
+}
+
+pub fn matches(password: &str, stored: &str) -> bool {
+    PasswordHash::new(stored.trim()).is_ok_and(|h| Argon2::default().verify_password(password.as_bytes(), &h).is_ok())
+}
+
+/// True if the account has a password and this is it.
+pub fn verify(name: &str, password: &str) -> bool {
+    valid_name(name) && fs::read_to_string(password_path(name)).is_ok_and(|s| matches(password, &s))
+}
+
+/// Create or replace a file that only root may read.
+pub fn write_private(path: &str, data: &[u8]) -> io::Result<()> {
+    if let Some(dir) = Path::new(path).parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
+    f.set_permissions(fs::Permissions::from_mode(0o600))?;
+    f.write_all(data)?;
+    f.sync_all()
+}
+
+pub fn hash(password: &str) -> Result<String, String> {
+    let salt = SaltString::generate(&mut OsRng);
+    Argon2::default().hash_password(password.as_bytes(), &salt).map(|h| h.to_string()).map_err(|e| e.to_string())
+}
+
+pub fn set_password(name: &str, password: &str) -> Result<(), String> {
+    if password.chars().count() < MIN_PASSWORD {
+        return Err(format!("password needs at least {} characters", MIN_PASSWORD));
+    }
+    let path = password_path(name);
+    write_private(&path, hash(password)?.as_bytes()).map_err(|e| format!("{}: {}", path, e))
 }
 
 #[cfg(test)]
@@ -158,5 +181,14 @@ mod tests {
         assert_eq!(u[1].home, "/data/home/budi");
         assert_eq!(next_uid(&u), 1002);
         assert!(valid_name("budi-2") && !valid_name("Budi") && !valid_name("../x") && !valid_name(""));
+    }
+
+    #[test]
+    fn hash_roundtrip() {
+        let stored = hash("rahasia-123").unwrap();
+        assert!(stored.starts_with("$argon2"));
+        assert!(matches("rahasia-123", &stored));
+        assert!(!matches("rahasia-124", &stored));
+        assert!(!matches("", "not a hash"));
     }
 }

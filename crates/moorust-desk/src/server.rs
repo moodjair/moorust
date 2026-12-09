@@ -17,8 +17,11 @@ use wayland_server::{Client, DataInit, Dispatch, Display, DisplayHandle, GlobalD
 
 use crate::canvas::{glyph_w, Canvas, GLYPH_H};
 use crate::input::{self, Event};
+use crate::keys::bytes_for;
 use crate::output::Output;
+use crate::session::{Choice, Greeter, Session, APPS, SOCKET};
 use crate::settings;
+use crate::ui;
 
 const KEYMAP: &str = include_str!("../assets/us.xkb");
 const TITLE_H: i32 = 26;
@@ -31,17 +34,30 @@ const MIN_W: i32 = 360;
 const MIN_H: i32 = 200;
 const GRIP: i32 = 14;
 /// Menu entries: label and the arguments `desk` is started with.
-const MENU: [(&str, &[&str]); 9] = [
+const MENU: [(&str, &[&str]); 10] = [
     ("Web browser", &["browser"]),
     ("File explorer", &["files"]),
     ("Text editor", &["edit"]),
+    ("Image viewer", &["view"]),
     ("Terminal", &["term"]),
     ("Calculator", &["calc"]),
+    ("Software", &["store"]),
     ("Settings", &["settings"]),
     ("System monitor", &["term", "top"]),
-    ("Midnight Commander", &["term", "mc"]),
-    ("Exit desktop", &[]),
+    ("Log out", &["logout"]),
 ];
+/// Shortcuts on the panel, and the icons on the desktop.
+const QUICK: [(&str, &str); 3] = [("files", "F"), ("browser", "W"), ("term", ">")];
+const ICONS: [(&str, &[&str], u32); 5] = [
+    ("Files", &["files"], 0xd9a93f),
+    ("Browser", &["browser"], 0x3b6fd1),
+    ("Terminal", &["term"], 0x16181d),
+    ("Trash", &["files", "trash"], 0x8f96a3),
+    ("Settings", &["settings"], 0x7a5bb0),
+];
+const QUICK_W: i32 = 34;
+const ICON_W: i32 = 84;
+const ICON_H: i32 = 76;
 
 struct Window {
     toplevel: xdg_toplevel::XdgToplevel,
@@ -137,6 +153,14 @@ struct State {
     last_title: Option<Instant>,
     clock: String,
     quit: bool,
+    /// Whether this desktop was started at boot: logging out goes to the login screen.
+    boot: bool,
+    session: Option<Session>,
+    greeter: Greeter,
+    notes: Vec<(String, Instant)>,
+    /// Where the next release of a dragged window would snap it: 0 left, 1 top, 2 right.
+    snap: Option<u8>,
+    clicked_icon: Option<(usize, Instant)>,
 }
 
 struct Quiet;
@@ -224,6 +248,23 @@ impl State {
         self.dirty = true;
     }
 
+    /// Half of the screen at a side, or all of it at the top.
+    fn snap_window(&mut self, i: usize, side: u8) {
+        if self.windows[i].fixed {
+            return;
+        }
+        if side == 1 {
+            self.toggle_maximized(i);
+            return;
+        }
+        let (ww, wh) = Self::size_of(&self.windows[i].surface);
+        let (width, height) = (self.screen.0 / 2, self.screen.1 - PANEL_H - TITLE_H);
+        let w = &mut self.windows[i];
+        w.restore.get_or_insert((w.x, w.y, ww, wh));
+        (w.x, w.y) = (if side == 0 { 0 } else { width }, TITLE_H);
+        self.ask_size(i, width, height);
+    }
+
     fn minimize(&mut self, i: usize) {
         self.windows[i].minimized = true;
         if self.focus.as_ref() == Some(&self.windows[i].surface) {
@@ -241,7 +282,16 @@ impl State {
     }
 
     fn task_width(&self) -> i32 {
-        TASK_W.min((self.screen.0 - BUTTON_W - 90) / (self.windows.len() as i32).max(1))
+        TASK_W.min((self.screen.0 - self.tasks_left() - 90) / (self.windows.len() as i32).max(1))
+    }
+
+    fn tasks_left(&self) -> i32 {
+        BUTTON_W + 8 + QUICK.len() as i32 * QUICK_W + 6
+    }
+
+    fn icon_at(&self, x: i32, y: i32) -> Option<usize> {
+        let (col, row) = ((x - 16) / ICON_W, (y - 16) / ICON_H);
+        (x >= 16 && y >= 16 && col == 0 && (row as usize) < ICONS.len()).then_some(row as usize)
     }
 
     fn activate(&mut self, i: usize) {
@@ -250,13 +300,76 @@ impl State {
     }
 
     fn launch(&mut self, args: &[&str]) {
-        if args.is_empty() {
-            self.quit = true;
+        if args == ["logout"] {
+            self.log_out();
             return;
         }
-        match Command::new("/proc/self/exe").args(args).spawn() {
+        let Some(session) = &self.session else { return };
+        match session.launch(args) {
             Ok(child) => self.children.push(child),
-            Err(e) => eprintln!("desk: cannot start {}: {}", args[0], e),
+            Err(e) => self.notify(format!("cannot start {}: {}", args[0], e)),
+        }
+    }
+
+    fn notify(&mut self, text: String) {
+        if self.notes.len() == 4 {
+            self.notes.remove(0);
+        }
+        self.notes.push((text, Instant::now()));
+        self.dirty = true;
+    }
+
+    fn log_in(&mut self, user: moorust_users::User) {
+        let name = user.name.clone();
+        match Session::open(user) {
+            Ok(s) => {
+                self.session = Some(s);
+                self.notify(format!("Welcome, {}", name));
+            }
+            Err(e) => self.notify(format!("cannot log in: {}", e)),
+        }
+        self.dirty = true;
+    }
+
+    fn log_out(&mut self) {
+        for mut child in self.children.drain(..) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.session = None;
+        self.notes.clear();
+        (self.menu, self.drag, self.resize, self.held, self.dirty) = (false, None, None, false, true);
+        // With only an open root account there is nothing to log in to.
+        let alone = moorust_users::all().len() == 1 && !moorust_users::has_password("root");
+        if !self.boot || alone {
+            self.quit = true;
+        }
+        self.greeter = Greeter::new();
+    }
+
+    fn choose(&mut self, choice: Choice) {
+        self.dirty = true;
+        match choice {
+            Choice::None => {}
+            Choice::Login(user) => self.log_in(user),
+            Choice::Restart => drop(Command::new("/bin/reboot").spawn()),
+            Choice::ShutDown => drop(Command::new("/bin/poweroff").spawn()),
+            Choice::Console => self.quit = true,
+        }
+    }
+
+    /// A message from an application of the session.
+    fn request(&mut self, message: &str) {
+        let parts: Vec<&str> = message.split('\0').collect();
+        match parts.split_first() {
+            Some((&"open", args)) if args.first().is_some_and(|a| APPS.contains(a)) => {
+                // Installing is for administrators, not for any program that asks.
+                if args[0] != "browser" || !args.get(1).is_some_and(|a| *a == "install" || *a == "setup") {
+                    self.launch(args);
+                }
+            }
+            Some((&"notify", [text])) => self.notify(text.chars().take(80).collect()),
+            _ => {}
         }
     }
 
@@ -270,6 +383,12 @@ impl State {
         if let Some((surface, dx, dy)) = &self.drag {
             let (surface, dx, dy) = (surface.clone(), *dx, *dy);
             let limit = self.screen.1 - PANEL_H;
+            self.snap = match (x, y) {
+                (x, _) if x <= 2 => Some(0),
+                (x, _) if x >= self.screen.0 - 3 => Some(2),
+                (_, y) if y <= 2 => Some(1),
+                _ => None,
+            };
             if let Some(w) = self.windows.iter_mut().find(|w| w.surface == surface) {
                 (w.x, w.y) = (x - dx, (y - dy).clamp(TITLE_H, limit));
             }
@@ -325,7 +444,19 @@ impl State {
     fn button(&mut self, code: u32, down: bool) {
         let (x, y) = self.pointer;
         self.dirty = true;
+        if self.session.is_none() {
+            if down && code == 0x110 {
+                let choice = self.greeter.click(self.screen, x, y);
+                self.choose(choice);
+            }
+            return;
+        }
         if !down {
+            if let (Some((surface, ..)), Some(side)) = (self.drag.take(), self.snap.take()) {
+                if let Some(i) = self.windows.iter().position(|w| w.surface == surface) {
+                    self.snap_window(i, side);
+                }
+            }
             self.drag = None;
             self.resize = None;
             if self.held {
@@ -349,7 +480,14 @@ impl State {
             if x < BUTTON_W {
                 self.menu = true;
             } else {
-                let at = (x - BUTTON_W - 8) / self.task_width();
+                if x < self.tasks_left() {
+                    let k = (x - BUTTON_W - 8) / QUICK_W;
+                    if let Some(q) = QUICK.get(k as usize) {
+                        self.launch(&[q.0]);
+                    }
+                    return;
+                }
+                let at = (x - self.tasks_left()) / self.task_width().max(1);
                 if let Some(&i) = self.tasks().get(at as usize) {
                     // The active window's button puts it away; any other brings it up.
                     if !self.windows[i].minimized && self.focus.as_ref() == Some(&self.windows[i].surface) {
@@ -361,7 +499,18 @@ impl State {
             }
             return;
         }
-        let Some((i, title)) = self.window_at(x, y) else { return };
+        let Some((i, title)) = self.window_at(x, y) else {
+            // A double click on a desktop icon starts it.
+            if let Some(k) = self.icon_at(x, y) {
+                if self.clicked_icon.is_some_and(|(j, t)| j == k && t.elapsed().as_millis() < 600) {
+                    self.clicked_icon = None;
+                    self.launch(ICONS[k].1);
+                } else {
+                    self.clicked_icon = Some((k, Instant::now()));
+                }
+            }
+            return;
+        };
         self.raise(i);
         let top = self.windows.len() - 1;
         let (ww, wh) = Self::size_of(&self.windows[top].surface);
@@ -378,9 +527,17 @@ impl State {
                     self.last_title = (!double).then(Instant::now);
                     if double {
                         self.toggle_maximized(top);
-                    } else if self.windows[top].restore.is_none() {
-                        let w = &self.windows[top];
-                        self.drag = Some((w.surface.clone(), x - w.x, y - w.y));
+                    } else {
+                        let w = &mut self.windows[top];
+                        let mut grab = (x - w.x, y - w.y);
+                        if let Some((_, _, width, height)) = w.restore.take() {
+                            // Dragging a maximized window gives it its old size back.
+                            grab.0 = width / 2;
+                            self.drag = Some((w.surface.clone(), grab.0, grab.1));
+                            self.ask_size(top, width, height);
+                        } else {
+                            self.drag = Some((w.surface.clone(), grab.0, grab.1));
+                        }
                     }
                 }
             }
@@ -415,6 +572,22 @@ impl State {
             _ => 0,
         };
         let before = (self.mods, self.locked);
+        if self.session.is_none() {
+            if code == 42 || code == 54 {
+                self.mods = if down { self.mods | 1 } else { self.mods & !1 };
+            } else if code == 58 && down {
+                self.locked ^= 2;
+            } else if down {
+                if code == 14 && self.mods & 12 == 12 {
+                    self.quit = true;
+                    return;
+                }
+                let choice = self.greeter.key(&bytes_for(code, self.mods, self.locked, false));
+                self.choose(choice);
+                self.mods &= 1;
+            }
+            return;
+        }
         if down {
             self.mods |= bit;
             if code == 58 {
@@ -506,6 +679,18 @@ impl State {
             let lift = |shift: u32, by: u32| (((base >> shift) & 255) + t / by).min(255) << shift;
             c.fill(0, y, w, 1, lift(16, 12) | lift(8, 9) | lift(0, 6));
         }
+        if self.session.is_none() {
+            self.greeter.draw(c);
+            self.draw_notes(c);
+            self.draw_pointer(c);
+            return;
+        }
+        for (k, (label, _, colour)) in ICONS.iter().enumerate() {
+            let (x, y) = (16, 16 + k as i32 * ICON_H);
+            c.fill(x + 22, y + 6, 40, 36, *colour);
+            c.fill(x + 22, y + 6, 40, 6, 0xdfe3ea);
+            c.text(x + (ICON_W - label.len() as i32 * glyph_w()) / 2, y + 48, label, 0xffffff);
+        }
         for win in self.windows.iter().filter(|w| !w.minimized) {
             let Some(data) = win.surface.data::<SurfaceData>() else { continue };
             let Ok(image) = data.image.lock() else { continue };
@@ -543,10 +728,14 @@ impl State {
         c.fill(0, top, w, PANEL_H, 0x202329);
         c.fill(4, top + 4, BUTTON_W - 8, PANEL_H - 8, if self.menu { 0x5a9e4b } else { 0x3f7a35 });
         c.text(22, top + 9, "Menu", 0xffffff);
+        for (k, (_, mark)) in QUICK.iter().enumerate() {
+            let x = BUTTON_W + 8 + k as i32 * QUICK_W;
+            ui::button(c, ui::Rect { x, y: top + 4, w: QUICK_W - 4, h: PANEL_H - 8 }, mark, 0x2d3139);
+        }
         let task = self.task_width();
         for (k, i) in self.tasks().into_iter().enumerate() {
             let win = &self.windows[i];
-            let x = BUTTON_W + 8 + k as i32 * task;
+            let x = self.tasks_left() + k as i32 * task;
             let active = self.focus.as_ref() == Some(&win.surface);
             c.fill(x, top + 4, task - 6, PANEL_H - 8, if active { 0x434956 } else { 0x2d3139 });
             let title: String = win.title.chars().take(((task - 20) / glyph_w()).max(0) as usize).collect();
@@ -565,6 +754,21 @@ impl State {
                 c.text(14, y + (ITEM_H - GLYPH_H) / 2, label, 0xffffff);
             }
         }
+        self.draw_notes(c);
+        self.draw_pointer(c);
+    }
+
+    fn draw_notes(&self, c: &mut Canvas) {
+        for (i, (text, _)) in self.notes.iter().enumerate() {
+            let width = text.chars().count() as i32 * glyph_w() + 28;
+            let r = ui::Rect { x: self.screen.0 - width - 12, y: 12 + i as i32 * 38, w: width, h: 32 };
+            c.fill(r.x - 1, r.y - 1, r.w + 2, r.h + 2, 0x5a9e4b);
+            c.fill(r.x, r.y, r.w, r.h, 0x23262d);
+            c.text(r.x + 14, r.y + 8, text, 0xffffff);
+        }
+    }
+
+    fn draw_pointer(&self, c: &mut Canvas) {
         // The mouse pointer: an arrow with a dark edge.
         let (px, py) = self.pointer;
         for row in 0..17 {
@@ -878,19 +1082,23 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
     }
 }
 
-pub fn run(autostart: &[String]) -> Result<(), String> {
+pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
     let mut output = Output::open()?;
     let mut devices = Vec::new();
     input::scan(&mut devices);
     if devices.is_empty() {
         return Err("no keyboard or mouse in /dev/input (modprobe evdev)".into());
     }
-    let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/run".into());
-    std::env::set_var("XDG_RUNTIME_DIR", &runtime);
-    std::env::set_var("WAYLAND_DISPLAY", "wayland-0");
-    let path = format!("{}/wayland-0", runtime);
-    let _ = std::fs::remove_file(&path);
-    let listener = UnixListener::bind(&path).map_err(|e| format!("{}: {}", path, e))?;
+    // SAFETY: plain getter.
+    if unsafe { libc::getuid() } != 0 {
+        return Err("the desktop has to be started by root (it then runs your programs as you)".into());
+    }
+    std::fs::create_dir_all("/run/desk").map_err(|e| e.to_string())?;
+    // Everybody may pass through; the socket itself belongs to whoever is logged in.
+    let _ = std::fs::set_permissions("/run/desk", std::os::unix::fs::PermissionsExt::from_mode(0o755));
+    let _ = std::fs::remove_file(SOCKET);
+    let listener = UnixListener::bind(SOCKET).map_err(|e| format!("{}: {}", SOCKET, e))?;
+    let _ = std::fs::set_permissions(SOCKET, std::os::unix::fs::PermissionsExt::from_mode(0o600));
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
 
     let mut display: Display<State> = Display::new().map_err(|e| e.to_string())?;
@@ -924,7 +1132,21 @@ pub fn run(autostart: &[String]) -> Result<(), String> {
         last_title: None,
         clock: String::new(),
         quit: false,
+        boot,
+        session: None,
+        greeter: Greeter::new(),
+        notes: Vec::new(),
+        snap: None,
+        clicked_icon: None,
     };
+    // Typed at the console, it is the console's root. At boot, ask who is there, unless
+    // there is only an open root account.
+    let alone = moorust_users::all().len() == 1 && !moorust_users::has_password("root");
+    if !boot || alone {
+        if let Some(root) = moorust_users::lookup("root") {
+            state.log_in(root);
+        }
+    }
     for command in autostart {
         state.launch(&["term", command]);
     }
@@ -936,6 +1158,7 @@ pub fn run(autostart: &[String]) -> Result<(), String> {
     while !state.quit {
         let mut fds: Vec<libc::pollfd> = [listener.as_raw_fd(), display.backend().poll_fd().as_raw_fd()]
             .into_iter()
+            .chain([state.session.as_ref().map_or(-1, |s| s.requests.as_raw_fd())])
             .chain(devices.iter().map(|d| d.file.as_raw_fd()))
             .map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 })
             .collect();
@@ -948,7 +1171,7 @@ pub fn run(autostart: &[String]) -> Result<(), String> {
             d.read(&mut events);
         }
         // An unplugged device would otherwise keep waking the loop.
-        let gone: Vec<usize> = (0..devices.len()).filter(|&i| fds[i + 2].revents & (libc::POLLHUP | libc::POLLERR) != 0).collect();
+        let gone: Vec<usize> = (0..devices.len()).filter(|&i| fds[i + 3].revents & (libc::POLLHUP | libc::POLLERR) != 0).collect();
         for i in gone.into_iter().rev() {
             devices.remove(i);
         }
@@ -958,6 +1181,20 @@ pub fn run(autostart: &[String]) -> Result<(), String> {
         }
         for e in events.drain(..) {
             state.input(e);
+        }
+        let mut message = [0u8; 4096];
+        let mut requests = Vec::new();
+        if let Some(session) = &state.session {
+            while let Ok(n) = session.requests.recv(&mut message) {
+                requests.push(String::from_utf8_lossy(&message[..n]).into_owned());
+            }
+        }
+        for r in requests {
+            state.request(&r);
+        }
+        if state.notes.iter().any(|(_, t)| t.elapsed().as_secs() >= 5) {
+            state.notes.retain(|(_, t)| t.elapsed().as_secs() < 5);
+            state.dirty = true;
         }
         display.dispatch_clients(&mut state).map_err(|e| e.to_string())?;
         state.pointers.retain(|p| p.is_alive());
@@ -982,6 +1219,6 @@ pub fn run(autostart: &[String]) -> Result<(), String> {
         let _ = child.kill();
         let _ = child.wait();
     }
-    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(SOCKET);
     Ok(())
 }

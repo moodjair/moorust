@@ -1315,11 +1315,14 @@ version = "0.1.0"
 dependencies = [
  "drm",
  "libc",
+ "moorust-users",
  "noto-sans-mono-bitmap",
+ "png",
  "vte",
  "wayland-client",
  "wayland-protocols",
  "wayland-server",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -1382,8 +1385,8 @@ dependencies = [
 name = "moorust-sshd"
 version = "0.1.0"
 dependencies = [
- "argon2 0.5.3",
  "libc",
+ "moorust-users",
  "nordisk-russh",
  "rand 0.10.4",
  "rustix 0.38.44",
@@ -1391,10 +1394,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "moorust-su"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "moorust-users",
+]
+
+[[package]]
 name = "moorust-svc"
 version = "0.1.0"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "moorust-users"
+version = "0.1.0"
+dependencies = [
+ "argon2 0.5.3",
 ]
 
 [[package]]

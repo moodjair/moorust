@@ -13,6 +13,8 @@ members = [
     "crates/moorust-wifi",
     "crates/moorust-fetch",
     "crates/moorust-desk",
+    "crates/moorust-users",
+    "crates/moorust-su",
 ]
 
 [profile.release]

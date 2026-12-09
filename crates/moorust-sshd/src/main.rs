@@ -1,5 +1,7 @@
 mod password;
-mod users;
+mod accounts_cli;
+
+use moorust_users as users;
 mod ssh_config;
 mod ssh_client;
 
@@ -54,7 +56,7 @@ fn load_or_generate_host_key() -> PrivateKey {
         let _ = fs::create_dir_all(parent);
     }
     if let Ok(pem) = key.to_openssh(russh::keys::ssh_key::LineEnding::LF) {
-        if let Err(e) = password::write_private(HOST_KEY_PATH, pem.as_bytes()) {
+        if let Err(e) = users::write_private(HOST_KEY_PATH, pem.as_bytes()) {
             eprintln!("[sshd] cannot save host key: {}", e);
         }
     }
@@ -479,8 +481,8 @@ async fn main() {
         "ssh-keygen" => std::process::exit(ssh_client::run_ssh_keygen(&args)),
         "passwd" => std::process::exit(password::run_passwd(&args)),
         "login" => std::process::exit(password::run_login()),
-        "adduser" => std::process::exit(users::run_adduser(&args)),
-        "deluser" => std::process::exit(users::run_deluser(&args)),
+        "adduser" => std::process::exit(accounts_cli::run_adduser(&args)),
+        "deluser" => std::process::exit(accounts_cli::run_deluser(&args)),
         _ => {}
     }
 

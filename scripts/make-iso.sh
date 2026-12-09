@@ -68,5 +68,14 @@ menuentry "$TITLE $VERSION (ignore the persistent disk)" {
 }
 CFG
 
+if [ "$EDITION" = gui ]; then
+    cat >> "$STAGE/boot/grub/grub.cfg" <<CFG
+menuentry "$TITLE $VERSION (text console, no desktop)" {
+    linux /boot/bzImage console=ttyS0,115200 console=tty0 moorust.text moorust.wait=5
+    initrd /boot/initramfs.cpio.gz
+}
+CFG
+fi
+
 grub-mkrescue -o "$ISO" "$STAGE" >/dev/null 2>&1 || { echo "grub-mkrescue failed" >&2; exit 1; }
 echo "[iso] Done: $ISO ($(du -h "$ISO" | cut -f1))"

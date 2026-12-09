@@ -114,6 +114,12 @@ ln -sf sshd "$ROOTFS_DIR/bin/login"
 ln -sf sshd "$ROOTFS_DIR/bin/adduser"
 ln -sf sshd "$ROOTFS_DIR/bin/deluser"
 
+# su and sudo are their own small program: it alone runs with root's rights for others.
+cp "$BIN_DIR/su" "$ROOTFS_DIR/bin/su"
+chmod 4755 "$ROOTFS_DIR/bin/su"
+ln -sf su "$ROOTFS_DIR/bin/sudo"
+ln -sf su "$ROOTFS_DIR/bin/mypasswd"
+
 # Optional extra tools: EXTRA_BIN=dir copies static x86_64 binaries into /bin
 if [ -n "${EXTRA_BIN:-}" ]; then
     [ -d "$EXTRA_BIN" ] || { echo "[build] EXTRA_BIN is not a directory: $EXTRA_BIN" >&2; exit 1; }

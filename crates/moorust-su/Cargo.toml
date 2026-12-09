@@ -1,0 +1,13 @@
+[package]
+name = "moorust-su"
+version = "0.1.0"
+edition = "2021"
+description = "su, sudo and mypasswd for MooRust"
+
+[[bin]]
+name = "su"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+moorust-users = { path = "../moorust-users" }

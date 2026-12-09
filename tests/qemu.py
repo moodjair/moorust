@@ -996,7 +996,52 @@ def wireless():
         vm.kill()
 
 
-GROUPS = {'eject': usb_eject, 'wifi': wireless, 'usb': usb, 'firewall': firewall, 'install': install, 'box': box, 'server': server, 'basic': basic, 'storage': storage, 'router': router, 'iso': iso}
+def datadisk():
+    """Data on a second disk, kept when the system is installed again."""
+    iso_image = iso_path('virt')
+    if not check('ISO present', os.path.exists(iso_image), iso_image):
+        return
+    disks = []
+    for name in ('system', 'data'):
+        path = '%s/%s.img' % (WORK, name)
+        with open(path, 'wb') as f:
+            f.truncate(2 << 30)
+        disks += ['-drive', 'file=%s,format=raw,if=virtio' % path]
+
+    def live(install, wanted):
+        vm = VM(boot=['-cdrom', iso_image], extra=disks)
+        try:
+            if not check('live system boots', serial_entry(vm), vm.term.screen()):
+                return False
+            out = vm.run(install, 240)
+            ok = check(wanted, '[install] done' in out, out)
+            vm.poweroff()
+            return ok
+        finally:
+            vm.kill()
+
+    def disk_boot(command):
+        vm = VM(boot=[], extra=disks)
+        try:
+            if not check('boots from the system disk', serial_entry(vm), vm.term.screen()):
+                return ''
+            out = vm.run(command, 60)
+            vm.poweroff()
+            return out
+        finally:
+            vm.kill()
+
+    if not live('moorust install /dev/vda --data /dev/vdb --serial --yes', 'installs with a data disk'):
+        return
+    out = disk_boot('adduser tono; echo disimpan > /data/f; grep " /persist " /proc/mounts')
+    check('data lives on the second disk', '/dev/vdb1' in out, out)
+    if not live('moorust install /dev/vda --data /dev/vdb --keep-data --serial --yes', 'installs again keeping the data'):
+        return
+    out = disk_boot('cat /data/f; grep -c ^tono: /etc/passwd')
+    check('files and accounts survive', out.split() == ['disimpan', '1'], out)
+
+
+GROUPS = {'datadisk': datadisk, 'eject': usb_eject, 'wifi': wireless, 'usb': usb, 'firewall': firewall, 'install': install, 'box': box, 'server': server, 'basic': basic, 'storage': storage, 'router': router, 'iso': iso}
 
 if __name__ == '__main__':
     try:

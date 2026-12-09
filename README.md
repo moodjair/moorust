@@ -38,6 +38,9 @@ GitHub Actions can run the same script on demand (Actions tab → CI → Run wor
 
 ---
 
+## Desktop test
+`python3 tests/desktop.py` boots the GUI edition in QEMU and drives it with keyboard and mouse (needs `EDITION=gui KERNEL_FLAVOR=lts ./scripts/make-iso.sh`; the browser steps need `build/moorust-browser.tar.gz`). `DESK_SHOTS=DIR` keeps screenshots.
+
 ## Console login
 
 The console is open until a password is set with `passwd`; after that it asks for it. `passwd -d` removes it again. A forgotten password can be bypassed with the `moorust.nopersist` boot option.
@@ -133,6 +136,8 @@ Boot the ISO, then:
 
 ```bash
 moorust install /dev/sda          # ERASES the disk; asks you to type its name
+moorust install /dev/sda --data /dev/sdb              # files and settings on a second disk
+moorust install /dev/sda [--data /dev/sdb] --keep-data  # reinstall, keep files and accounts
 reboot                            # remove the ISO or USB stick
 ```
 
@@ -336,20 +341,34 @@ Jam disetel otomatis oleh SNTP (`ntp status`, `ntp sync`). Manual: `date -s '202
 `curl` juga bisa `-w '%{http_code}'`, `-v`, `-D`, `-T`, `-m`, `--retry`, `-b`, `-e` (lihat `curl -h`).
 
 ## Multi-user
-`adduser NAME` (root) membuat akun di `/etc/passwd` (uid mulai 1000, home `/data/home/NAME` mode 0700, permanen bila ada disk MOOPERSIST), `passwd NAME` mengisi kata sandinya (`/etc/ssh/password.NAME`; hanya root yang boleh), `deluser [--remove-home] NAME` menghapus. Dengan lebih dari satu akun, `login` di konsol menanyakan nama; akun non-root selalu wajib kata sandi. SSH menerima `user@host` dengan kata sandi atau `~/.ssh/authorized_keys` milik user, dan shell berjalan dengan uid/gid user itu. Prompt `$` untuk non-root. Belum ada `su`/`sudo` dan belum ada ganti kata sandi sendiri oleh non-root.
+`adduser [--admin] NAME` (root) membuat akun di `/etc/passwd` (uid mulai 1000, home `/data/home/NAME` mode 0700, permanen bila ada disk MOOPERSIST), `passwd NAME` mengisi kata sandinya (`/etc/ssh/password.NAME`), `deluser [--remove-home] NAME` menghapus. Dengan lebih dari satu akun, `login` di konsol menanyakan nama; akun non-root selalu wajib kata sandi. SSH menerima `user@host` dengan kata sandi atau `~/.ssh/authorized_keys` milik user, dan shell berjalan dengan uid/gid user itu. Prompt `$` untuk non-root.
 
-## Desktop (awal): `desk`
-Ketik `desk` di konsol. Compositor Wayland sendiri (`crates/moorust-desk`, Rust, tanpa libwayland/xkbcommon, render CPU lewat DRM): panel bawah, tombol Menu (juga tombol Super), daftar jendela, jam; jendela bisa digeser, diklik untuk fokus, dan ditutup. Keluar: menu "Exit desktop" atau Ctrl+Alt+Backspace.
-- Aplikasi di menu: **File explorer** (`desk files`: buka, folder baru, copy/cut/paste, hapus dua kali tekan, Ctrl+H berkas tersembunyi), **Text editor** (`desk edit BERKAS`: Ctrl+S, Save as), **Terminal** (`desk term [PERINTAH]`, 80x25), **Calculator**, **Settings** (info sistem, zona waktu, warna latar di `/etc/desk.conf`, jaringan, restart/matikan). "System monitor" dan "Midnight Commander" adalah `top` dan `mc` di terminal.
-- Jendela: geser, minimize, maximize (tombol atau klik dua kali judul), resize dari sudut kanan bawah; Alt+Tab, Alt+F4, tombol Super untuk menu.
-- Salin-tempel antar aplikasi: terminal (seret untuk menyalin, Ctrl+Shift+V menempel; roda mouse / Shift+PageUp untuk scrollback), editor (Shift+panah atau seret; Ctrl+C/X/V/A, Ctrl+Z, Ctrl+F lalu Ctrl+G).
-- Belum ada: layout keyboard selain US, akselerasi GPU, suara.
+- `sudo PERINTAH`: hanya untuk administrator (dibuat dengan `--admin`, daftarnya `/etc/sudo.users`), meminta kata sandi sendiri.
+- `su [USER] [-c PERINTAH]`: berpindah akun, meminta kata sandi akun tujuan (akun tanpa kata sandi tidak bisa dimasuki).
+- `mypasswd`: mengganti kata sandi sendiri.
 
+Ketiganya satu program kecil setuid root (`crates/moorust-su`); lingkungan pemanggil dibuang.
+
+## Desktop: `desk` (edisi GUI)
+Edisi GUI langsung masuk desktop saat boot. Bila hanya ada root tanpa kata sandi, tanpa layar login; selain itu muncul layar login (pilih akun, kata sandi; Restart, Shut down, Text console). Menu GRUB "text console, no desktop" (`moorust.text`) melewatinya. `desk` juga bisa diketik di konsol root.
+
+Compositor Wayland sendiri (`crates/moorust-desk`, Rust, tanpa libwayland/xkbcommon, render CPU lewat DRM). Compositor berjalan sebagai root; **aplikasi berjalan sebagai user yang login** (browser pada sesi root berjalan sebagai `nobody`).
+
+- Panel: Menu (atau tombol Super), pintasan File/Browser/Terminal, daftar jendela, jam. Ikon desktop (klik ganda). Notifikasi di kanan atas.
+- Jendela: geser, perbesar, kecilkan, tutup (Alt+F4), Alt+Tab; digeser ke tepi kiri/kanan = setengah layar, ke tepi atas = penuh.
+- **File explorer** (`desk files`): panel tempat (Home, Documents, Downloads, Pictures, Data, Computer, Trash), tampilan ikon/daftar, pilih banyak (Ctrl/Shift+klik, Ctrl+A), klik kanan untuk menu, salin/potong/tempel, ganti nama (F2), Trash (Delete) dan Restore, hapus permanen (Shift+Delete), Properties, ekstrak tar/tar.gz, buka sesuai jenis berkas.
+- **Penampil gambar** (`desk view`): PNG/JPEG, sebelumnya/berikutnya, zoom, geser.
+- Text editor, terminal, kalkulator.
+- **Software** (`desk store`): pasang/hapus paket `moorust pkg`.
+- **Settings**: About, zona waktu, latar belakang (per user), jaringan (DHCP/IP tetap, DNS, WiFi), user (tambah, hapus, ganti kata sandi), restart/mati. Perubahan sistem oleh non-root meminta kata sandi administrator.
+- Keluar sesi: menu "Log out"; darurat Ctrl+Alt+Backspace.
 
 ## Browser (Servo)
-Menu "Web browser" di `desk` (atau `desk browser [URL]`). Tab (Ctrl+T, Ctrl+W, Ctrl+Tab), `<` `>` `R`, address bar (klik atau Ctrl+L; Ctrl+V menempel), Ctrl+R muat ulang; kata biasa dicari di DuckDuckGo. Cookie dan data situs disimpan di `/data/browser-profile` saat browser ditutup.
-Servo butuh glibc dan Mesa, jadi **tidak** ada di ISO. Bundle terpisah: `./scripts/build-browser.sh` (Docker) menghasilkan `build/moorust-browser.tar.gz` (~150 MB; terpasang ~430 MB). Pasang: buka menu "Web browser" lalu isi alamat/berkas bundle, atau `desk browser install URL|BERKAS`. Tanpa disk MOOPERSIST pemasangan ada di RAM dan hilang saat reboot.
-Batasan: render CPU (halaman bisa butuh belasan detik di VM), belum ada unduhan atau bookmark.
+Menu "Web browser" (atau `desk browser [URL]`). Dipasang terpisah: `sudo desk browser install URL|BERKAS` (bundel dari `scripts/build-browser.sh`). Tab (Ctrl+T, Ctrl+W, Ctrl+Tab), `<` `>` `R`, address bar (Ctrl+L), kata biasa dicari di DuckDuckGo.
+
+- Bookmark: `*` atau Ctrl+D; daftar: `B` atau Ctrl+B. Riwayat: `H` atau Ctrl+H.
+- Unduhan ke `~/Downloads` (sesi root: `/data/downloads`): otomatis untuk tautan arsip/installer/dokumen (dikenali dari ekstensi), atau `Save` / Ctrl+S untuk alamat yang sedang dibuka.
+- Cookie, bookmark, dan riwayat per user di `/data/browser-profile/NAMA`.
 
 ## Dua edisi ISO
 | Edisi | Perintah | Hasil (`build/`) |

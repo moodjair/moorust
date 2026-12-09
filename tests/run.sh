@@ -16,5 +16,5 @@ if command -v grub-mkrescue >/dev/null 2>&1; then
     KERNEL_FLAVOR=lts ./scripts/make-iso.sh
     python3 tests/qemu.py iso wifi
     ./scripts/make-iso.sh
-    python3 tests/qemu.py usb install
+    python3 tests/qemu.py usb install datadisk
 fi

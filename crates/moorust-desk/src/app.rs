@@ -30,6 +30,10 @@ pub trait App {
     fn draw(&mut self, c: &mut Canvas);
     fn key(&mut self, press: Press);
     fn click(&mut self, _x: i32, _y: i32, _double: bool) {}
+    /// The modifiers held at the click that follows.
+    fn modifiers(&mut self, _mods: u32) {}
+    /// A click with the right button.
+    fn menu(&mut self, _x: i32, _y: i32) {}
     /// The left button was let go.
     fn release(&mut self, _x: i32, _y: i32) {}
     fn motion(&mut self, _x: i32, _y: i32) {}
@@ -80,6 +84,7 @@ struct State {
     moved: bool,
     released: bool,
     button_down: bool,
+    menus: Vec<(i32, i32)>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for State {
@@ -187,6 +192,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 s.button_down = true;
             }
             wl_pointer::Event::Button { button: 0x110, state: WEnum::Value(wl_pointer::ButtonState::Released), .. } => (s.released, s.button_down) = (true, false),
+            wl_pointer::Event::Button { button: 0x111, state: WEnum::Value(wl_pointer::ButtonState::Pressed), .. } => s.menus.push(s.at),
             wl_pointer::Event::Axis { value, .. } => s.wheel += if value > 0.0 { 1 } else { -1 },
             _ => {}
         }
@@ -322,7 +328,12 @@ pub fn run(app: &mut dyn App) -> Result<(), String> {
             app.motion(s.at.0, s.at.1);
             dirty |= s.button_down;
         }
+        for (x, y) in std::mem::take(&mut s.menus) {
+            app.menu(x, y);
+            dirty = true;
+        }
         for (x, y, double) in std::mem::take(&mut s.clicks) {
+            app.modifiers(s.mods);
             app.click(x, y, double);
             dirty = true;
         }

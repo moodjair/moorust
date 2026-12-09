@@ -11,8 +11,7 @@ path = "src/main.rs"
 [dependencies]
 libc = "0.2"
 moorust-users = { path = "../moorust-users" }
-png = { version = "0.17", default-features = false }
-zune-jpeg = { version = "0.4", default-features = false, features = ["std", "x86"] }
+moorust-picture = { path = "../moorust-picture" }
 drm = "0.14"
 wayland-server = "0.31"
 wayland-client = "0.31"

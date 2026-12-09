@@ -1315,14 +1315,13 @@ version = "0.1.0"
 dependencies = [
  "drm",
  "libc",
+ "moorust-picture",
  "moorust-users",
  "noto-sans-mono-bitmap",
- "png",
  "vte",
  "wayland-client",
  "wayland-protocols",
  "wayland-server",
- "zune-jpeg",
 ]
 
 [[package]]
@@ -1369,16 +1368,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "moorust-picture"
+version = "0.1.0"
+dependencies = [
+ "png",
+ "zune-jpeg",
+]
+
+[[package]]
 name = "moorust-sh"
 version = "0.6.0"
 dependencies = [
  "flate2",
  "libc",
- "png",
+ "moorust-picture",
  "rustix 0.38.44",
  "sha2 0.11.3",
  "tar",
- "zune-jpeg",
 ]
 
 [[package]]

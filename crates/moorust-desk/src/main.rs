@@ -11,6 +11,7 @@ mod server;
 mod session;
 mod settings;
 mod term;
+mod viewer;
 
 use moorust_desk::{app, canvas, clip, ipc, keys, ui};
 
@@ -23,6 +24,7 @@ fn run() -> Result<(), String> {
         Some("files") => app::run(&mut files::Files::new(args.get(1).map(String::as_str))),
         Some("edit") => app::run(&mut editor::Editor::new(args.get(1).map(String::as_str))),
         Some("calc") => app::run(&mut calc::Calc::default()),
+        Some("view") => app::run(&mut viewer::Viewer::new(args.get(1).map(String::as_str))),
         Some("settings") => app::run(&mut settings::Settings::new()),
         Some("browser") => browser::run(args.get(1).map(String::as_str), args.get(2).map(String::as_str)),
         Some("-h" | "--help") => {

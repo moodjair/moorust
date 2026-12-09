@@ -15,6 +15,7 @@ members = [
     "crates/moorust-desk",
     "crates/moorust-users",
     "crates/moorust-su",
+    "crates/moorust-picture",
 ]
 
 [profile.release]

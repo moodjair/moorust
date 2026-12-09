@@ -1,0 +1,9 @@
+[package]
+name = "moorust-picture"
+version = "0.1.0"
+edition = "2021"
+description = "Reading and scaling PNG and JPEG pictures"
+
+[dependencies]
+png = { version = "0.17", default-features = false }
+zune-jpeg = { version = "0.4", default-features = false, features = ["std", "x86"] }

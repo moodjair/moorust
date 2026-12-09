@@ -19,6 +19,7 @@ pub fn run(name: &str, args: &[String]) -> Option<Res> {
     Some(match name {
         "nano" | "edit" => Ok(crate::nano::run_nano_args(&strs)),
         "mc" => Ok(crate::mc::run_mc_args(&strs)),
+        "fbview" => crate::fbview::run(args),
         "top" | "htop" => Ok(crate::top::run_top_args(&strs)),
         "less" | "more" => Ok(crate::pager::run_pager(&strs)),
         "pwd" => std::env::current_dir()

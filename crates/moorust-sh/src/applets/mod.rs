@@ -13,7 +13,7 @@ use std::io::{self, BufRead, BufReader, Write};
 /// Names that get a `/bin` symlink. Keep in sync with `scripts/build-initramfs.sh`.
 pub const APPLETS: &[&str] = &[
     "[", "basename", "cat", "cksum", "diff", "gunzip", "gzip", "patch", "tar", "zcat", "chmod", "chown", "clear", "cp", "cut", "date", "df", "dirname",
-    "dmesg", "du", "echo", "edit", "env", "false", "find", "free", "grep", "halt", "head",
+    "dmesg", "du", "echo", "edit", "fbview", "env", "false", "find", "free", "grep", "halt", "head",
     "htop", "id", "insmod", "kill", "killall", "less", "ln", "ls", "lsmod", "mc", "mkdir",
     "modprobe",
     "more", "mount", "mv", "nano", "poweroff", "printf", "ps", "pwd", "readlink", "realpath",

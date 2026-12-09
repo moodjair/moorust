@@ -330,3 +330,7 @@ Built-in baru: `tar`, `gzip`, `gunzip`, `zcat`, `diff -u`, `patch`, `cksum`, `cu
 
 ## Jam dan zona waktu
 Jam disetel otomatis oleh SNTP (`ntp status`, `ntp sync`). Manual: `date -s '2026-12-09 14:30'`. Zona waktu: `timezone list`, `timezone Asia/Jakarta` (disimpan di `/etc/TZ`; nama tak dikenal boleh berupa aturan POSIX seperti `WIB-7`).
+
+## Gambar di konsol
+`fbview GAMBAR.png|GAMBAR.jpg` menampilkan gambar di layar konsol (framebuffer, diskalakan agar muat); tombol apa saja untuk keluar. Di `mc`, F3 pada file PNG/JPEG memakai penampil yang sama. Hanya di konsol fisik/VGA, tidak lewat SSH.
+`curl` juga bisa `-w '%{http_code}'`, `-v`, `-D`, `-T`, `-m`, `--retry`, `-b`, `-e` (lihat `curl -h`).

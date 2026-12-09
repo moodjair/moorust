@@ -815,6 +815,12 @@ impl Mc {
             if status != 0 {
                 self.error(format!("Cannot edit {} (binary or unreadable)", path));
             }
+        } else if crate::fbview::is_image(&path) {
+            if let Err(e) = crate::fbview::show(&path) {
+                self.error(format!("{}: {}", path, e));
+            }
+            // The text screen is drawn again from scratch.
+            write_out("\x1b[0m\x1b[2J");
         } else if is_text(&path) {
             // Like the editor, but read-only; q or F10 comes back.
             self.outside(|| {

@@ -141,16 +141,16 @@ impl Write for Stream {
     }
 }
 
-fn connect(url: &Url, verify: bool, tls12_only: bool) -> Result<Stream, String> {
+fn connect(url: &Url, verify: bool, tls12_only: bool, wait: Option<Duration>) -> Result<Stream, String> {
     let addrs = (url.host.as_str(), url.port)
         .to_socket_addrs()
         .map_err(|e| format!("cannot resolve {}: {}", url.host, e))?;
     let mut last = format!("cannot connect to {}", url.host);
     for addr in addrs {
-        match TcpStream::connect_timeout(&addr, Duration::from_secs(15)) {
+        match TcpStream::connect_timeout(&addr, wait.unwrap_or(Duration::from_secs(15))) {
             Ok(tcp) => {
-                let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
-                let _ = tcp.set_write_timeout(Some(Duration::from_secs(30)));
+                let _ = tcp.set_read_timeout(Some(wait.unwrap_or(Duration::from_secs(30))));
+                let _ = tcp.set_write_timeout(Some(wait.unwrap_or(Duration::from_secs(30))));
                 if !url.https {
                     return Ok(Stream::Plain(tcp));
                 }
@@ -173,6 +173,8 @@ pub struct Options {
     pub body: Vec<u8>,
     pub max_redirects: u32,
     pub user_agent: String,
+    /// For connecting and for each wait on the network; None means 15 and 30 seconds.
+    pub timeout: Option<Duration>,
 }
 
 impl Options {
@@ -280,7 +282,7 @@ fn read_head(reader: &mut BufReader<Stream>) -> Result<String, String> {
 }
 
 fn one_request(url: &Url, o: &Options, tls12_only: bool) -> Result<Response, String> {
-    let mut stream = connect(url, o.verify, tls12_only)?;
+    let mut stream = connect(url, o.verify, tls12_only, o.timeout)?;
     let host = if (url.https && url.port == 443) || (!url.https && url.port == 80) {
         url.host.clone()
     } else {

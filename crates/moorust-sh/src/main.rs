@@ -1,5 +1,6 @@
 mod applets;
 mod cmds;
+mod fbview;
 mod line_edit;
 mod mc;
 mod motd;

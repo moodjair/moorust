@@ -10,6 +10,8 @@ path = "src/main.rs"
 
 [dependencies]
 flate2 = "1"
+png = { version = "0.17", default-features = false }
+zune-jpeg = { version = "0.4", default-features = false, features = ["std", "x86"] }
 tar = { version = "0.4", default-features = false }
 libc = "0.2"
 rustix = { version = "0.38", features = ["event", "fs", "mount", "process", "pty", "stdio", "system", "termios", "thread", "time"] }

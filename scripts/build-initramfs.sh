@@ -52,7 +52,7 @@ for applet in '[' basename cat chmod chown clear cp cut date df dirname dmesg \
     du echo edit env false find free grep halt head htop id insmod kill \
     killall less ln ls lsmod mc mkdir modprobe more mount mv nano poweroff printf ps \
     pwd readlink realpath reboot rm rmdir rmmod sed seq sha256sum sleep sort \
-    cksum diff gunzip gzip patch tar zcat timezone \
+    cksum diff fbview gunzip gzip patch tar zcat timezone \
     stat sync tail tee test top touch tr true umount uname uniq uptime wc \
     which whoami xargs yes; do
     ln -sf sh "$ROOTFS_DIR/bin/$applet"

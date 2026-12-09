@@ -60,6 +60,16 @@ pub fn layout(total_sectors: u64, esp_mib: u64) -> Result<[Part; 3], String> {
     ])
 }
 
+/// A data disk: one partition from 1 MiB to the end.
+pub fn whole(total_sectors: u64) -> Result<Part, String> {
+    let mib = 1024 * 1024 / SECTOR;
+    let last = (total_sectors.saturating_sub(TABLE_SECTORS + 2) + 1) / 8 * 8;
+    if last < mib + 128 * mib {
+        return Err("the data disk is too small; it needs at least 130 MiB".into());
+    }
+    Ok(Part { kind: LINUX, first: mib, last: last - 1, name: "moorust-data" })
+}
+
 fn header(own: u64, other: u64, table: u64, total: u64, disk: &[u8; 16], entries_crc: u32) -> Vec<u8> {
     let mut h = vec![0u8; SECTOR as usize];
     h[..8].copy_from_slice(b"EFI PART");

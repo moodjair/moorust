@@ -18,7 +18,7 @@ fn is_iso(device: &str) -> bool {
     disk::read_at(device, 32769, 5).as_deref() == Some(b"CD001")
 }
 
-fn is_data(device: &str, offset: u64) -> bool {
+pub(crate) fn is_data(device: &str, offset: u64) -> bool {
     disk::read_at(device, offset + 1024, 1024).is_some_and(|sb| {
         sb[56..58] == [0x53, 0xef] && sb[120..131] == *b"MOOPERSIST\0"
     })

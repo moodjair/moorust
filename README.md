@@ -340,6 +340,6 @@ Jam disetel otomatis oleh SNTP (`ntp status`, `ntp sync`). Manual: `date -s '202
 
 ## Desktop (awal): `desk`
 Ketik `desk` di konsol. Compositor Wayland sendiri (`crates/moorust-desk`, Rust, tanpa libwayland/xkbcommon, render CPU lewat DRM): panel bawah, tombol Menu (juga tombol Super), daftar jendela, jam; jendela bisa digeser, diklik untuk fokus, dan ditutup. Keluar: menu "Exit desktop" atau Ctrl+Alt+Backspace.
-- `desk term [PERINTAH]` membuka jendela terminal (80x25). "Text editor", "File explorer", dan "System monitor" di menu untuk sementara adalah `nano`, `mc`, `top` di jendela terminal.
+- Aplikasi di menu: **File explorer** (`desk files`: buka, folder baru, copy/cut/paste, hapus dua kali tekan, Ctrl+H berkas tersembunyi), **Text editor** (`desk edit BERKAS`: Ctrl+S, Save as), **Terminal** (`desk term [PERINTAH]`, 80x25), **Calculator**, **Settings** (info sistem, zona waktu, warna latar di `/etc/desk.conf`, jaringan, restart/matikan). "System monitor" dan "Midnight Commander" adalah `top` dan `mc` di terminal.
 - Belum ada: resize/maximize jendela, copy-paste, scrollback, layout keyboard selain US, akselerasi GPU.
-- Rencana: aplikasi GUI asli (file explorer, settings, calculator, text editor) dan browser berbasis Servo (uji bisa-dibangun dulu).
+- Rencana: browser berbasis Servo.

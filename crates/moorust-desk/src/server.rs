@@ -18,6 +18,7 @@ use wayland_server::{Client, DataInit, Dispatch, Display, DisplayHandle, GlobalD
 use crate::canvas::{glyph_w, Canvas, GLYPH_H};
 use crate::input::{self, Event};
 use crate::output::Output;
+use crate::settings;
 
 const KEYMAP: &str = include_str!("../assets/us.xkb");
 const TITLE_H: i32 = 26;
@@ -26,9 +27,17 @@ const MENU_W: i32 = 220;
 const ITEM_H: i32 = 28;
 const BUTTON_W: i32 = 84;
 const TASK_W: i32 = 170;
-/// Menu entries: label and the command a terminal window runs ("" is a plain shell).
-const MENU: [(&str, &str); 5] =
-    [("Terminal", ""), ("Text editor", "nano"), ("File explorer", "mc"), ("System monitor", "top"), ("Exit desktop", "exit")];
+/// Menu entries: label and the arguments `desk` is started with.
+const MENU: [(&str, &[&str]); 8] = [
+    ("File explorer", &["files"]),
+    ("Text editor", &["edit"]),
+    ("Terminal", &["term"]),
+    ("Calculator", &["calc"]),
+    ("Settings", &["settings"]),
+    ("System monitor", &["term", "top"]),
+    ("Midnight Commander", &["term", "mc"]),
+    ("Exit desktop", &[]),
+];
 
 struct Window {
     toplevel: xdg_toplevel::XdgToplevel,
@@ -114,6 +123,7 @@ struct State {
     started: Instant,
     children: Vec<Child>,
     next_place: i32,
+    clock: String,
     quit: bool,
 }
 
@@ -173,19 +183,14 @@ impl State {
         })
     }
 
-    fn launch(&mut self, command: &str) {
-        if command == "exit" {
+    fn launch(&mut self, args: &[&str]) {
+        if args.is_empty() {
             self.quit = true;
             return;
         }
-        let mut c = Command::new("/proc/self/exe");
-        c.arg("term");
-        if !command.is_empty() {
-            c.arg(command);
-        }
-        match c.spawn() {
+        match Command::new("/proc/self/exe").args(args).spawn() {
             Ok(child) => self.children.push(child),
-            Err(e) => eprintln!("desk: cannot start a terminal: {}", e),
+            Err(e) => eprintln!("desk: cannot start {}: {}", args[0], e),
         }
     }
 
@@ -385,9 +390,11 @@ impl State {
     fn draw(&mut self, c: &mut Canvas) {
         let (w, h) = self.screen;
         // Wallpaper: a quiet vertical gradient.
+        let base = wallpaper();
         for y in 0..h {
             let t = (y * 255 / h) as u32;
-            c.fill(0, y, w, 1, ((0x1d + t / 12) << 16) | ((0x2b + t / 9) << 8) | (0x3a + t / 6));
+            let lift = |shift: u32, by: u32| (((base >> shift) & 255) + t / by).min(255) << shift;
+            c.fill(0, y, w, 1, lift(16, 12) | lift(8, 9) | lift(0, 6));
         }
         for win in &self.windows {
             let Some(data) = win.surface.data::<SurfaceData>() else { continue };
@@ -419,8 +426,7 @@ impl State {
             let title: String = win.title.chars().take(((TASK_W - 20) / glyph_w()) as usize).collect();
             c.text(x + 8, top + 9, &title, 0xe6e6e6);
         }
-        let clock = clock();
-        c.text(w - 10 - clock.len() as i32 * glyph_w(), top + 9, &clock, 0xe6e6e6);
+        c.text(w - 10 - self.clock.len() as i32 * glyph_w(), top + 9, &self.clock, 0xe6e6e6);
         if self.menu {
             let mt = self.menu_top();
             c.fill(0, mt - 1, MENU_W + 1, top - mt + 1, 0x14161a);
@@ -462,14 +468,19 @@ fn frame(p: &wl_pointer::WlPointer) {
     }
 }
 
+/// The time of day as `date` prints it, so that the zone chosen with `timezone` applies.
 fn clock() -> String {
-    // SAFETY: localtime_r fills the struct from a valid time value.
-    unsafe {
-        let now = libc::time(std::ptr::null_mut());
-        let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&now, &mut tm);
-        format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
-    }
+    Command::new("/bin/date")
+        .arg("+%H:%M")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default()
+}
+
+fn wallpaper() -> u32 {
+    let chosen = std::fs::read_to_string(settings::CONFIG).unwrap_or_default();
+    let name = chosen.lines().find_map(|l| l.strip_prefix("background="));
+    settings::BACKGROUNDS.iter().find(|b| Some(b.0) == name).unwrap_or(&settings::BACKGROUNDS[0]).1
 }
 
 macro_rules! global {
@@ -773,13 +784,15 @@ pub fn run(autostart: &[String]) -> Result<(), String> {
         started: Instant::now(),
         children: Vec::new(),
         next_place: 0,
+        clock: String::new(),
         quit: false,
     };
     for command in autostart {
-        state.launch(command);
+        state.launch(&["term", command]);
     }
     let mut back = vec![0u32; (screen.0 * screen.1) as usize];
-    let mut shown_clock = String::new();
+    let mut asked = Instant::now();
+    state.clock = clock();
     let mut events = Vec::new();
     while !state.quit {
         let mut fds: Vec<libc::pollfd> = [listener.as_raw_fd(), display.backend().poll_fd().as_raw_fd()]
@@ -807,10 +820,15 @@ pub fn run(autostart: &[String]) -> Result<(), String> {
         state.pointers.retain(|p| p.is_alive());
         state.keyboards.retain(|k| k.is_alive());
         state.children.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
-        let now = clock();
-        if state.dirty || now != shown_clock {
+        if asked.elapsed().as_secs() >= 5 {
+            asked = Instant::now();
+            let now = clock();
+            // Also picks up a new background.
+            state.dirty = true;
+            state.clock = now;
+        }
+        if state.dirty {
             state.dirty = false;
-            shown_clock = now;
             state.draw(&mut Canvas { px: &mut back, w: screen.0, h: screen.1 });
             output.present(&back);
             state.send_frames();

@@ -2,7 +2,7 @@
 //! /data/browser, run in its own view of the file system.
 
 use std::ffi::CString;
-use std::os::fd::IntoRawFd;
+use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::Command;
@@ -83,6 +83,18 @@ fn setup() -> Result<(), String> {
     Ok(())
 }
 
+/// Two ends of a packet socket; the other end notices when one is closed.
+fn socket_pair() -> Result<(OwnedFd, OwnedFd), String> {
+    let mut fds = [0; 2];
+    // SAFETY: socketpair fills two descriptors that are then owned here.
+    unsafe {
+        if libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr()) != 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        Ok((OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])))
+    }
+}
+
 /// Open the installation question in a terminal belonging to the user.
 fn ipc_setup() -> Result<(), String> {
     crate::ipc::open(&["term", "/bin/desk browser setup"])
@@ -156,12 +168,32 @@ pub fn run(url: Option<&str>, from: Option<&str>) -> Result<(), String> {
     let _ = std::fs::copy("/etc/resolv.conf", at("/etc/resolv.conf"));
     std::os::unix::fs::chroot(ROOT).map_err(|e| e.to_string())?;
     std::env::set_current_dir("/tmp").map_err(|e| e.to_string())?;
+    // A helper outside, running as the user, does the downloading.
+    let (ours, theirs) = socket_pair()?;
+    let mut helper = Command::new("/proc/self/exe");
+    helper.args(["download-helper", &downloads]).stdin(theirs);
+    if session_uid != 0 {
+        use std::os::unix::process::CommandExt as _;
+        // SAFETY: only async-signal-safe calls between fork and exec.
+        unsafe {
+            helper.pre_exec(move || {
+                if libc::setgroups(0, std::ptr::null()) != 0 || libc::setgid(session_gid) != 0 || libc::setuid(session_uid) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    helper.spawn().map_err(|e| format!("downloads: {}", e))?;
+    let ours = ours.into_raw_fd();
+    // SAFETY: let the browser inherit this end.
+    unsafe { libc::fcntl(ours, libc::F_SETFD, 0) };
     // SAFETY: dropping privileges for good, groups first.
     if unsafe { libc::setgroups(0, std::ptr::null()) != 0 || libc::setgid(gid) != 0 || libc::setuid(uid) != 0 } {
         return Err(format!("cannot drop privileges: {}", std::io::Error::last_os_error()));
     }
     let mut c = Command::new("/usr/bin/moo-browser");
-    c.env("WAYLAND_SOCKET", socket.to_string()).env("HOME", "/tmp").env("PATH", "/usr/bin:/bin").env("LIBGL_ALWAYS_SOFTWARE", "1");
+    c.env("WAYLAND_SOCKET", socket.to_string()).env("DESK_DOWNLOAD_FD", ours.to_string()).env("HOME", "/tmp").env("PATH", "/usr/bin:/bin").env("LIBGL_ALWAYS_SOFTWARE", "1");
     if let Some(u) = url {
         c.arg(u);
     }

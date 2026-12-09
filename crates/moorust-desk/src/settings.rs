@@ -1,18 +1,78 @@
-//! Settings: the system at a glance, time zone, background and power.
+//! Settings: the system at a glance, time zone, background, network, accounts and power.
 
 use std::fs;
 use std::process::{Command, Stdio};
 
+use crate::admin::{self, as_root};
 use crate::app::{App, Press};
-use crate::canvas::{Canvas, GLYPH_H};
+use crate::canvas::{glyph_w, Canvas, GLYPH_H};
+use crate::keys::bytes_for;
 use crate::ui::{self, Rect};
+use crate::ipc;
 
-const W: i32 = 600;
-const H: i32 = 440;
+const W: i32 = 660;
+const H: i32 = 480;
 const SIDE: i32 = 130;
-const PAGES: [&str; 5] = ["About", "Time", "Background", "Network", "Power"];
+const LEFT: i32 = SIDE + 16;
+const PAGES: [&str; 6] = ["About", "Time", "Background", "Network", "Users", "Power"];
+/// For everybody; each user's own choice is in `~/.desk.conf`.
 pub const CONFIG: &str = "/etc/desk.conf";
 pub const BACKGROUNDS: [(&str, u32); 5] = [("Blue", 0x1d2b3a), ("Green", 0x1c3326), ("Purple", 0x2c2140), ("Red", 0x3a1d22), ("Grey", 0x2a2c30)];
+
+/// The text fields, by number.
+const MINE: usize = 0;
+const ADDRESS: usize = 1;
+const GATEWAY: usize = 2;
+const DNS: usize = 3;
+const NEW_NAME: usize = 4;
+const NEW_PASS: usize = 5;
+const CHANGE: usize = 6;
+const CHANGE_AGAIN: usize = 7;
+const FIELDS: usize = 8;
+
+#[derive(Clone, PartialEq)]
+enum Do {
+    Zone(String),
+    Background(usize),
+    Interface(String),
+    Dhcp,
+    Static,
+    SetDns,
+    Wifi,
+    Select(String),
+    AdminBox,
+    AddUser,
+    DeleteUser,
+    ChangePassword,
+    Power(&'static str),
+}
+
+enum Widget {
+    Text(String),
+    Button(String, Do, u32),
+    Field(usize, bool),
+}
+
+#[derive(Default)]
+pub struct Settings {
+    page: usize,
+    lines: Vec<String>,
+    zones: Vec<String>,
+    scroll: usize,
+    message: String,
+    fields: [String; FIELDS],
+    focus: Option<usize>,
+    interfaces: Vec<String>,
+    interface: String,
+    selected: String,
+    new_admin: bool,
+    /// A dangerous button pressed once.
+    armed: Option<String>,
+}
+
+fn side(i: usize) -> Rect {
+    Rect { x: 8, y: 8 + i as i32 * 32, w: SIDE - 16, h: 26 }
+}
 
 fn output(program: &str, args: &[&str]) -> String {
     Command::new(program)
@@ -23,25 +83,6 @@ fn output(program: &str, args: &[&str]) -> String {
         .unwrap_or_else(|e| e.to_string())
 }
 
-#[derive(Default)]
-pub struct Settings {
-    page: usize,
-    lines: Vec<String>,
-    zones: Vec<String>,
-    scroll: usize,
-    message: String,
-    /// A power button pressed once.
-    armed: Option<usize>,
-}
-
-fn side(i: usize) -> Rect {
-    Rect { x: 8, y: 8 + i as i32 * 32, w: SIDE - 16, h: 26 }
-}
-
-fn choice(i: usize) -> Rect {
-    Rect { x: SIDE + 16, y: 64 + i as i32 * 26, w: 240, h: 22 }
-}
-
 impl Settings {
     pub fn new() -> Settings {
         let mut s = Settings::default();
@@ -50,9 +91,16 @@ impl Settings {
     }
 
     fn show(&mut self, page: usize) {
-        (self.page, self.scroll, self.armed) = (page, 0, None);
+        (self.page, self.scroll, self.armed, self.focus) = (page, 0, None, None);
         self.message.clear();
-        self.lines = match PAGES[page] {
+        for f in &mut self.fields {
+            f.clear();
+        }
+        self.reload();
+    }
+
+    fn reload(&mut self) {
+        self.lines = match PAGES[self.page] {
             "About" => {
                 let read = |p: &str| fs::read_to_string(p).unwrap_or_default().trim().to_string();
                 let memory = read("/proc/meminfo");
@@ -62,6 +110,7 @@ impl Settings {
                     "MooRust desktop".into(),
                     String::new(),
                     format!("Computer name : {}", read("/proc/sys/kernel/hostname")),
+                    format!("Logged in as  : {}", admin::me()),
                     format!("Kernel        : {}", read("/proc/sys/kernel/osrelease")),
                     format!("Processor     : {}", cpus.lines().find_map(|l| l.strip_prefix("model name")?.split_once(':')).map_or("?", |(_, v)| v.trim())),
                     format!("Memory        : {} MB, {} MB free", mem("MemTotal:"), mem("MemAvailable:")),
@@ -72,41 +121,221 @@ impl Settings {
                 self.zones = output("/bin/timezone", &["list"]).lines().filter_map(|l| l.split_whitespace().next().map(String::from)).collect();
                 vec![format!("Zone: {}   Now: {}", output("/bin/timezone", &[]).trim(), output("/bin/date", &["+%H:%M"]).trim())]
             }
-            "Background" => vec!["Pick the desktop colour".into()],
-            "Network" => output("/bin/ifconfig", &[]).lines().map(String::from).collect(),
-            _ => vec!["Press a button twice to confirm.".into()],
+            "Network" => {
+                self.interfaces = fs::read_dir("/sys/class/net").into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n != "lo").collect();
+                self.interfaces.sort();
+                if !self.interfaces.contains(&self.interface) {
+                    self.interface = self.interfaces.first().cloned().unwrap_or_default();
+                }
+                if self.fields[DNS].is_empty() {
+                    self.fields[DNS] = fs::read_to_string("/etc/resolv.conf").unwrap_or_default().lines().filter_map(|l| l.strip_prefix("nameserver ")).collect::<Vec<_>>().join(" ");
+                }
+                output("/bin/ip", &["-br", "addr"]).lines().map(String::from).collect()
+            }
+            _ => Vec::new(),
         };
     }
 
-    fn choices(&self) -> Vec<String> {
+    /// Everything on the page, with its place.
+    fn widgets(&self) -> Vec<(Rect, Widget)> {
+        let mut out: Vec<(Rect, Widget)> = Vec::new();
+        let width = W - LEFT - 16;
+        let text = |out: &mut Vec<(Rect, Widget)>, y: i32, t: String| out.push((Rect { x: LEFT, y, w: width, h: GLYPH_H }, Widget::Text(t)));
+        let button = |out: &mut Vec<(Rect, Widget)>, x: i32, y: i32, w: i32, label: &str, d: Do, colour: u32| out.push((Rect { x, y, w, h: 24 }, Widget::Button(label.into(), d, colour)));
+        let field = |out: &mut Vec<(Rect, Widget)>, y: i32, label: &str, i: usize, secret: bool| {
+            out.push((Rect { x: LEFT, y: y + 4, w: 150, h: GLYPH_H }, Widget::Text(label.into())));
+            out.push((Rect { x: LEFT + 156, y, w: 250, h: 24 }, Widget::Field(i, secret)));
+        };
+        let colour = |armed: bool| if armed { ui::WARN } else { ui::BUTTON };
         match PAGES[self.page] {
-            "Time" => self.zones.iter().skip(self.scroll).take(13).cloned().collect(),
-            "Background" => BACKGROUNDS.iter().map(|b| b.0.to_string()).collect(),
-            "Network" => vec![],
-            "Power" => vec!["Restart".into(), "Shut down".into()],
-            _ => vec![],
-        }
-    }
-
-    fn pick(&mut self, i: usize) {
-        match PAGES[self.page] {
-            "Time" => {
-                let Some(zone) = self.zones.get(self.scroll + i).cloned() else { return };
-                let said = output("/bin/timezone", &[&zone]);
-                self.show(self.page);
-                self.message = said.trim().to_string();
-            }
-            "Background" => {
-                self.message = fs::write(CONFIG, format!("background={}\n", BACKGROUNDS[i].0)).map_or_else(|e| e.to_string(), |()| "changed".into());
-            }
-            "Power" => {
-                if self.armed == Some(i) {
-                    let _ = Command::new(if i == 0 { "/bin/reboot" } else { "/bin/poweroff" }).spawn();
-                } else {
-                    self.armed = Some(i);
+            "About" => {
+                for (i, l) in self.lines.iter().enumerate() {
+                    text(&mut out, 16 + i as i32 * 20, l.clone());
                 }
             }
-            _ => {}
+            "Time" => {
+                text(&mut out, 16, self.lines.first().cloned().unwrap_or_default());
+                for (i, zone) in self.zones.iter().skip(self.scroll).take(12).enumerate() {
+                    button(&mut out, LEFT, 44 + i as i32 * 28, 260, zone, Do::Zone(zone.clone()), ui::BUTTON);
+                }
+            }
+            "Background" => {
+                text(&mut out, 16, "Pick your desktop colour".into());
+                for (i, (name, _)) in BACKGROUNDS.iter().enumerate() {
+                    button(&mut out, LEFT, 44 + i as i32 * 28, 260, name, Do::Background(i), ui::BUTTON);
+                }
+            }
+            "Network" => {
+                for (i, l) in self.lines.iter().take(5).enumerate() {
+                    text(&mut out, 12 + i as i32 * 18, l.clone());
+                }
+                let mut x = LEFT;
+                for name in self.interfaces.iter().take(4) {
+                    button(&mut out, x, 108, 100, name, Do::Interface(name.clone()), if *name == self.interface { ui::ACCENT } else { ui::BUTTON });
+                    x += 106;
+                }
+                button(&mut out, LEFT, 140, 180, "Automatic (DHCP)", Do::Dhcp, ui::BUTTON);
+                button(&mut out, LEFT + 186, 140, 180, "Choose WiFi...", Do::Wifi, ui::BUTTON);
+                field(&mut out, 178, "Address/prefix", ADDRESS, false);
+                field(&mut out, 208, "Gateway", GATEWAY, false);
+                button(&mut out, LEFT + 156, 238, 180, "Set fixed address", Do::Static, ui::BUTTON);
+                field(&mut out, 276, "DNS servers", DNS, false);
+                button(&mut out, LEFT + 156, 306, 180, "Set DNS", Do::SetDns, ui::BUTTON);
+            }
+            "Users" => {
+                let users = moorust_users::all();
+                let mut x = LEFT;
+                for u in users.iter().take(8) {
+                    let label = format!("{}{}", u.name, if moorust_users::is_admin(&u.name) { " *" } else { "" });
+                    let w = label.len() as i32 * glyph_w() + 24;
+                    button(&mut out, x, 12, w, &label, Do::Select(u.name.clone()), if u.name == self.selected { ui::ACCENT } else { ui::BUTTON });
+                    x += w + 6;
+                }
+                text(&mut out, 44, "* = administrator".into());
+                if !self.selected.is_empty() && self.selected != "root" && self.selected != admin::me() {
+                    button(&mut out, LEFT + 156, 40, 180, &format!("Delete {}", self.selected), Do::DeleteUser, colour(self.armed.as_deref() == Some("delete")));
+                }
+                text(&mut out, 76, "New user".into());
+                field(&mut out, 96, "Name", NEW_NAME, false);
+                field(&mut out, 126, "Password", NEW_PASS, true);
+                button(&mut out, LEFT + 156, 156, 180, if self.new_admin { "[x] Administrator" } else { "[ ] Administrator" }, Do::AdminBox, ui::BUTTON);
+                button(&mut out, LEFT + 342, 156, 110, "Add user", Do::AddUser, ui::ACCENT);
+                text(&mut out, 200, format!("Change the password of {}", admin::me()));
+                field(&mut out, 220, "New password", CHANGE, true);
+                field(&mut out, 250, "Once more", CHANGE_AGAIN, true);
+                button(&mut out, LEFT + 156, 280, 180, "Change password", Do::ChangePassword, ui::BUTTON);
+            }
+            _ => {
+                text(&mut out, 16, "Press a button twice to confirm.".into());
+                for (i, (label, what)) in [("Restart", "restart"), ("Shut down", "off")].into_iter().enumerate() {
+                    button(&mut out, LEFT, 44 + i as i32 * 30, 260, label, Do::Power(what), colour(self.armed.as_deref() == Some(what)));
+                }
+            }
+        }
+        // Changing the system takes an administrator's own password.
+        if !admin::am_root() && matches!(PAGES[self.page], "Time" | "Network" | "Users") {
+            field(&mut out, H - 72, "Your password", MINE, true);
+        }
+        out
+    }
+
+    fn report(&mut self, result: Result<String, String>, done: &str) {
+        let said = match result {
+            Ok(s) if s.is_empty() => done.to_string(),
+            Ok(s) => s,
+            Err(e) => e,
+        };
+        self.reload();
+        self.message = said;
+    }
+
+    fn act(&mut self, what: Do) {
+        let mine = self.fields[MINE].clone();
+        if !matches!(what, Do::DeleteUser | Do::Power(_)) {
+            self.armed = None;
+        }
+        match what {
+            Do::Zone(zone) => {
+                let r = as_root(&mine, &["/bin/timezone", &zone], "");
+                self.report(r, "time zone set");
+            }
+            Do::Background(i) => {
+                let path = format!("{}/.desk.conf", std::env::var("HOME").unwrap_or_default());
+                self.message = fs::write(path, format!("background={}\n", BACKGROUNDS[i].0)).map_or_else(|e| e.to_string(), |()| "changed".into());
+            }
+            Do::Interface(name) => self.interface = name,
+            Do::Dhcp => {
+                let r = as_root(&mine, &["/bin/netctl", "set-dhcp", &self.interface], "");
+                self.report(r, "asking the network for an address");
+            }
+            Do::Static => {
+                let (address, gateway) = (self.fields[ADDRESS].clone(), self.fields[GATEWAY].clone());
+                if !address.contains('/') {
+                    self.message = "write the address like 192.168.1.20/24".into();
+                    return;
+                }
+                let mut args = vec!["/bin/netctl", "set-ip", &self.interface, &address];
+                if !gateway.is_empty() {
+                    args.push(&gateway);
+                }
+                let r = as_root(&mine, &args, "");
+                self.report(r, "address set");
+            }
+            Do::SetDns => {
+                let dns = self.fields[DNS].clone();
+                let mut args = vec!["/bin/netctl", "set-dns"];
+                args.extend(dns.split_whitespace());
+                let r = as_root(&mine, &args, "");
+                self.report(r, "DNS set");
+            }
+            Do::Wifi => {
+                let command = if admin::am_root() { "wifi" } else { "sudo wifi" };
+                if let Err(e) = ipc::open(&["term", command]) {
+                    self.message = e;
+                }
+            }
+            Do::Select(name) => self.selected = name,
+            Do::AdminBox => self.new_admin = !self.new_admin,
+            Do::AddUser => {
+                let (name, password) = (self.fields[NEW_NAME].clone(), self.fields[NEW_PASS].clone());
+                if !moorust_users::valid_name(&name) {
+                    self.message = "names: small letters, digits, _ and -, starting with a letter".into();
+                    return;
+                }
+                if password.chars().count() < moorust_users::MIN_PASSWORD {
+                    self.message = format!("the password needs {} characters or more", moorust_users::MIN_PASSWORD);
+                    return;
+                }
+                let mut args = vec!["/bin/adduser"];
+                if self.new_admin {
+                    args.push("--admin");
+                }
+                args.push(&name);
+                let r = as_root(&mine, &args, "").and_then(|_| as_root(&mine, &["/bin/passwd", &name], &format!("{}\n{}\n", password, password)));
+                if r.is_ok() {
+                    self.fields[NEW_NAME].clear();
+                    self.fields[NEW_PASS].clear();
+                }
+                self.report(r.map(|_| String::new()), &format!("{} can log in now", name));
+            }
+            Do::DeleteUser => {
+                if self.armed.as_deref() != Some("delete") {
+                    self.armed = Some("delete".into());
+                    self.message = "press again to delete (the files are kept)".into();
+                    return;
+                }
+                self.armed = None;
+                let r = as_root(&mine, &["/bin/deluser", &self.selected], "");
+                self.selected.clear();
+                self.report(r, "deleted");
+            }
+            Do::ChangePassword => {
+                let (new, again) = (self.fields[CHANGE].clone(), self.fields[CHANGE_AGAIN].clone());
+                if new != again {
+                    self.message = "the two are not the same".into();
+                    return;
+                }
+                let r = if admin::am_root() {
+                    admin::feed("/bin/passwd", &["root"], &format!("{}\n{}\n", new, new))
+                } else if mine.is_empty() {
+                    Err("type your current password below".into())
+                } else {
+                    admin::feed("/bin/mypasswd", &["-S"], &format!("{}\n{}\n", mine, new))
+                };
+                if r.is_ok() {
+                    for i in [CHANGE, CHANGE_AGAIN, MINE] {
+                        self.fields[i].clear();
+                    }
+                }
+                self.report(r, "password changed");
+            }
+            Do::Power(how) => {
+                if self.armed.as_deref() != Some(how) {
+                    self.armed = Some(how.into());
+                } else if let Err(e) = ipc::power(how) {
+                    self.message = e;
+                }
+            }
         }
     }
 }
@@ -126,39 +355,66 @@ impl App for Settings {
         for (i, name) in PAGES.iter().enumerate() {
             ui::button(c, side(i), name, if i == self.page { ui::ACCENT } else { ui::BUTTON });
         }
-        let room = 55;
-        // The network page is long text; the others a heading with buttons under it.
-        let skip = if PAGES[self.page] == "Network" { self.scroll } else { 0 };
-        for (i, line) in self.lines.iter().skip(skip).take(22).enumerate() {
-            c.text(SIDE + 16, 16 + i as i32 * (GLYPH_H + 2), &ui::clip(line, room), ui::TEXT);
-        }
-        for (i, label) in self.choices().iter().enumerate() {
-            let colour = if self.armed == Some(i) { ui::WARN } else { ui::BUTTON };
-            ui::button(c, choice(i), label, colour);
-            if PAGES[self.page] == "Background" {
-                c.fill(choice(i).x + 6, choice(i).y + 4, 14, 14, BACKGROUNDS[i].1);
+        for (r, w) in self.widgets() {
+            let room = (r.w / glyph_w()).max(0) as usize;
+            match w {
+                Widget::Text(t) => c.text(r.x, r.y, &ui::clip(&t, room), ui::TEXT),
+                Widget::Button(label, d, colour) => {
+                    ui::button(c, r, &label, colour);
+                    if let Do::Background(i) = d {
+                        c.fill(r.x + 6, r.y + 5, 14, 14, BACKGROUNDS[i].1);
+                    }
+                }
+                Widget::Field(i, secret) => {
+                    c.fill(r.x, r.y, r.w, r.h, ui::FIELD);
+                    if self.focus == Some(i) {
+                        c.fill(r.x, r.y + r.h - 2, r.w, 2, ui::ACCENT);
+                    }
+                    let shown = if secret { "*".repeat(self.fields[i].chars().count()) } else { self.fields[i].clone() };
+                    let cursor = if self.focus == Some(i) { "_" } else { "" };
+                    c.text(r.x + 6, r.y + 4, &ui::clip(&format!("{}{}", shown, cursor), room.saturating_sub(2)), ui::TEXT);
+                }
             }
         }
-        c.text(SIDE + 16, H - 24, &ui::clip(&self.message, room), ui::DIM);
+        c.text(LEFT, H - 28, &ui::clip(&self.message, ((W - LEFT - 8) / glyph_w()) as usize), 0xe8c070);
     }
 
     fn key(&mut self, p: Press) {
-        // Tab walks the pages.
+        let fields: Vec<usize> = self.widgets().iter().filter_map(|(_, w)| if let Widget::Field(i, _) = w { Some(*i) } else { None }).collect();
+        // Tab walks the fields, or the pages when there are none.
         if p.code == 15 {
-            self.show((self.page + 1) % PAGES.len());
+            if fields.is_empty() {
+                self.show((self.page + 1) % PAGES.len());
+            } else {
+                let next = self.focus.and_then(|f| fields.iter().position(|&i| i == f)).map_or(0, |k| (k + 1) % fields.len());
+                self.focus = Some(fields[next]);
+            }
+            return;
+        }
+        let Some(f) = self.focus else { return };
+        match bytes_for(p.code, p.mods, p.locked, false)[..] {
+            [0x7f] => {
+                self.fields[f].pop();
+            }
+            [b] if (32..127).contains(&b) && self.fields[f].len() < 128 => self.fields[f].push(b as char),
+            _ => {}
         }
     }
 
     fn click(&mut self, x: i32, y: i32, _: bool) {
         if let Some(i) = (0..PAGES.len()).find(|&i| side(i).has(x, y)) {
-            self.show(i);
-        } else if let Some(i) = (0..self.choices().len()).find(|&i| choice(i).has(x, y)) {
-            self.pick(i);
+            return self.show(i);
+        }
+        let hit = self.widgets().into_iter().find(|(r, w)| r.has(x, y) && !matches!(w, Widget::Text(_)));
+        match hit.map(|(_, w)| w) {
+            Some(Widget::Field(i, _)) => self.focus = Some(i),
+            Some(Widget::Button(_, d, _)) => self.act(d),
+            _ => self.focus = None,
         }
     }
 
     fn scroll(&mut self, steps: i32) {
-        let len = if PAGES[self.page] == "Time" { self.zones.len().saturating_sub(13) } else { self.lines.len().saturating_sub(22) };
+        let len = self.zones.len().saturating_sub(12);
         self.scroll = (self.scroll as i64 + steps as i64 * 3).clamp(0, len as i64) as usize;
     }
 }

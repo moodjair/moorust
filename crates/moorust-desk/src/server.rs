@@ -368,6 +368,8 @@ impl State {
                     self.launch(args);
                 }
             }
+            Some((&"power", ["restart"])) => self.choose(Choice::Restart),
+            Some((&"power", ["off"])) => self.choose(Choice::ShutDown),
             Some((&"notify", [text])) => self.notify(text.chars().take(80).collect()),
             _ => {}
         }
@@ -673,7 +675,7 @@ impl State {
     fn draw(&mut self, c: &mut Canvas) {
         let (w, h) = self.screen;
         // Wallpaper: a quiet vertical gradient.
-        let base = wallpaper();
+        let base = wallpaper(self.session.as_ref().map(|x| x.user.home.as_str()));
         for y in 0..h {
             let t = (y * 255 / h) as u32;
             let lift = |shift: u32, by: u32| (((base >> shift) & 255) + t / by).min(255) << shift;
@@ -807,8 +809,11 @@ fn clock() -> String {
         .unwrap_or_default()
 }
 
-fn wallpaper() -> u32 {
-    let chosen = std::fs::read_to_string(settings::CONFIG).unwrap_or_default();
+/// The user's own choice, else the one for everybody.
+fn wallpaper(home: Option<&str>) -> u32 {
+    // Only an ordinary small file: reading a pipe would stall the whole desktop.
+    let read = |p: String| std::fs::metadata(&p).ok().filter(|m| m.is_file() && m.len() < 4096).and_then(|_| std::fs::read_to_string(p).ok());
+    let chosen = home.and_then(|h| read(format!("{}/.desk.conf", h))).or_else(|| read(settings::CONFIG.into())).unwrap_or_default();
     let name = chosen.lines().find_map(|l| l.strip_prefix("background="));
     settings::BACKGROUNDS.iter().find(|b| Some(b.0) == name).unwrap_or(&settings::BACKGROUNDS[0]).1
 }

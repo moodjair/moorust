@@ -40,6 +40,8 @@ impl EventLoopWaker for Waker {
     }
 }
 
+mod library;
+
 /// What all tabs share: where they draw, and pages that asked for a new tab.
 struct Shared {
     context: Rc<SoftwareRenderingContext>,
@@ -90,7 +92,18 @@ impl WebViewDelegate for Delegate {
     }
     fn notify_load_status_changed(&self, _: WebView, status: servo::LoadStatus) {
         self.seen.loading.set(status != servo::LoadStatus::Complete);
+        if status == servo::LoadStatus::Complete {
+            library::visited(&self.seen.url.borrow(), &self.seen.title.borrow());
+        }
         self.shared.changed.set(true);
+    }
+    /// Archives, installers and the like are downloaded instead of shown.
+    fn request_navigation(&self, _: WebView, request: servo::NavigationRequest) {
+        if library::is_download(&request.url) && library::download(request.url.as_str()) {
+            request.deny();
+        } else {
+            request.allow();
+        }
     }
     /// A link that wants a window of its own gets a tab.
     fn request_create_new(&self, _: WebView, request: CreateNewWebViewRequest) {
@@ -132,8 +145,11 @@ struct Browser {
     looked: Instant,
 }
 
+/// Back, forward, reload, bookmark this page, the bookmarks, the history, save.
+const BUTTONS: [&str; 7] = ["<", ">", "R", "*", "B", "H", "Save"];
+
 fn buttons() -> Vec<Rect> {
-    ui::row(8, TABS + 6, &["<", ">", "R"])
+    ui::row(8, TABS + 6, &BUTTONS)
 }
 
 fn point(x: i32, y: i32) -> WebViewPoint {
@@ -205,6 +221,25 @@ impl Browser {
         }
         let next = if i < self.active { self.active - 1 } else { self.active.min(self.tabs.len() - 1) };
         self.switch(next);
+    }
+
+    fn show_list(&mut self, url: Option<Url>) {
+        if let Some(url) = url {
+            self.typing = false;
+            self.view().load(url);
+            self.servo.spin_event_loop();
+        }
+    }
+
+    fn bookmark(&mut self) {
+        let tab = &self.tabs[self.active];
+        library::toggle_bookmark(&tab.seen.url.borrow(), &tab.seen.title.borrow());
+        self.shared.changed.set(true);
+    }
+
+    fn save(&mut self) {
+        let url = self.tabs[self.active].seen.url.borrow().clone();
+        library::download(&url);
     }
 
     fn new_tab(&mut self) {
@@ -290,10 +325,12 @@ impl App for Browser {
         c.text(self.tabs.len() as i32 * width + 12, 7, "+", ui::TEXT);
         // Back, forward, reload and the address.
         c.fill(0, TABS, c.w, BAR - TABS, ui::BAR);
-        for (r, label) in buttons().into_iter().zip(["<", ">", "R"]) {
-            ui::button(c, r, label, ui::BUTTON);
+        let marked = library::is_bookmarked(&tab.seen.url.borrow());
+        for (r, label) in buttons().into_iter().zip(BUTTONS) {
+            ui::button(c, r, label, if label == "*" && marked { ui::ACCENT } else { ui::BUTTON });
         }
-        let x = buttons()[2].x + buttons()[2].w + 10;
+        let last = buttons()[BUTTONS.len() - 1];
+        let x = last.x + last.w + 10;
         c.fill(x, TABS + 6, c.w - x - 8, 24, if self.typing { 0xffffff } else { ui::FIELD });
         let room = ((c.w - x - 20) / glyph_w()).max(2) as usize;
         let url = tab.seen.url.borrow();
@@ -323,6 +360,11 @@ impl App for Browser {
                 15 => return self.switch((self.active + 1) % self.tabs.len()),
                 38 => return (self.typing, self.bar) = (true, String::new()),
                 19 => return self.view().reload(),
+                // Ctrl+D, B, H, S.
+                32 => return self.bookmark(),
+                48 => return self.show_list(library::bookmarks_page()),
+                35 => return self.show_list(library::history_page()),
+                31 => return self.save(),
                 // Ctrl+C copies the address (or what is typed in the bar).
                 46 if self.typing => return clip::copy(&self.bar),
                 46 if p.mods & 1 != 0 => return clip::copy(&self.tabs[self.active].seen.url.borrow()),
@@ -392,7 +434,11 @@ impl App for Browser {
         match buttons().iter().position(|r| r.has(x, y)) {
             Some(0) => drop(self.view().go_back(1)),
             Some(1) => drop(self.view().go_forward(1)),
-            Some(_) => self.view().reload(),
+            Some(2) => self.view().reload(),
+            Some(3) => self.bookmark(),
+            Some(4) => self.show_list(library::bookmarks_page()),
+            Some(5) => self.show_list(library::history_page()),
+            Some(_) => self.save(),
             None => {
                 if !self.typing {
                     (self.typing, self.bar) = (true, String::new());

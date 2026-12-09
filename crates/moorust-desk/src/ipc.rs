@@ -20,6 +20,11 @@ pub fn open(args: &[&str]) -> Result<(), String> {
     send(&parts)
 }
 
+/// Ask the desktop to restart ("restart") or switch off ("off") the computer.
+pub fn power(how: &str) -> Result<(), String> {
+    send(&["power", how])
+}
+
 /// Show a short message in the corner of the screen.
 pub fn notify(text: &str) {
     let _ = send(&["notify", text]);

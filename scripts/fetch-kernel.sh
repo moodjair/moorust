@@ -26,7 +26,11 @@ WANTED="virtio_pci virtio_net virtio_blk virtio_scsi
     simpledrm bochs virtio_gpu
     af_packet rfkill cfg80211 mac80211 ccm cmac gcm ctr ghash_generic
     rtw89_8852au rtw89_8852bu rtw89_8851bu
-    iwlwifi iwlmvm"
+    iwlwifi iwlmvm
+    snd_hda_intel snd_hda_codec_generic snd_hda_codec_realtek_lib snd_hda_codec_alc262 snd_hda_codec_alc269
+    snd_hda_codec_alc662 snd_hda_codec_alc880 snd_hda_codec_alc882 snd_hda_codec_conexant snd_hda_codec_idt
+    snd_hda_codec_via snd_hda_codec_analog snd_hda_codec_cirrus snd_hda_codec_hdmi snd_hda_codec_atihdmi
+    snd_hda_codec_intelhdmi snd_hda_codec_nvhdmi snd_usb_audio virtio_snd"
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT

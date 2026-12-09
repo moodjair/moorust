@@ -38,6 +38,8 @@ impl Session {
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).map_err(e)?;
         std::fs::set_permissions(SOCKET, std::fs::Permissions::from_mode(0o600)).map_err(e)?;
         let _ = std::fs::create_dir_all(&user.home);
+        // Whoever sits at the machine may use its speakers.
+        give_sound(user.uid, user.gid);
         Ok(Session { user, requests, runtime })
     }
 
@@ -74,6 +76,13 @@ impl Session {
             }
         }
         c
+    }
+}
+
+/// Hand the sound devices to an account (root again at logout).
+pub fn give_sound(uid: u32, gid: u32) {
+    for device in std::fs::read_dir("/dev/snd").into_iter().flatten().flatten() {
+        let _ = chown(device.path(), Some(uid), Some(gid));
     }
 }
 

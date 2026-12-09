@@ -14,7 +14,7 @@ const W: i32 = 660;
 const H: i32 = 480;
 const SIDE: i32 = 130;
 const LEFT: i32 = SIDE + 16;
-const PAGES: [&str; 8] = ["About", "Time", "Screen", "Network", "Users", "Update", "Backup", "Power"];
+const PAGES: [&str; 9] = ["About", "Time", "Screen", "Network", "Sound", "Users", "Update", "Backup", "Power"];
 /// For everybody; each user's own choice is in `~/.desk.conf`.
 pub const CONFIG: &str = "/etc/desk.conf";
 pub const BACKGROUNDS: [(&str, u32); 5] = [("Blue", 0x1d2b3a), ("Green", 0x1c3326), ("Purple", 0x2c2140), ("Red", 0x3a1d22), ("Grey", 0x2a2c30)];
@@ -49,6 +49,7 @@ enum Do {
     Mode(String),
     Scale(u32),
     Keyboard(&'static str),
+    Sound(&'static str),
     Interface(String),
     Dhcp,
     Static,
@@ -102,9 +103,9 @@ fn output(program: &str, args: &[&str]) -> String {
 }
 
 impl Settings {
-    pub fn new() -> Settings {
+    pub fn new(page: Option<&str>) -> Settings {
         let mut s = Settings::default();
-        s.show(0);
+        s.show(PAGES.iter().position(|&p| Some(p) == page).unwrap_or(0));
         s
     }
 
@@ -160,6 +161,7 @@ impl Settings {
                 }
                 Vec::new()
             }
+            "Sound" => vec![format!("Volume: {}", output("/bin/sound", &["volume"]).trim())],
             _ => Vec::new(),
         };
     }
@@ -251,6 +253,14 @@ impl Settings {
                 field(&mut out, 250, "Once more", CHANGE_AGAIN, true);
                 button(&mut out, LEFT + 156, 280, 180, "Change password", Do::ChangePassword, ui::BUTTON);
             }
+            "Sound" => {
+                text(&mut out, 16, self.lines.first().cloned().unwrap_or_default());
+                for (i, (label, what)) in [("Quieter", "-10"), ("Louder", "+10"), ("Mute", "mute"), ("Unmute", "unmute"), ("Test tone", "test")].into_iter().enumerate() {
+                    button(&mut out, LEFT, 44 + i as i32 * 30, 200, label, Do::Sound(what), ui::BUTTON);
+                }
+                text(&mut out, 210, "Web pages have no sound yet.".into());
+                text(&mut out, 228, "WAV files: sound play FILE".into());
+            }
             "Update" => {
                 for (i, l) in self.lines.iter().take(6).enumerate() {
                     text(&mut out, 16 + i as i32 * 18, l.clone());
@@ -329,6 +339,17 @@ impl Settings {
             Do::Keyboard(name) => {
                 crate::keys::set_layout(name);
                 self.message = save_setting("keyboard", name).map_or_else(|e| e, |()| "saved: applies to windows opened from now".into());
+            }
+            Do::Sound(what) => {
+                let r = match what {
+                    "test" => admin::feed("/bin/sound", &["test"], ""),
+                    "mute" | "unmute" => admin::feed("/bin/sound", &[what], ""),
+                    step => admin::feed("/bin/sound", &["volume", step], ""),
+                };
+                if let Some(level) = output("/bin/sound", &["volume"]).split('%').next().and_then(|v| v.trim().parse::<u32>().ok()) {
+                    let _ = save_setting("volume", &level.to_string());
+                }
+                self.report(r, "done");
             }
             Do::Interface(name) => self.interface = name,
             Do::Dhcp => {

@@ -38,7 +38,7 @@ fn run() -> Result<(), String> {
         Some("network") => app::run(&mut network::Network::new()),
         Some("store") => app::run(&mut store::Store::new()),
         Some("view") => app::run(&mut viewer::Viewer::new(args.get(1).map(String::as_str))),
-        Some("settings") => app::run(&mut settings::Settings::new()),
+        Some("settings") => app::run(&mut settings::Settings::new(args.get(1).map(String::as_str))),
         Some("browser") => browser::run(args.get(1).map(String::as_str), args.get(2).map(String::as_str)),
         Some("-h" | "--help") => {
             println!("usage: desk [COMMAND...]   start the desktop, with a terminal window per COMMAND\n       desk files|edit|calc|settings|browser [PATH or URL]  open an application on it\n       desk term [COMMAND]  open a terminal window on a running desktop\nLeave with the menu or Ctrl+Alt+Backspace.");

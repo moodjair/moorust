@@ -63,6 +63,7 @@ const ICONS: [(&str, &[&str], u32); 5] = [
 const QUICK_W: i32 = 34;
 /// Room at the right end of the panel for the network and the clock.
 const LINK_W: i32 = 116;
+const SOUND_W: i32 = 56;
 const ICON_W: i32 = 84;
 const ICON_H: i32 = 76;
 
@@ -299,7 +300,7 @@ impl State {
     }
 
     fn task_width(&self) -> i32 {
-        TASK_W.min((self.screen.0 - self.tasks_left() - LINK_W - 10) / (self.windows.len() as i32).max(1))
+        TASK_W.min((self.screen.0 - self.tasks_left() - LINK_W - SOUND_W - 10) / (self.windows.len() as i32).max(1))
     }
 
     fn tasks_left(&self) -> i32 {
@@ -358,6 +359,11 @@ impl State {
         let name = user.name.clone();
         match Session::open(user) {
             Ok(s) => {
+                // Cards start silent: set the user's volume.
+                let volume = setting(Some(&s.user.home), "volume=").unwrap_or_else(|| "70".into());
+                if let Ok(child) = Command::new("/bin/sound").args(["volume", &volume]).stderr(std::process::Stdio::null()).spawn() {
+                    self.children.push(child);
+                }
                 self.session = Some(s);
                 self.notify(format!("Welcome, {}", name));
             }
@@ -411,6 +417,7 @@ impl State {
             let _ = child.wait();
         }
         self.media.release();
+        crate::session::give_sound(0, 0);
         self.session = None;
         self.screen_locked = false;
         self.notes.clear();
@@ -579,6 +586,10 @@ impl State {
             if x < BUTTON_W {
                 self.menu = true;
             } else {
+                if x >= self.screen.0 - LINK_W - SOUND_W - 6 && x < self.screen.0 - LINK_W - 6 {
+                    self.launch(&["settings", "Sound"]);
+                    return;
+                }
                 if x >= self.screen.0 - LINK_W - 6 && x < self.screen.0 - 50 {
                     self.launch(&["network"]);
                     return;
@@ -714,6 +725,19 @@ impl State {
             if code == 62 && self.mods & 8 != 0 {
                 if let Some(w) = self.windows.iter().find(|w| self.focus.as_ref() == Some(&w.surface)) {
                     w.toplevel.close();
+                }
+                return;
+            }
+            // The volume keys: mute, quieter, louder.
+            if let 113..=115 = code {
+                let args: &[&str] = match code {
+                    113 => &["mute"],
+                    114 => &["volume", "-5"],
+                    _ => &["volume", "+5"],
+                };
+                if let Ok(child) = Command::new("/bin/sound").args(args).spawn() {
+                    self.children.push(child);
+                    self.notify(args.join(" "));
                 }
                 return;
             }
@@ -868,6 +892,7 @@ impl State {
         c.text(w - 10 - self.clock.len() as i32 * glyph_w(), top + 9, &self.clock, 0xe6e6e6);
         let colour = if self.link == "offline" { 0xd08770 } else { 0x9fd38f };
         c.text(w - LINK_W, top + 9, self.link, colour);
+        c.text(w - LINK_W - SOUND_W, top + 9, "Sound", 0xe6e6e6);
         if self.menu {
             let mt = self.menu_top();
             c.fill(0, mt - 1, MENU_W + 1, top - mt + 1, 0x14161a);

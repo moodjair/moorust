@@ -1,0 +1,12 @@
+[package]
+name = "moorust-sound"
+version = "0.1.0"
+edition = "2021"
+description = "Volume and WAV playback straight on the kernel's ALSA interface"
+
+[[bin]]
+name = "sound"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"

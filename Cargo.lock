@@ -1389,6 +1389,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "moorust-sound"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "moorust-sshd"
 version = "0.1.0"
 dependencies = [

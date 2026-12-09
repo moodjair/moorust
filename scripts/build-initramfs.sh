@@ -119,6 +119,7 @@ cp "$BIN_DIR/su" "$ROOTFS_DIR/bin/su"
 chmod 4755 "$ROOTFS_DIR/bin/su"
 ln -sf su "$ROOTFS_DIR/bin/sudo"
 ln -sf su "$ROOTFS_DIR/bin/mypasswd"
+cp "$BIN_DIR/sound" "$ROOTFS_DIR/bin/sound"
 
 # With a signing key on this machine (scripts/make-bundle.sh makes it), the image only
 # accepts updates signed with it.

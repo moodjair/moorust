@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicI32, Ordering};
 
-use crate::image;
+use crate::{image, procs};
 
 const CGROUP: &str = "/sys/fs/cgroup";
 /// chown, dac_override, fowner, fsetid, kill, setgid, setuid, setpcap,
@@ -23,6 +23,7 @@ struct Options {
     env: Vec<(String, String)>,
     volumes: Vec<(String, String)>,
     dir: Option<String>,
+    detach: bool,
     name: String,
     command: Vec<String>,
 }
@@ -71,6 +72,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
                 o.volumes.push((host.into(), inside.into()));
             }
             "--dir" => o.dir = Some(value()?.clone()),
+            "-d" | "--detach" => o.detach = true,
             flag if flag.starts_with('-') => return Err(format!("unknown option {}", flag)),
             name => {
                 o.name = name.into();
@@ -353,11 +355,49 @@ fn init(o: &Options, root: &Path) -> Result<i32, String> {
     }
 }
 
+/// Go to the background: the parent prints and exits, the child keeps the container.
+fn detach(name: &str) -> Result<(), String> {
+    let log = procs::log_file(name)?;
+    let out = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log)
+        .map_err(|e| format!("{}: {}", log.display(), e))?;
+    let null = fs::File::open("/dev/null").map_err(|e| e.to_string())?;
+    fs::create_dir_all("/run/box").map_err(|e| format!("/run/box: {}", e))?;
+    // SAFETY: no other threads exist yet, so fork is safe.
+    match unsafe { libc::fork() } {
+        -1 => Err(format!("fork: {}", io::Error::last_os_error())),
+        0 => {
+            use std::os::fd::AsRawFd;
+            // SAFETY: new session, and standard streams pointed at files we hold open.
+            unsafe {
+                libc::setsid();
+                libc::dup2(null.as_raw_fd(), 0);
+                libc::dup2(out.as_raw_fd(), 1);
+                libc::dup2(out.as_raw_fd(), 2);
+            }
+            let _ = fs::write(procs::pid_file(name), std::process::id().to_string());
+            Ok(())
+        }
+        pid => {
+            println!("box: {} started in the background (pid {}); box logs {} / box stop {}", name, pid, name, name);
+            std::process::exit(0);
+        }
+    }
+}
+
 pub fn run(args: &[String]) -> Result<i32, String> {
     let o = parse(args)?;
     let root = image::rootfs(&o.name)?;
     if !root.is_dir() {
         return Err(format!("no container named '{}' (box import)", o.name));
+    }
+    if o.detach {
+        if procs::running(&o.name).is_some() {
+            return Err(format!("'{}' is already running (box stop {})", o.name, o.name));
+        }
+        detach(&o.name)?;
     }
     let group = cgroup(&o)?;
     let flags = libc::CLONE_NEWNS | libc::CLONE_NEWPID | libc::CLONE_NEWUTS | libc::CLONE_NEWIPC;
@@ -379,6 +419,9 @@ pub fn run(args: &[String]) -> Result<i32, String> {
             }
         }
     });
+    if o.detach {
+        let _ = fs::remove_file(procs::pid_file(&o.name));
+    }
     // Leave the group so that it can be removed.
     let _ = fs::write(Path::new(CGROUP).join("cgroup.procs"), std::process::id().to_string());
     let _ = fs::remove_dir(&group);

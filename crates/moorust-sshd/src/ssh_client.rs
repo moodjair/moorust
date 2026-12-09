@@ -17,16 +17,80 @@ use rustix::termios::{
 };
 use tokio::sync::mpsc;
 
-struct ClientHandler;
+/// Checks the server's key against `~/.ssh/known_hosts`. A new host is asked about on the
+/// terminal (or refused when a program drives us, unless MOORUST_SSH_ACCEPT_NEW is set);
+/// a key that differs from the recorded one is always refused.
+struct ClientHandler {
+    id: String,
+    batch: bool,
+}
+
+fn known_hosts_path() -> String {
+    format!("{}/.ssh/known_hosts", env::var("HOME").unwrap_or_else(|_| "/root".into()))
+}
+
+fn ask_yes_no(prompt: &str) -> bool {
+    let Ok(mut tty) = fs::OpenOptions::new().read(true).write(true).open("/dev/tty") else {
+        return false;
+    };
+    let _ = tty.write_all(prompt.as_bytes());
+    let mut line = String::new();
+    let _ = io::BufReader::new(&tty).read_line(&mut line);
+    matches!(line.trim(), "yes" | "y")
+}
 
 impl russh::client::Handler for ClientHandler {
     type Error = russh::Error;
 
     async fn check_server_key(
         &mut self,
-        _server_public_key: &PublicKeyOrCertificate,
+        server_public_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        Ok(true)
+        let PublicKeyOrCertificate::PublicKey { key, .. } = server_public_key else {
+            eprintln!("ssh: host certificates are not supported");
+            return Ok(false);
+        };
+        let line = key.to_openssh().unwrap_or_default();
+        let mut parts = line.split_whitespace();
+        let (Some(alg), Some(blob)) = (parts.next(), parts.next()) else {
+            return Ok(false);
+        };
+        let path = known_hosts_path();
+        let known = fs::read_to_string(&path).unwrap_or_default();
+        for entry in known.lines() {
+            let mut f = entry.split_whitespace();
+            if f.next() == Some(self.id.as_str()) && f.next() == Some(alg) {
+                if f.next() == Some(blob) {
+                    return Ok(true);
+                }
+                eprintln!(
+                    "@@@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED for {}! @@@\nSomeone may be doing something nasty, or the server was reinstalled. Remove its line from {} if that is expected.",
+                    self.id, path
+                );
+                return Ok(false);
+            }
+        }
+        let fingerprint = key.fingerprint(russh::keys::ssh_key::HashAlg::Sha256);
+        let accept = if env::var_os("MOORUST_SSH_ACCEPT_NEW").is_some() {
+            true
+        } else if self.batch {
+            eprintln!("ssh: host key for {} is not known: {} ({})", self.id, fingerprint, alg);
+            false
+        } else {
+            ask_yes_no(&format!(
+                "The authenticity of host '{}' can't be established.\n{} key fingerprint is {}.\nContinue connecting (yes/no)? ",
+                self.id, alg, fingerprint
+            ))
+        };
+        if accept {
+            if let Some(dir) = Path::new(&path).parent() {
+                let _ = fs::create_dir_all(dir);
+            }
+            if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+                let _ = writeln!(f, "{} {} {}", self.id, alg, blob);
+            }
+        }
+        Ok(accept)
     }
 }
 
@@ -140,7 +204,7 @@ pub fn run_ssh_keygen(args: &[String]) -> i32 {
 }
 
 pub async fn run_ssh_client(args: &[String]) -> i32 {
-    let mut port: u16 = 22;
+    let mut port_opt: Option<u16> = None;
     let mut identity: Option<String> = None;
     let mut login_opt: Option<String> = None;
     let mut password_opt: Option<String> = env::var("SSHPASS").ok();
@@ -160,8 +224,8 @@ pub async fn run_ssh_client(args: &[String]) -> i32 {
                     eprintln!("ssh: -p requires port");
                     return 1;
                 };
-                port = match val.parse() {
-                    Ok(p) => p,
+                port_opt = match val.parse() {
+                    Ok(p) => Some(p),
                     Err(_) => {
                         eprintln!("ssh: invalid port '{}'", val);
                         return 1;
@@ -214,20 +278,31 @@ pub async fn run_ssh_client(args: &[String]) -> i32 {
         return 1;
     };
 
-    let (user, host) = match target.split_once('@') {
-        Some((u, h)) => (u.to_string(), h.to_string()),
-        None => (
-            login_opt.unwrap_or_else(|| "root".to_string()),
-            target,
-        ),
+    let (user_given, nickname) = match target.split_once('@') {
+        Some((u, h)) => (Some(u.to_string()), h.to_string()),
+        None => (login_opt, target),
     };
+    // ~/.ssh/config: nicknames, users, ports and keys (the command line wins).
+    let conf = crate::ssh_config::lookup(&nickname);
+    let user = user_given.or(conf.user.clone()).unwrap_or_else(|| "root".to_string());
+    let host = conf.hostname.clone().unwrap_or(nickname);
+    let port: u16 = port_opt.or(conf.port).unwrap_or(22);
 
     let config = Arc::new(russh::client::Config {
         inactivity_timeout: Some(Duration::from_secs(3600)),
         ..Default::default()
     });
 
-    let mut session = match russh::client::connect(config, (host.as_str(), port), ClientHandler).await {
+    let mut session = match russh::client::connect(
+        config,
+        (host.as_str(), port),
+        ClientHandler {
+            id: if port == 22 { host.clone() } else { format!("[{}]:{}", host, port) },
+            batch: env::var_os("MOORUST_SSH_BATCH").is_some(),
+        },
+    )
+    .await
+    {
         Ok(s) => s,
         Err(e) => {
             eprintln!("ssh: connect to {}:{} failed: {}", host, port, e);
@@ -241,6 +316,7 @@ pub async fn run_ssh_client(args: &[String]) -> i32 {
     if let Some(id) = identity {
         key_candidates.push(id);
     } else {
+        key_candidates.extend(conf.identities.iter().cloned());
         key_candidates.push("/root/.ssh/id_ed25519".to_string());
         key_candidates.push("/etc/ssh/id_ed25519".to_string());
     }

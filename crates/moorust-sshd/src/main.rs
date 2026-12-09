@@ -1,4 +1,5 @@
 mod password;
+mod ssh_config;
 mod ssh_client;
 
 use std::collections::HashMap;

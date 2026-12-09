@@ -885,6 +885,17 @@ impl Mc {
         self.message = format!("Connecting to {}...", r.label());
         self.draw();
         let mut result = r.list(&path);
+        // A server seen for the first time: show its fingerprint and ask.
+        let unknown = result.as_ref().err().map(|e| e.to_string()).filter(|m| m.contains("is not known"));
+        if let Some(message) = unknown {
+            let lines = [message, "Trust this server and continue?".to_string()];
+            if self.choose("New host key", &lines, &["No", "Yes"]) != Some(1) {
+                return;
+            }
+            r.accept_new = true;
+            result = r.list(&path);
+            r.accept_new = false;
+        }
         if result.as_ref().err().is_some_and(|e| e.to_string().contains("password needed")) {
             self.mask = true;
             let pw = self.input_box("Password", &format!("{}'s password:", r.label()), "");

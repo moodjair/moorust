@@ -4,12 +4,17 @@
 //! code: containers run as root, share the host network, and have no seccomp filter.
 
 mod image;
+mod procs;
+mod pull;
 mod run;
 
 const USAGE: &str = "usage:
   box import NAME FILE.tar[.gz] | -      create a container from a root filesystem
+  box pull alpine [NAME]                 download the Alpine base (checked by SHA-256) and import it
   box list | remove NAME
   box run [options] NAME [command [args...]]
+      -d, --detach     run in the background; output goes to box logs NAME
+  box ps | stop NAME | logs NAME         running containers
       --memory SIZE    for example 256M or 2G
       --cpus N         for example 0.5 or 2
       --pids N         maximum number of processes
@@ -18,7 +23,9 @@ const USAGE: &str = "usage:
       --dir DIR        working directory inside
 
 examples:
-  box import alpine alpine-minirootfs.tar.gz       (download the tar.gz once, reuse it)
+  box pull alpine                                   (once; or box import NAME FILE.tar.gz)
+  box run -d --memory 64M alpine /bin/sh -c 'while sleep 5; do date; done'
+  box ps ; box logs alpine ; box stop alpine
   docker export CID | gzip | ssh moorust \"box import nginx -\"
   box run --memory 256M --cpus 0.5 alpine /bin/sh
   box run --volume /root/html:/usr/share/nginx/html nginx nginx -g 'daemon off;'
@@ -33,6 +40,10 @@ fn main() {
         Some("import") => image::import(rest).map(|()| 0),
         None | Some("list") => image::list().map(|()| 0),
         Some("remove") => image::remove(rest).map(|()| 0),
+        Some("pull" | "init") => pull::pull(rest).map(|()| 0),
+        Some("ps") => procs::ps().map(|()| 0),
+        Some("stop") => procs::stop(rest).map(|()| 0),
+        Some("logs") => procs::logs(rest).map(|()| 0),
         Some("run") => run::run(rest),
         Some("help" | "-h" | "--help") => {
             println!("{}", USAGE);

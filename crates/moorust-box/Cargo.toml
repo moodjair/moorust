@@ -12,3 +12,4 @@ path = "src/main.rs"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 libc = "0.2"
 tar = { version = "0.4", default-features = false }
+sha2 = "0.10"

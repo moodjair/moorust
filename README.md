@@ -112,14 +112,15 @@ A service that exits is restarted (`--restart always|on-failure|never`), with a 
 Programs that need a normal distribution run in `box`, from a root filesystem tarball:
 
 ```bash
-# on your own machine, with an Alpine "mini root filesystem" download
+# on the server (needs the data disk and a network): downloads Alpine once, checked by a pinned SHA-256
+box pull alpine web
+# or from another machine, with any root filesystem tarball
 ssh root@server box import web - < alpine-minirootfs-x86_64.tar.gz
-# on the server
 box run web apk add --no-cache nginx
 service add web -- box run --memory 256M --cpus 2 --pids 100 web nginx -g 'daemon off;'
 ```
 
-`--env K=V`, `--volume /data/site:/srv` and `--dir` are also accepted. `box` separates files and processes and limits resources. It is **not a security boundary against hostile code**: containers run as root, share the host network, and have no seccomp filter. It does not pull images from a registry and does not run Docker Compose.
+`--env K=V`, `--volume /data/site:/srv` and `--dir` are also accepted. `box run -d NAME ...` runs in the background (output in `box logs NAME`); `box ps` lists what is running and `box stop NAME` stops it. `box` separates files and processes and limits resources. It is **not a security boundary against hostile code**: containers run as root, share the host network, and have no seccomp filter. `box pull` fetches only the Alpine base, not images from a registry, and `box` does not run Docker Compose.
 
 ---
 
@@ -230,14 +231,16 @@ Only static x86_64 binaries are accepted, and they may not replace a built-in co
 
 `nano` is coloured (UI and syntax for Rust, C-like, Go, JS, shell, Python, YAML, TOML, JSON, Markdown, HTML/XML, SQL, Makefile, Dockerfile, diff, systemd units) and has a read-only view mode (`nano -v`).
 
-Not implemented yet: `.nanorc` and custom syntax rules, mouse support, SSH host-key checking in the `ssh` client (any key is accepted), and the `mc` archive virtual filesystems.
+Not implemented yet: `.nanorc` and custom syntax rules, mouse support, ProxyJump and other advanced options of `~/.ssh/config`, and the `mc` archive virtual filesystems.
 
 ---
 
 ## Networking
 
 Linux-style tools, all provided by `/bin/netctl` (`netctl help` lists everything):
-`ifconfig`, `ip`, `route`, `arp`, `netstat`, `ss`, `hostname`, `ifup`, `ifdown`, `dhclient`, `ping`, `traceroute`, `nslookup`, `wget`, `telnet`, `nc`.
+`ifconfig`, `ip`, `route`, `arp`, `netstat`, `ss`, `hostname`, `ifup`, `ifdown`, `dhclient`, `ping`, `traceroute`, `nslookup`, `wget`, `telnet`, `nc` (connect, `-l` listen, `-u` UDP, `-z` port scan with ranges, `-k`).
+
+The `ssh` client reads `~/.ssh/config` (`Host` patterns, `HostName`, `User`, `Port`, `IdentityFile`; the file `mc` SSH panels use too), and checks server keys against `~/.ssh/known_hosts`: a new host is asked about, a changed key is refused. Programs set `MOORUST_SSH_BATCH=1` (never ask) and `MOORUST_SSH_ACCEPT_NEW=1` (trust new hosts).
 
 ```bash
 netctl set-ip eth1 192.168.50.1/24      # static address, applied now and written to /etc/network.conf

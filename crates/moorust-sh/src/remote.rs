@@ -13,6 +13,8 @@ pub struct Remote {
     pub host: String,
     pub port: u16,
     pub password: Option<String>,
+    /// Trust a host key not seen before (after the user said yes).
+    pub accept_new: bool,
 }
 
 pub struct RemoteEntry {
@@ -33,7 +35,7 @@ pub fn parse(text: &str) -> Option<(Remote, String)> {
     let (user, rest) = match rest.split_once('@') {
         Some((u, r)) if !u.is_empty() && !u.contains('/') => (u.to_string(), r),
         Some(_) => return None,
-        None if scheme => ("root".to_string(), rest),
+        None if scheme => (String::new(), rest), // the user comes from ~/.ssh/config
         None => return None,
     };
     let (hostport, path) = if scheme {
@@ -56,7 +58,7 @@ pub fn parse(text: &str) -> Option<(Remote, String)> {
         return None;
     }
     let path = if path.is_empty() { "/".to_string() } else { path };
-    Some((Remote { user, host: host.to_string(), port, password: None }, path))
+    Some((Remote { user, host: host.to_string(), port, password: None, accept_new: false }, path))
 }
 
 pub fn quote(s: &str) -> String {
@@ -166,17 +168,29 @@ pub fn parse_ls_line(line: &str, now: i64) -> Option<RemoteEntry> {
 
 impl Remote {
     pub fn label(&self) -> String {
+        let who = if self.user.is_empty() { String::new() } else { format!("{}@", self.user) };
         if self.port == 22 {
-            format!("{}@{}", self.user, self.host)
+            format!("{}{}", who, self.host)
         } else {
-            format!("{}@{}:{}", self.user, self.host, self.port)
+            format!("{}{}:{}", who, self.host, self.port)
         }
     }
 
     /// The `ssh` command, set up never to ask anything on the terminal.
     fn base(&self, batch: bool) -> Command {
         let mut cmd = Command::new("ssh");
-        cmd.arg("-p").arg(self.port.to_string()).arg(format!("{}@{}", self.user, self.host));
+        // The port is left out when it is the usual one, so a nickname in ~/.ssh/config can set it.
+        if self.port != 22 {
+            cmd.arg("-p").arg(self.port.to_string());
+        }
+        if self.user.is_empty() {
+            cmd.arg(&self.host);
+        } else {
+            cmd.arg(format!("{}@{}", self.user, self.host));
+        }
+        if self.accept_new {
+            cmd.env("MOORUST_SSH_ACCEPT_NEW", "1");
+        }
         if batch {
             cmd.env("MOORUST_SSH_BATCH", "1");
         }
@@ -205,6 +219,10 @@ impl Remote {
             return Ok(());
         }
         let text = String::from_utf8_lossy(err);
+        // Host key problems are the line that matters, not the "connect failed" after them.
+        if let Some(l) = text.lines().find(|l| l.contains("is not known") || l.contains("HAS CHANGED")) {
+            return Err(io::Error::other(l.trim().to_string()));
+        }
         let line = text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("command failed");
         Err(io::Error::other(line.trim().to_string()))
     }
@@ -258,8 +276,9 @@ mod tests {
     fn urls() {
         let (r, p) = parse("sftp://admin@10.0.0.5:2222/var/log").unwrap();
         assert_eq!((r.user.as_str(), r.host.as_str(), r.port, p.as_str()), ("admin", "10.0.0.5", 2222, "/var/log"));
-        let (r, p) = parse("ssh://host.example").unwrap();
-        assert_eq!((r.user.as_str(), r.port, p.as_str()), ("root", 22, "/"));
+        let (r, p) = parse("ssh://nickname").unwrap();
+        assert_eq!((r.user.as_str(), r.host.as_str(), r.port, p.as_str()), ("", "nickname", 22, "/"));
+        assert_eq!(r.label(), "nickname");
         let (r, p) = parse("bob@srv:/etc").unwrap();
         assert_eq!((r.host.as_str(), p.as_str()), ("srv", "/etc"));
         let (r, p) = parse("bob@srv:2200").unwrap();

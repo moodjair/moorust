@@ -309,7 +309,7 @@ def router():
         out = gateway.run('router status')
         check('status lists the lease', 'state: running' in out and '52:54:00:bb:00:02' in out, out)
 
-        out = client.run('ssh -w sandi-dari-lan root@192.168.10.1 echo dari-lan', 60)
+        out = client.run('MOORUST_SSH_ACCEPT_NEW=1 ssh -w sandi-dari-lan root@192.168.10.1 echo dari-lan', 60)
         check('SSH from the LAN side is allowed', 'dari-lan' in out.split('\n'), out)
         ping = 'ping -c 2 -i 0.2 -W 1 10.0.2.2'
         out = client.run(ping)
@@ -490,6 +490,34 @@ def box():
         out = vm.run('service stop kotak; sleep 2; ls /sys/fs/cgroup/box | grep -c kecil-;'
                      ' ps | grep -c "[s]leep 600"', 30)
         check('stopping the service stops the container', out.split()[-2:] == ['0', '0'], out)
+        out = vm.run('box run -d --memory 64M kecil /bin/sh -c "echo mulai; sleep 600"; sleep 2; box ps; box logs kecil')
+        check('background container is listed and logs its output',
+              'kecil' in out and 'sleep 600' in out and 'mulai' in out and 'background' in out, out)
+        out = vm.run('box run -d kecil /bin/true 2>&1')
+        check('a second copy is refused', 'already running' in out, out)
+        out = vm.run('box stop kecil; box ps; ps | grep -c "[s]leep 600"; ls /sys/fs/cgroup/box | grep -c kecil-', 30)
+        check('box stop ends it and cleans up', 'stopped' in out and out.split()[-2:] == ['0', '0'] and 'sleep 600' not in out.split('stopped')[1], out)
+        out = vm.run('box help; echo rc=$?')
+        check('box help shows examples and succeeds', 'examples:' in out and 'box pull alpine' in out and 'rc=0' in out, out)
+        out = vm.run('http help; nslookup --help; echo rc=$?')
+        check('help works on every network tool', out.count('usage:') == 2 and 'rc=0' in out, out)
+        out = vm.run('(nc -l 19100 > /tmp/n.out &); sleep 1; echo hello-tcp | nc 127.0.0.1 19100; sleep 1; cat /tmp/n.out')
+        check('nc listens and connects (TCP)', 'hello-tcp' in out, out)
+        out = vm.run('(nc -ul 19101 > /tmp/u.out &); sleep 1; echo hello-udp | nc -u 127.0.0.1 19101; sleep 2; cat /tmp/u.out')
+        check('nc listens and connects (UDP)', 'hello-udp' in out, out)
+        out = vm.run('(nc -l 19102 >/dev/null &); sleep 1; nc -z 127.0.0.1 19100-19103; echo rc=$?')
+        check('nc scans a port range', 'port [tcp] succeeded' in out and out.count('succeeded') == 1 and 'rc=0' in out, out)
+        vm.run('mkdir -p /root/.ssh; ssh-keygen /root/.ssh/id_ed25519 > /dev/null;'
+               ' cat /root/.ssh/id_ed25519.pub >> /etc/ssh/authorized_keys;'
+               ' printf "Host nick\\n  HostName 127.0.0.1\\n  User root\\n" > /root/.ssh/config')
+        out = vm.run('MOORUST_SSH_BATCH=1 ssh nick echo x 2>&1; echo rc=$?')
+        check('an unknown host key is refused when nobody can be asked', 'is not known' in out and 'rc=255' in out, out)
+        out = vm.run('MOORUST_SSH_ACCEPT_NEW=1 ssh nick echo ok-config 2>&1')
+        check('a nickname from ~/.ssh/config sets host, user and key', 'ok-config' in out, out)
+        out = vm.run('MOORUST_SSH_BATCH=1 ssh nick echo again 2>&1')
+        check('the accepted host key is remembered', 'again' in out and 'not known' not in out, out)
+        out = vm.run("sed -i 's/ AAAA/ AAAB/' /root/.ssh/known_hosts; MOORUST_SSH_BATCH=1 ssh nick echo x 2>&1; echo rc=$?")
+        check('a changed host key is refused', 'HAS CHANGED' in out and 'rc=255' in out, out)
         out = vm.run('box list; box remove kecil; box list')
         check('list and remove', out.split() == ['kecil'], out)
         check('no kernel errors', 'Call Trace' not in vm.log and 'Kernel panic' not in vm.log, vm.log)

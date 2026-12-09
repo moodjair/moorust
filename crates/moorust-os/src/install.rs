@@ -15,7 +15,7 @@ use crate::slots::{self, Payload};
 const PARTS: &str = "/usr/lib/moorust";
 const ESP_MIB: u64 = 512;
 
-fn part_file(name: &str) -> Result<Vec<u8>, String> {
+pub fn part_file(name: &str) -> Result<Vec<u8>, String> {
     let path = format!("{}/{}", PARTS, name);
     fs::read(&path).map_err(|_| {
         format!("{} is missing: this image was built without installer support", path)
@@ -34,7 +34,7 @@ fn patch_bios(boot: &mut [u8], core: &mut [u8], core_lba: u64) -> Result<(), Str
     Ok(())
 }
 
-fn check_unused(device: &str) -> Result<(), String> {
+pub fn check_unused(device: &str) -> Result<(), String> {
     let name = device.strip_prefix("/dev/").unwrap_or(device);
     if !Path::new("/sys/block").join(name).is_dir() {
         return Err(format!("{} is not a whole disk", device));
@@ -59,7 +59,7 @@ fn check_unused(device: &str) -> Result<(), String> {
 }
 
 /// Grow the freshly written ext4 filesystem to fill its partition.
-fn grow(mounted: &str, partition: &str) -> Result<(), String> {
+pub fn grow(mounted: &str, partition: &str) -> Result<(), String> {
     const EXT4_IOC_RESIZE_FS: u64 = 0x4008_6610;
     let size = disk::size_in_bytes(&fs::File::open(partition).map_err(|e| e.to_string())?)?;
     let blocks = size / 4096;
@@ -86,7 +86,7 @@ fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 /// Keys, network settings and services must not depend on what a later update bakes in.
-fn keep_settings(data: &str) -> Result<(), String> {
+pub fn keep_settings(data: &str, enable_firewall: bool) -> Result<(), String> {
     for path in [
         "etc/ssh",
         "etc/network.conf",
@@ -107,7 +107,7 @@ fn keep_settings(data: &str) -> Result<(), String> {
     }
     // An installed server starts with its firewall on.
     let firewall = Path::new(data).join("overlay/etc/firewall.conf");
-    if !firewall.exists() {
+    if enable_firewall && !firewall.exists() {
         fs::create_dir_all(firewall.parent().expect("has a parent")).map_err(|e| e.to_string())?;
         fs::write(&firewall, "# MooRust firewall (see: firewall)\nallow 22/tcp\n")
             .map_err(|e| e.to_string())?;
@@ -124,6 +124,12 @@ fn confirmed(device: &str, size: u64) -> Result<bool, String> {
         size as f64 / 1e9,
         model.trim()
     );
+    typed_name(device)
+}
+
+/// Ask for the short disk name, so that nothing happens by accident.
+pub fn typed_name(device: &str) -> Result<bool, String> {
+    let name = device.strip_prefix("/dev/").unwrap_or(device);
     print!("Type {} to continue: ", name);
     io::stdout().flush().map_err(|e| e.to_string())?;
     let mut line = String::new();
@@ -218,7 +224,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     let mounted = Mounted::new(&data, "/run/moorust/data", "ext4", 0)?;
     grow(&mounted.0, &data)?;
-    keep_settings(&mounted.0)?;
+    keep_settings(&mounted.0, true)?;
     drop(mounted);
 
     println!("[install] done. Remove the installation media, then: reboot");

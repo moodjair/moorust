@@ -692,7 +692,74 @@ def install():
         vm.kill()
 
 
-GROUPS = {'firewall': firewall, 'install': install, 'box': box, 'server': server, 'basic': basic, 'storage': storage, 'router': router, 'iso': iso}
+def usb():
+    """A live USB stick that gets a data partition, and keeps it across a new ISO."""
+    iso_image = ROOT + '/build/moorust-virt.iso'
+    if not os.path.exists(iso_image):
+        check('ISO present', False, 'run scripts/make-iso.sh')
+        return
+    image = WORK + '/stick.img'
+
+    def flash():
+        """Like `dd`: only the first part of the stick is overwritten."""
+        with open(iso_image, 'rb') as source, open(image, 'r+b') as stick:
+            shutil.copyfileobj(source, stick)
+
+    with open(image, 'wb') as f:
+        f.truncate(4 << 30)
+    flash()
+    hardware = ['-device', 'qemu-xhci', '-drive', 'if=none,id=stick,format=raw,file=' + image,
+                '-device', 'usb-storage,drive=stick,bootindex=0']
+
+    def session(label, body, firmware=()):
+        vm = VM(boot=list(firmware) + hardware)
+        try:
+            if check(label + ': boots', serial_entry(vm), vm.term.screen()):
+                body(vm)
+                check(label + ': poweroff', vm.poweroff())
+        finally:
+            vm.kill()
+
+    def create(vm):
+        check('live system has no data disk yet', 'Storage: RAM only' in vm.log, vm.log)
+        out = vm.send('moorust usb-data\r', 30, r'to continue: ')
+        check('asks first', 'data partition' in out, out)
+        out = vm.send('tidak\r', 20)
+        check('anything else cancels', 'nothing was changed' in out, out)
+        vm.run('echo rahasia > /root/sebelum')
+        vm.run("mkdir -p /etc/services; echo 'command true' > /etc/services/x.conf")
+        out = vm.run('moorust usb-data --yes', 120)
+        check('creates the data partition', 'is ready' in out, out)
+
+    def use(vm):
+        out = vm.run('df -k /data | tail -n 1; ls /etc/services; firewall status')
+        check('data partition is mounted and fills the stick',
+              int(out.split()[2]) > 3_000_000, out)
+        check('settings were carried over, firewall unchanged',
+              'x.conf' in out and 'firewall: off' in out, out)
+        vm.run('echo tersimpan > /data/catatan')
+        out = vm.run('moorust usb-data --yes')
+        check('refuses to do it twice', 'already exists' in out or 'in use' in out, out)
+
+    def reattach(vm):
+        check('a new ISO hides the old partition', 'Storage: RAM only' in vm.log, vm.log)
+        out = vm.run('moorust usb-data --yes', 120)
+        check('finds the old data again', 'Existing MooRust data' in out and 'is ready' in out, out)
+
+    def kept(vm):
+        out = vm.run('cat /data/catatan')
+        check('data survived the new ISO', out == 'tersimpan', out)
+
+    session('new stick', create)
+    session('second boot', use)
+    if os.path.exists(OVMF):
+        session('UEFI', kept, ['-drive', 'if=pflash,format=raw,readonly=on,file=' + OVMF])
+    flash()
+    session('after writing the ISO again', reattach)
+    session('next boot', kept)
+
+
+GROUPS = {'usb': usb, 'firewall': firewall, 'install': install, 'box': box, 'server': server, 'basic': basic, 'storage': storage, 'router': router, 'iso': iso}
 
 if __name__ == '__main__':
     try:

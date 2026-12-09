@@ -289,7 +289,9 @@ fn wait_for_daemon() -> Result<(), String> {
         thread::sleep(Duration::from_millis(100));
         match fs::read_to_string(STATUS).as_deref() {
             Ok("running\n") => return Ok(()),
-            Ok(error) => return Err(error.trim().to_string()),
+            // Empty means the daemon is in the middle of writing it.
+            Ok(error) if !error.trim().is_empty() => return Err(error.trim().to_string()),
+            Ok(_) => {}
             Err(_) => {}
         }
     }

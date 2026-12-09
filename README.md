@@ -106,6 +106,19 @@ Limits: a system that freezes completely before `/init` runs still needs a power
 
 ---
 
+## Live USB with persistent data
+
+Write the ISO to a USB stick as a disk image (`dd`, balenaEtcher, or Rufus in **DD Image mode**), boot from it, then:
+
+```bash
+moorust usb-data      # asks you to type the disk name
+reboot
+```
+
+The free space becomes the data partition (`/data`, `/etc`, `/root`, `/var/log`); settings made before this are kept. The system itself still runs from RAM. To upgrade, write the new ISO to the same stick and run `moorust usb-data` again: the old data is found and reattached without formatting. Keep a backup anyway. Live mode has no firewall until `firewall on` and no console password until `passwd`.
+
+---
+
 ## Firewall
 
 On an installed server the firewall is on. Elsewhere, turn it on with `firewall on`; SSH stays open.

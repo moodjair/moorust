@@ -123,6 +123,101 @@ pub fn write(disk: &mut fs::File, total: u64, parts: &[Part], boot_code: &[u8]) 
     put(backup, &header(backup, 1, backup_table, total, &disk_guid, crc))
 }
 
+fn u32_at(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
+}
+
+fn u64_at(b: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
+}
+
+/// Add a Linux partition from `start` to the end of the disk, leaving the existing ones
+/// alone. The table's backup moves to the real end of the disk. Returns its number.
+pub fn append<D: Read + Write + Seek>(disk: &mut D, total: u64, start: u64) -> Result<u32, String> {
+    let io = |e: std::io::Error| format!("partition table: {}", e);
+    let read = |disk: &mut D, sector: u64, length: usize| -> Result<Vec<u8>, String> {
+        let mut b = vec![0; length];
+        disk.seek(SeekFrom::Start(sector * SECTOR)).map_err(io)?;
+        disk.read_exact(&mut b).map_err(io)?;
+        Ok(b)
+    };
+    let mut mbr = read(disk, 0, 512)?;
+    let mut head = read(disk, 1, 512)?;
+    let header_size = u32_at(&head, 12) as usize;
+    if &head[..8] != b"EFI PART" || !(92..=512).contains(&header_size) {
+        return Err("no GPT partition table on this disk".into());
+    }
+    let mut check = head[..header_size].to_vec();
+    check[16..20].fill(0);
+    let (count, width) = (u32_at(&head, 80) as usize, u32_at(&head, 84) as usize);
+    if crc32fast::hash(&check) != u32_at(&head, 16) || count > 1024 || width != ENTRY {
+        return Err("the partition table is damaged or unusual".into());
+    }
+    let table_at = u64_at(&head, 72);
+    let sectors = (count * width).div_ceil(SECTOR as usize) as u64;
+    let mut table = read(disk, table_at, (sectors * SECTOR) as usize)?;
+    if crc32fast::hash(&table[..count * width]) != u32_at(&head, 88) {
+        return Err("the partition table is damaged".into());
+    }
+
+    let last_usable = total.saturating_sub(sectors + 2);
+    let last = ((last_usable + 1) / 8 * 8).saturating_sub(1);
+    if last < start + 128 * 1024 * 1024 / SECTOR {
+        return Err("the disk is too small for a data partition".into());
+    }
+    let mut free = None;
+    for (i, e) in table[..count * width].chunks(width).enumerate() {
+        if e[..16] == [0; 16] {
+            free = free.or(Some(i));
+        } else if u64_at(e, 40) >= start {
+            return Err(format!("partition {} already uses that space", i + 1));
+        }
+    }
+    let index = free.ok_or("the partition table is full")?;
+    let e = &mut table[index * width..(index + 1) * width];
+    e.fill(0);
+    e[..16].copy_from_slice(&guid(LINUX));
+    e[16..32].copy_from_slice(&random_guid()?);
+    e[32..40].copy_from_slice(&start.to_le_bytes());
+    e[40..48].copy_from_slice(&last.to_le_bytes());
+    for (j, unit) in "moorust-data".encode_utf16().enumerate() {
+        e[56 + 2 * j..58 + 2 * j].copy_from_slice(&unit.to_le_bytes());
+    }
+
+    let backup = total - 1;
+    let entries_crc = crc32fast::hash(&table[..count * width]);
+    head[48..56].copy_from_slice(&last_usable.to_le_bytes());
+    head[88..92].copy_from_slice(&entries_crc.to_le_bytes());
+    let seal = |h: &[u8], own: u64, other: u64, table: u64| {
+        let mut h = h.to_vec();
+        h[24..32].copy_from_slice(&own.to_le_bytes());
+        h[32..40].copy_from_slice(&other.to_le_bytes());
+        h[72..80].copy_from_slice(&table.to_le_bytes());
+        h[16..20].fill(0);
+        let crc = crc32fast::hash(&h[..header_size]);
+        h[16..20].copy_from_slice(&crc.to_le_bytes());
+        h
+    };
+    // The protective entry covers the whole disk; the boot code stays as it is.
+    for e in mbr[446..510].chunks_mut(16) {
+        if e[4] == 0xee {
+            e[12..16].copy_from_slice(&((total - 1).min(u32::MAX as u64) as u32).to_le_bytes());
+        }
+    }
+    let mut put = |sector: u64, data: &[u8]| {
+        disk.seek(SeekFrom::Start(sector * SECTOR))
+            .and_then(|_| disk.write_all(data))
+            .map_err(io)
+    };
+    let backup_table = backup - sectors;
+    put(backup_table, &table)?;
+    put(backup, &seal(&head, backup, 1, backup_table))?;
+    put(table_at, &table)?;
+    put(1, &seal(&head, 1, backup, table_at))?;
+    put(0, &mbr)?;
+    Ok(index as u32 + 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,5 +231,33 @@ mod tests {
         assert!(p[2].last < total - TABLE_SECTORS - 1);
         assert_eq!((p[2].last + 1) % 8, 0);
         assert!(layout(200_000, 512).is_err());
+    }
+
+    #[test]
+    fn append_keeps_existing_partitions() {
+        // A small "ISO" table, then the same bytes on a four times larger "stick".
+        let path = std::env::temp_dir().join(format!("gpt-test-{}", std::process::id()));
+        let mut f = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        let (small, big) = (200_000u64, 1_000_000u64);
+        f.set_len(small * SECTOR).unwrap();
+        let first = [Part { kind: ESP, first: 64, last: 80_000, name: "iso" }];
+        write(&mut f, small, &first, b"BOOTCODE").unwrap();
+        f.set_len(big * SECTOR).unwrap();
+        assert_eq!(append(&mut f, big, 524_288).unwrap(), 2);
+        // Valid again, and a second partition cannot be placed over the first one.
+        assert!(append(&mut f, big, 524_288).unwrap_err().contains("already uses"));
+        let bytes = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_eq!(&bytes[..8], b"BOOTCODE");
+        assert_eq!(u64_at(&bytes, 512 + 32), big - 1);
+        assert_eq!(u64_at(&bytes, 1024 + 32), 64);
+        assert_eq!(u64_at(&bytes, 1024 + ENTRY + 32), 524_288);
+        assert_eq!(&bytes[(big as usize - 1) * 512..][..8], b"EFI PART");
     }
 }

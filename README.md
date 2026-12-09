@@ -362,6 +362,18 @@ Compositor Wayland sendiri (`crates/moorust-desk`, Rust, tanpa libwayland/xkbcom
 - **Software** (`desk store`): pasang/hapus paket `moorust pkg`.
 - **Settings**: About, zona waktu, latar belakang (per user), jaringan (DHCP/IP tetap, DNS, WiFi), user (tambah, hapus, ganti kata sandi), restart/mati. Perubahan sistem oleh non-root meminta kata sandi administrator.
 - Keluar sesi: menu "Log out"; darurat Ctrl+Alt+Backspace.
+- **Kunci layar**: Super+L, menu "Lock screen", atau otomatis (Settings → Screen: tidak pernah/5/10/30 menit). Hanya kata sandi pemilik sesi yang membukanya; akun tanpa kata sandi tidak bisa dikunci.
+- **Screenshot**: PrintScreen (seluruh layar), Shift+PrintScreen (pilih area); tersimpan di `~/Pictures`.
+- **Task manager** (`desk tasks`): CPU, memori, disk, daftar proses; End / Force quit (proses milik akun lain meminta kata sandi administrator).
+- **Flashdisk**: otomatis dipasang di `/media/NAMA` (FAT, exFAT, NTFS, ext4; tanpa izin eksekusi), muncul di File explorer, dilepas lewat tanda eject.
+- **Jaringan**: indikator di panel (LAN/WiFi/offline); klik untuk jendela Network (`desk network`: pindai, sambung, lupakan; WPA2/WPA3/PEAP).
+- **Suara**: "Sound" di panel, tombol volume keyboard, Settings → Sound. Di konsol: `sound volume [N|+N|-N]`, `sound mute|unmute`, `sound play FILE.wav`. **Halaman web belum bersuara.**
+- **Layar** (Settings → Screen): resolusi, skala 200% (layar lebar), layout keyboard US/Dvorak/Colemak.
+
+## Backup dan update
+- `moorust backup FILE.tar.gz` / `moorust restore FILE.tar.gz` (atau Settings → Backup): akun, pengaturan, kunci, `/root`, `/data/home`, profil browser. Berkasnya memuat hash kata sandi dan kunci; simpan baik-baik.
+- `KERNEL_FLAVOR=lts EDITION=gui ./scripts/make-bundle.sh` membuat `build/moorust-VERSI.bundle` bertanda tangan ed25519. Kunci privat dibuat sekali di `~/.config/moorust/update.key` (**cadangkan**). Image yang dibangun sesudah kunci itu ada hanya menerima bundel bertanda tangan: `moorust update BERKAS|URL [--reboot]` (atau Settings → Update); `--unsigned` untuk melewatinya dengan sengaja.
+
 
 ## Browser (Servo)
 Menu "Web browser" (atau `desk browser [URL]`). Dipasang terpisah: `sudo desk browser install URL|BERKAS` (bundel dari `scripts/build-browser.sh`). Tab (Ctrl+T, Ctrl+W, Ctrl+Tab), `<` `>` `R`, address bar (Ctrl+L), kata biasa dicari di DuckDuckGo.

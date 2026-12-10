@@ -384,7 +384,7 @@ pub(super) fn blit(c: &mut Canvas, x: i32, y: i32, px: &[u32], w: i32, h: i32, a
 }
 
 /// Our own drawing of the named cursors; false for the ones that are just the arrow.
-fn draw_shape(c: &mut Canvas, x: i32, y: i32, shape: wp_cursor_shape_device_v1::Shape) -> bool {
+pub(super) fn draw_shape(c: &mut Canvas, x: i32, y: i32, shape: wp_cursor_shape_device_v1::Shape) -> bool {
     use wp_cursor_shape_device_v1::Shape as S;
     let (b, w) = (0x000000, 0xffffff);
     let line = |c: &mut Canvas, x0: i32, y0: i32, x1: i32, y1: i32| {
@@ -577,14 +577,18 @@ impl State {
     }
 
     /// A client-side title bar asked to move or resize its window.
-    pub(super) fn client_move(&mut self, toplevel: &xdg_toplevel::XdgToplevel, resize: bool) {
+    /// `resize`: by which edges (xdg_toplevel's bits), or none for a move.
+    pub(super) fn client_move(&mut self, toplevel: &xdg_toplevel::XdgToplevel, resize: Option<u8>) {
         let Some(i) = self.windows.iter().position(|w| &w.toplevel == toplevel) else { return };
         let (x, y) = self.pointer;
         let s = self.windows[i].surface.clone();
         self.held = false;
-        if resize {
+        if let Some(edges) = resize {
             let (w, h) = Self::visible_size(&s);
-            self.resize = Some((s, w, h));
+            let w0 = &self.windows[i];
+            // No edge given: the bottom right corner, as before.
+            let edges = if edges == 0 { super::touch::RIGHT | super::touch::BOTTOM } else { edges };
+            self.resize = Some(super::Resize { surface: s, edges, from: (x, y), start: (w0.x, w0.y, w, h), asked: (w, h) });
         } else {
             let w = &self.windows[i];
             self.drag = Some((s, x - w.x, y - w.y));

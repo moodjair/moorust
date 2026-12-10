@@ -974,7 +974,28 @@ fn head(args: &[String]) -> Res {
 }
 
 fn tail(args: &[String]) -> Res {
-    let o = Opts::parse(&count_flags(args), "fqv", "nc")?;
+    // Long spellings scripts use: --follow[=name|descriptor], --retry, --lines=N, --bytes=N.
+    let mut retry = false;
+    let mut args: Vec<String> = count_flags(args)
+        .into_iter()
+        .filter_map(|a| match a.as_str() {
+            "--follow" | "--follow=descriptor" => Some("-f".into()),
+            "--follow=name" => Some("-F".into()),
+            "--retry" => {
+                retry = true;
+                None
+            }
+            _ => Some(a),
+        })
+        .collect();
+    for a in args.iter_mut() {
+        if let Some(v) = a.strip_prefix("--lines=") {
+            *a = format!("-n{}", v);
+        } else if let Some(v) = a.strip_prefix("--bytes=") {
+            *a = format!("-c{}", v);
+        }
+    }
+    let o = Opts::parse(&args, "fFqv", "ncs")?;
     let raw = o.value('n').unwrap_or("10");
     let from_start = raw.starts_with('+');
     let n: usize = raw
@@ -1022,25 +1043,89 @@ fn tail(args: &[String]) -> Res {
         }
         out.flush()
     });
-    if o.has('f') {
-        if let [path] = o.args.as_slice() {
-            let mut f = fs::File::open(path).map_err(|e| e.to_string())?;
-            let mut pos = f.seek(io::SeekFrom::End(0)).map_err(|e| e.to_string())?;
-            loop {
-                std::thread::sleep(std::time::Duration::from_millis(500));
-                let len = f.metadata().map_err(|e| e.to_string())?.len();
-                if len < pos {
-                    eprintln!("tail: {}: file truncated", path);
-                    pos = 0;
-                }
-                f.seek(io::SeekFrom::Start(pos)).map_err(|e| e.to_string())?;
-                pos += io::copy(&mut f, &mut out).map_err(|e| e.to_string())?;
-                out.flush().map_err(|e| e.to_string())?;
-            }
+    if o.has('f') || o.has('F') {
+        let interval = o.value('s').and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.5).max(0.05);
+        let by_name = o.has('F');
+        let paths: Vec<String> = if o.args.is_empty() { vec!["-".into()] } else { o.args.clone() };
+        if paths.iter().any(|p| p == "-") {
+            // Following a pipe is just reading it to the end.
+            return Ok(rc);
         }
-        return Err("-f needs exactly one file".into());
+        return follow(&paths, by_name, retry || by_name, interval, many && !o.has('q'), &mut out)
+            .map(|_| rc)
+            .map_err(|e| e.to_string());
     }
     Ok(rc)
+}
+
+
+/// One file followed by `tail -f/-F`.
+struct Followed {
+    path: String,
+    file: Option<fs::File>,
+    pos: u64,
+    ino: u64,
+}
+
+/// `tail -f` / `tail -F`: print data appended to the files. With `by_name` (-F) a file
+/// that is deleted, replaced (log rotation) or created later is reopened by name.
+fn follow(paths: &[String], by_name: bool, retry: bool, interval: f64, headers: bool, out: &mut dyn Write) -> io::Result<()> {
+    let open = |p: &str| -> Option<(fs::File, u64, u64)> {
+        let f = fs::File::open(p).ok()?;
+        let m = f.metadata().ok()?;
+        Some((f, m.ino(), m.len()))
+    };
+    let mut files: Vec<Followed> = paths
+        .iter()
+        .map(|p| match open(p) {
+            Some((f, ino, len)) => Followed { path: p.clone(), file: Some(f), pos: len, ino },
+            None => Followed { path: p.clone(), file: None, pos: 0, ino: 0 },
+        })
+        .collect();
+    if !retry && files.iter().all(|f| f.file.is_none()) {
+        return Err(io::Error::other("no files remaining"));
+    }
+    let mut last_shown: Option<usize> = if files.len() == 1 { Some(0) } else { None };
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs_f64(interval));
+        for (i, f) in files.iter_mut().enumerate() {
+            if by_name {
+                // Has the name moved on to a different file (or reappeared)?
+                match fs::metadata(&f.path) {
+                    Ok(m) if f.file.is_none() || m.ino() != f.ino => {
+                        if let Some((nf, ino, _)) = open(&f.path) {
+                            let msg = if f.file.is_some() { "has been replaced; following new file" } else { "has appeared; following new file" };
+                            eprintln!("tail: '{}' {}", f.path, msg);
+                            f.file = Some(nf);
+                            f.ino = ino;
+                            f.pos = 0;
+                        }
+                    }
+                    Err(_) if f.file.is_some() => {
+                        eprintln!("tail: '{}' has become inaccessible: No such file or directory", f.path);
+                        f.file = None;
+                    }
+                    _ => {}
+                }
+            }
+            let Some(file) = f.file.as_mut() else { continue };
+            let len = file.metadata()?.len();
+            if len < f.pos {
+                eprintln!("tail: {}: file truncated", f.path);
+                f.pos = 0;
+            }
+            if len == f.pos {
+                continue;
+            }
+            if headers && last_shown != Some(i) {
+                writeln!(out, "\n==> {} <==", f.path)?;
+                last_shown = Some(i);
+            }
+            file.seek(io::SeekFrom::Start(f.pos))?;
+            f.pos += io::copy(&mut (&mut *file).take(len - f.pos), out)?;
+            out.flush()?;
+        }
+    }
 }
 
 fn wc(args: &[String]) -> Res {

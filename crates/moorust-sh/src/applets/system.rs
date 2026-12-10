@@ -794,8 +794,17 @@ fn df(args: &[String]) -> Res {
     Ok(0)
 }
 
+/// Turn one /dev/kmsg record ("prio,seq,usec,flags;message") into a dmesg line.
+fn kmsg_line(rec: &[u8]) -> Option<String> {
+    let rec = String::from_utf8_lossy(rec);
+    let (hdr, msg) = rec.lines().next()?.split_once(';')?;
+    let usec: u64 = hdr.split(',').nth(2).and_then(|t| t.parse().ok()).unwrap_or(0);
+    Some(format!("[{:>5}.{:06}] {}", usec / 1_000_000, usec % 1_000_000, msg))
+}
+
 fn dmesg(args: &[String]) -> Res {
-    let o = Opts::parse(args, "", "n")?;
+    let args: Vec<String> = args.iter().map(|a| if a == "--follow" { "-w".into() } else { a.clone() }).collect();
+    let o = Opts::parse(&args, "w", "n")?;
     let tail: Option<usize> = o.value('n').and_then(|v| v.parse().ok());
     let fd = open("/dev/kmsg", OFlags::RDONLY | OFlags::NONBLOCK, Mode::empty())
         .map_err(|e| format!("/dev/kmsg: {}", e))?;
@@ -805,22 +814,7 @@ fn dmesg(args: &[String]) -> Res {
     loop {
         match file.read(&mut buf) {
             Ok(0) => break,
-            Ok(n) => {
-                let rec = String::from_utf8_lossy(&buf[..n]);
-                if let Some((hdr, msg)) = rec.lines().next().and_then(|l| l.split_once(';')) {
-                    let usec: u64 = hdr
-                        .split(',')
-                        .nth(2)
-                        .and_then(|t| t.parse().ok())
-                        .unwrap_or(0);
-                    records.push(format!(
-                        "[{:>5}.{:06}] {}",
-                        usec / 1_000_000,
-                        usec % 1_000_000,
-                        msg
-                    ));
-                }
-            }
+            Ok(n) => records.extend(kmsg_line(&buf[..n])),
             // A record overwritten while reading; carry on with the next one.
             Err(e) if e.raw_os_error() == Some(libc::EPIPE) => continue,
             Err(_) => break,
@@ -830,6 +824,28 @@ fn dmesg(args: &[String]) -> Res {
     let mut out = io::stdout().lock();
     for line in &records[start..] {
         writeln!(out, "{}", line).map_err(|e| e.to_string())?;
+    }
+    if o.has('w') {
+        // -w: switch to blocking reads and print each new kernel message as it arrives.
+        out.flush().map_err(|e| e.to_string())?;
+        use std::os::fd::AsRawFd;
+        // SAFETY: fcntl on a file descriptor we own; only the O_NONBLOCK flag changes.
+        unsafe {
+            let fl = libc::fcntl(file.as_raw_fd(), libc::F_GETFL);
+            libc::fcntl(file.as_raw_fd(), libc::F_SETFL, fl & !libc::O_NONBLOCK);
+        }
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => return Ok(0),
+                Ok(n) => {
+                    if let Some(l) = kmsg_line(&buf[..n]) {
+                        writeln!(out, "{}", l).and_then(|_| out.flush()).map_err(|e| e.to_string())?;
+                    }
+                }
+                Err(e) if e.raw_os_error() == Some(libc::EPIPE) => continue,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
     }
     Ok(0)
 }

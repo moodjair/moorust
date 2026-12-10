@@ -3,6 +3,11 @@
 mod archive;
 mod devices;
 mod disks;
+// Script commands: awk, expr, bc, mktemp, timeout, nohup, pgrep, pkill, watch, cmp, comm, file.
+mod awk;
+mod calc;
+mod compare;
+mod procs;
 mod fetch;
 mod files;
 mod logins;
@@ -30,6 +35,11 @@ pub const APPLETS: &[&str] = &[
     // Hardware, logins and manual pages.
     "lsblk", "blkid", "lsusb", "lspci", "hwclock", "who", "w", "last", "logger", "man",
     "zip", "unzip", "xz", "unxz", "xzcat", "bzip2", "bunzip2", "bzcat", "zstd", "unzstd", "zstdcat",
+    // Script commands (awk.rs, calc.rs, procs.rs, compare.rs)
+    "awk",
+    "expr", "bc",
+    "mktemp", "timeout", "nohup", "pgrep", "pkill", "watch",
+    "cmp", "comm", "file",
 ];
 
 pub fn is_applet(name: &str) -> bool {
@@ -160,7 +170,11 @@ pub fn run(name: &str, args: &[String]) -> Option<i32> {
         .or_else(|| pack::run(name, args))
         .or_else(|| (name == "neofetch").then(|| fetch::neofetch(args)))
         .or_else(|| (name == "locale").then(|| locale::locale(args)))
-        .or_else(|| system::run(name, args))?;
+        .or_else(|| system::run(name, args))
+        .or_else(|| awk::run(name, args))
+        .or_else(|| calc::run(name, args))
+        .or_else(|| procs::run(name, args))
+        .or_else(|| compare::run(name, args))?;
     let _ = io::stdout().flush();
     Some(res.unwrap_or_else(|e| {
         eprintln!("{}: {}", name, e);

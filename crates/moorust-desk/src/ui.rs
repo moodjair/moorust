@@ -182,6 +182,12 @@ pub fn icon(c: &mut Canvas, kind: &str, x: i32, y: i32, s: i32) {
                 }
             }
         }
+        "disks" => {
+            c.round(x + p(4), y + p(10), p(32), p(22), p(4), 0x6a6a6a);
+            c.round(x + p(6), y + p(12), p(28), p(18), p(3), 0x8a8a8a);
+            c.circle(x + p(28), y + p(25), p(2).max(1), 0x8fd16f);
+            c.fill(x + p(9), y + p(16), p(14), p(2).max(1), 0x5a5a5a);
+        }
         "lock" => {
             c.round(x + p(13), y + p(6), p(14), p(18), p(7), 0xb5b5b5);
             c.round(x + p(16), y + p(9), p(8), p(15), p(4), 0x2f2f2f);

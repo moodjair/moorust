@@ -36,7 +36,7 @@ const MIN_W: i32 = 360;
 const MIN_H: i32 = 200;
 const GRIP: i32 = 14;
 /// Menu entries: label and the arguments `desk` is started with.
-const MENU: [(&str, &[&str]); 16] = [
+const MENU: [(&str, &[&str]); 17] = [
     ("Web browser", &["browser"]),
     ("File explorer", &["files"]),
     ("Text editor", &["edit"]),
@@ -48,6 +48,7 @@ const MENU: [(&str, &[&str]); 16] = [
     ("Network", &["network"]),
     ("Software", &["store"]),
     ("Task manager", &["tasks"]),
+    ("Disks", &["disks"]),
     ("Settings", &["settings"]),
     ("System monitor", &["term", "top"]),
     ("Midnight Commander", &["term", "mc"]),
@@ -569,6 +570,12 @@ impl State {
             Some((&"eject", [device])) => {
                 let said = self.media.eject(device);
                 self.notify(said);
+            }
+            Some((&"mount", [device])) => {
+                if let Some((uid, gid)) = self.session.as_ref().map(|s| (s.user.uid, s.user.gid)) {
+                    let said = self.media.remount(device, uid, gid);
+                    self.notify(said);
+                }
             }
             Some((&"notify", [text])) => self.notify(text.chars().take(80).collect()),
             _ => {}

@@ -10,4 +10,5 @@ path = "src/main.rs"
 
 [dependencies]
 libc = "0.2"
+moorust-health = { path = "../moorust-health" }
 rustix = { version = "0.38", features = ["fs", "mount", "process", "stdio", "system"] }

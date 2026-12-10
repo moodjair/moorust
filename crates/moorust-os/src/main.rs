@@ -6,6 +6,7 @@ mod backup;
 mod dev;
 mod disk;
 mod diskmgr;
+mod fsck;
 mod gpt;
 mod curl;
 mod install;
@@ -24,6 +25,10 @@ const USAGE: &str = "usage:
   moorust backup FILE.tar.gz             save accounts, settings and personal files
   moorust restore FILE.tar.gz            put them back
   moorust disk format DEVICE ext4|fat32 [LABEL] --yes   ERASES a stick or partition
+  moorust swap [status]                  swap in use, zram compression
+  moorust swap zram 50%|2G|off           compressed swap in RAM (default 50%, at most 8 GB)
+  moorust swap file 2G [PATH]|off        a swap file on the persistent disk (/data/swapfile)
+  moorust fsck [DEVICE]                  read-only health check of an ext4 superblock
   moorust status
   moorust rollback                       boot the other slot from now on
   moorust health                         would an update be kept like this (SSH, address, router)";
@@ -52,6 +57,8 @@ fn main() {
         Some("dev") => dev::run(rest),
         Some("curl") => curl::run(rest),
         Some("disk") => diskmgr::run(rest),
+        Some("swap") => moorust_health::swap::command(rest),
+        Some("fsck") => fsck::run(rest),
         Some("status") => slots::status(),
         Some("usb-data") => usb::run(rest),
         Some("rollback") => slots::rollback(),

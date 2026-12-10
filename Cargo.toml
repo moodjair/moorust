@@ -14,6 +14,7 @@ members = [
     "crates/moorust-fetch",
     "crates/moorust-desk",
     "crates/moorust-users",
+    "crates/moorust-health",
     "crates/moorust-su",
     "crates/moorust-picture",
     "crates/moorust-sound",

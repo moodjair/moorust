@@ -115,6 +115,20 @@ async fn forward(
     }
 }
 
+/// sshd is protected from the OOM killer (init starts it at -900) so that a machine out
+/// of memory stays reachable; what people run over SSH is ordinary again, or it would
+/// inherit that protection. Async-signal-safe: for use between fork and exec.
+fn normal_oom_score() {
+    // SAFETY: a constant path and a valid one-byte buffer.
+    unsafe {
+        let fd = libc::open(c"/proc/self/oom_score_adj".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+        if fd >= 0 {
+            libc::write(fd, b"0".as_ptr().cast(), 1);
+            libc::close(fd);
+        }
+    }
+}
+
 /// Append to the authentication log.
 fn audit(text: String) {
     let file = fs::OpenOptions::new()
@@ -204,6 +218,7 @@ impl SshHandler {
 
         unsafe {
             cmd.pre_exec(move || {
+                normal_oom_score();
                 let _ = rustix::process::setsid();
                 let borrowed = rustix::fd::BorrowedFd::borrow_raw(slave_raw);
                 let _ = rustix::process::ioctl_tiocsctty(borrowed);
@@ -401,6 +416,13 @@ impl russh::server::Handler for SshHandler {
             unsafe { command.pre_exec(|| { libc::setgroups(0, std::ptr::null()); Ok(()) }) };
             command.uid(account.uid).gid(account.gid);
         }
+        // SAFETY: only async-signal-safe calls between fork and exec.
+        unsafe {
+            command.pre_exec(|| {
+                normal_oom_score();
+                Ok(())
+            })
+        };
         let spawned = command.spawn();
         let mut child = match spawned {
             Ok(child) => child,

@@ -71,3 +71,14 @@ fn any_session(message: &[u8]) -> Result<(), String> {
 pub fn notify(text: &str) {
     let _ = send(&["notify", text]);
 }
+
+/// Ask the desktop to set the screen's brightness, in percent (it runs as root and may
+/// write the backlight; applications may not).
+pub fn brightness(percent: u32) -> Result<(), String> {
+    send(&["brightness", &percent.to_string()])
+}
+
+/// Tell the desktop the night light settings changed, so that it reads them at once.
+pub fn night_light_changed() -> Result<(), String> {
+    send(&["light"])
+}

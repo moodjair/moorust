@@ -1,6 +1,7 @@
 //! The file explorer, after Nemo: a toolbar with back, forward, up, home and a path of
 //! folder buttons, places, bookmarks and devices at the side, icons, a list with columns or a
-//! compact view, tabs, a search that filters the folder, and a menu on the right button.
+//! compact view, tabs, a search by name through the folder and all below it, and a menu on
+//! the right button.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -13,7 +14,7 @@ use crate::app::{App, Press};
 use crate::canvas::{glyph_w, Canvas, GLYPH_H};
 use crate::keys::bytes_for;
 use crate::ui::{self, Rect};
-use crate::{clip, ipc};
+use crate::{clip, find, ipc};
 
 const TOOL_H: i32 = 44;
 const TAB_H: i32 = 28;
@@ -196,6 +197,18 @@ pub struct Files {
     deleting: Vec<PathBuf>,
     shown_sticks: Vec<String>,
     bookmarks: Vec<PathBuf>,
+    /// The search below the folder while something is typed in the search box; its hits
+    /// are the entries then, named by their path from the folder.
+    finder: Option<find::Search>,
+    /// The search was still looking when last drawn: once it ends, the status says so.
+    looking: bool,
+    /// The view before a search showed its hits as a list, to go back to after it.
+    view_before: Option<View>,
+}
+
+/// The name alone of an entry, which during a search is a path from the folder.
+fn base_name(name: &str) -> &str {
+    name.rsplit('/').next().unwrap_or(name)
 }
 
 fn human(n: u64) -> String {
@@ -506,6 +519,9 @@ impl Files {
             properties: None,
             deleting: Vec::new(),
             shown_sticks: Self::sticks(),
+            finder: None,
+            looking: false,
+            view_before: None,
         };
         f.reload();
         f
@@ -576,6 +592,25 @@ impl Files {
 
     fn reload(&mut self) {
         let dir = self.dir();
+        let query = self.tab().search.clone();
+        if !query.is_empty() {
+            // Search the folder and everything below it, in the background: the hits come
+            // in through `ready`, listed with the folder each is in.
+            self.finder = Some(find::Search::start(dir, &query, self.hidden));
+            self.looking = true;
+            self.all.clear();
+            if self.view_before.is_none() {
+                self.view_before = Some(self.view);
+                self.view = View::List;
+            }
+            self.refresh();
+            return;
+        }
+        self.finder = None;
+        self.looking = false;
+        if let Some(view) = self.view_before.take() {
+            self.view = view;
+        }
         self.all = match fs::read_dir(&dir) {
             Ok(list) => list
                 .flatten()
@@ -598,7 +633,11 @@ impl Files {
     fn refresh(&mut self) {
         let search = self.tab().search.to_lowercase();
         self.entries = self.all.iter().filter(|e| (self.hidden || !e.name.starts_with('.')) && e.name.to_lowercase().contains(&search)).cloned().collect();
-        sort_entries(&mut self.entries, self.sort, self.reverse);
+        // Hits stay in the order found, nearest first: sorting would move them under the
+        // pointer while more come in.
+        if self.finder.is_none() {
+            sort_entries(&mut self.entries, self.sort, self.reverse);
+        }
         self.chosen.clear();
         let last = self.entries.len().saturating_sub(1);
         self.tab_mut().cursor = self.tab().cursor.min(last);
@@ -915,7 +954,7 @@ impl Files {
             }
             Do::Rename => {
                 if let Some(&i) = self.chosen.iter().next() {
-                    self.typing = Typing::Rename(i, self.entries[i].name.clone());
+                    self.typing = Typing::Rename(i, base_name(&self.entries[i].name).to_string());
                 }
             }
             Do::Extract => {
@@ -968,7 +1007,8 @@ impl Files {
             Do::SortBy(s) => self.sort_by(s),
             Do::Hidden => {
                 self.hidden = !self.hidden;
-                self.refresh();
+                // A search has to look again, through the hidden folders or without them.
+                self.reload();
             }
             Do::Eject(path) => self.eject(&path),
             Do::Properties => self.show_properties(paths.first().cloned().unwrap_or_else(|| self.dir())),
@@ -1084,10 +1124,17 @@ impl Files {
                 let mut text = self.tab().search.clone();
                 let done = Self::edit(&mut text, bytes, ctrl_v);
                 if done == Some(false) {
+                    // Esc stops a search that is still looking, keeping what it found; a
+                    // finished one it ends.
+                    if let Some(f) = self.finder.as_ref().filter(|f| f.running()) {
+                        return f.stop();
+                    }
                     text.clear();
                 }
-                self.tab_mut().search = text;
-                self.refresh();
+                if text != self.tab().search {
+                    self.tab_mut().search = text;
+                    self.reload();
+                }
                 match done {
                     None => self.typing = Typing::Search,
                     Some(true) if !self.entries.is_empty() => self.select_only(0),
@@ -1119,8 +1166,13 @@ impl Files {
                         return;
                     }
                     let dir = self.dir();
+                    // A hit of a search is renamed where it is, in its own folder.
                     let result = match self.entries.get(i) {
-                        Some(e) if e.name != name => move_to(&dir.join(&e.name), &dir.join(&name)),
+                        Some(e) if base_name(&e.name) != name => {
+                            let from = dir.join(&e.name);
+                            let to = from.with_file_name(&name);
+                            move_to(&from, &to)
+                        }
                         _ => Ok(()),
                     };
                     self.reload();
@@ -1136,6 +1188,16 @@ impl Files {
     fn status(&self) -> String {
         if !self.message.is_empty() {
             return self.message.clone();
+        }
+        if let (Some(f), true) = (&self.finder, self.chosen.is_empty()) {
+            let n = self.entries.len();
+            return if f.running() {
+                format!("Searching... {} found so far (Esc stops)", n)
+            } else if f.full() {
+                format!("The first {} found: type more of the name to find fewer", n)
+            } else {
+                format!("{} found in this folder and below", n)
+            };
         }
         if self.chosen.is_empty() {
             let free = free_space(&self.dir()).map_or_else(String::new, |f| format!(", Free space: {}", human(f)));
@@ -1279,14 +1341,32 @@ impl App for Files {
     }
 
     fn tick(&self) -> Option<std::time::Duration> {
-        Some(std::time::Duration::from_secs(2))
+        // Often while a search brings in hits, so that they show as they are found.
+        Some(std::time::Duration::from_millis(if self.looking { 100 } else { 2000 }))
     }
 
     fn ready(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(f) = self.finder.as_mut() {
+            let hits = f.take();
+            let running = f.running();
+            for h in hits {
+                let entry = Entry { kind: kind_of(h.name(), h.dir), size: h.size, modified: h.modified, name: h.path };
+                // The search walks hidden folders only when they are shown, so it can go
+                // straight to the list, keeping the cursor and what is chosen.
+                self.entries.push(entry.clone());
+                self.all.push(entry);
+                changed = true;
+            }
+            if self.looking && !running {
+                self.looking = false;
+                changed = true;
+            }
+        }
         // Sticks come and go on their own.
         let sticks = Self::sticks();
         if sticks == self.shown_sticks {
-            return false;
+            return changed;
         }
         self.shown_sticks = sticks;
         for i in 0..self.tabs.len() {
@@ -1316,7 +1396,7 @@ impl App for Files {
             let chosen = self.chosen.contains(&i);
             let name = match &rename {
                 Some((j, t)) if *j == i => format!("{}_", t),
-                _ => e.name.clone(),
+                _ => base_name(&e.name).to_string(),
             };
             match self.view {
                 View::List => {
@@ -1332,7 +1412,13 @@ impl App for Files {
                     let size = if e.kind == Kind::Folder { String::new() } else { human(e.size) };
                     let dim = if chosen { ui::TEXT } else { ui::DIM };
                     c.text(right - 390, ty, &size, dim);
-                    c.text(right - 300, ty, &ui::clip(&type_label(&e.name, e.kind), 18), dim);
+                    // A hit of a search shows the folder it is in, where the type would be.
+                    let third = match (&self.finder, find::folder_of(&e.name)) {
+                        (Some(_), "") => "(here)".to_string(),
+                        (Some(_), folder) => folder.to_string(),
+                        (None, _) => type_label(&e.name, e.kind),
+                    };
+                    c.text(right - 300, ty, &ui::clip(&third, 18), dim);
                     c.text(right - 160, ty, &date(e.modified), dim);
                 }
                 View::Compact => {
@@ -1373,7 +1459,9 @@ impl App for Files {
             }
         }
         if self.entries.is_empty() {
-            let text = if !self.tab().search.is_empty() {
+            let text = if self.finder.as_ref().is_some_and(|f| f.running()) {
+                "Searching..."
+            } else if !self.tab().search.is_empty() {
                 "No files match the search"
             } else if self.in_trash() {
                 "The trash is empty"
@@ -1388,7 +1476,8 @@ impl App for Files {
             c.fill(SIDE, y, w - SIDE, HEADER_H, ui::BACK);
             c.fill(SIDE, y + HEADER_H - 1, w - SIDE, 1, ui::BUTTON);
             for (s, x) in [(Sort::Name, SIDE + 36), (Sort::Size, right - 390), (Sort::Type, right - 300), (Sort::Modified, right - 160)] {
-                let label = format!("{}{}", sort_name(s), if self.sort == s { if self.reverse { " v" } else { " ^" } } else { "" });
+                let name = if s == Sort::Type && self.finder.is_some() { "Folder" } else { sort_name(s) };
+                let label = format!("{}{}", name, if self.sort == s && self.finder.is_none() { if self.reverse { " v" } else { " ^" } } else { "" });
                 c.text(x, y + 4, &label, if self.sort == s { ui::TEXT } else { ui::DIM });
                 if s != Sort::Name {
                     c.fill(x - 8, y + 4, 1, HEADER_H - 8, ui::BUTTON);
@@ -1663,9 +1752,11 @@ impl App for Files {
             (111, _) => self.act(Do::Trash),
             (1, _) => {
                 self.chosen.clear();
-                if !self.tab().search.is_empty() {
+                if let Some(f) = self.finder.as_ref().filter(|f| f.running()) {
+                    f.stop();
+                } else if !self.tab().search.is_empty() {
                     self.tab_mut().search.clear();
-                    self.refresh();
+                    self.reload();
                 }
             }
             (_, [b]) if b.is_ascii_graphic() => {
@@ -1710,6 +1801,8 @@ impl App for Files {
             }
             if let Some(k) = t.views.iter().position(|r| r.has(x, y)) {
                 self.view = [View::Icons, View::List, View::Compact][k];
+                // Chosen by hand: it stays after a search too.
+                self.view_before = None;
                 self.tab_mut().top = 0;
                 return self.follow();
             }
@@ -1717,7 +1810,7 @@ impl App for Files {
                 if t.search.is_some() {
                     self.typing = Typing::None;
                     self.tab_mut().search.clear();
-                    self.refresh();
+                    self.reload();
                 } else {
                     self.typing = Typing::Search;
                 }

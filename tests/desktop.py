@@ -355,6 +355,26 @@ def desktop():
         screen('player')
         key('alt-f4', wait=2)
 
+        # The menu finds an entry by another name (Indonesian here) and Enter starts it.
+        key('meta_l', wait=1)
+        type_text('konsol', 1)
+        screen('menu-search')
+        key('ret', wait=4)
+        type_text('mkdir -p dalam/lebih && echo x > dalam/lebih/cari-saya.txt\n')
+        type_text('echo menu-ok > /tmp/menu\n')
+        expect(vm, 'menu: typing filters, Enter starts the first', 'cat /tmp/menu', 'menu-ok')
+        # Files: Ctrl+F searches below the folder; Enter takes the first hit, Enter opens it.
+        type_text('desk files &\n', 4)
+        key('ctrl-f')
+        type_text('cari-saya', 3)
+        screen('files-search')
+        key('ret', wait=1)
+        key('ret', wait=4)
+        expect(vm, 'files: search finds a file two folders down', 'ps | grep "[d]esk edit"', 'dalam/lebih/cari-saya.txt')
+        key('alt-f4', wait=2)               # the editor, the files, the terminal from the menu
+        key('alt-f4', wait=2)
+        key('alt-f4', wait=2)
+
         click(40, 783)                      # menu
         click(60, 800 - 34 - 28 // 2, 4)    # its last entry: log out
         out = vm.run('ps | grep -c "[d]esk term"')

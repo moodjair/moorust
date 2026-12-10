@@ -7,6 +7,8 @@ use drm::buffer::{Buffer, DrmFourcc};
 use drm::control::{self, connector, crtc, dumbbuffer::DumbBuffer, framebuffer, ClipRect, Device as ControlDevice};
 use drm::Device;
 
+use crate::light::Warm;
+
 struct Card(File);
 impl AsFd for Card {
     fn as_fd(&self) -> BorrowedFd<'_> {
@@ -100,14 +102,28 @@ impl Output {
         true
     }
 
-    /// Put a finished frame (width x height pixels) on the screen.
-    pub fn present(&mut self, frame: &[u32]) {
+    /// Put a finished frame (width x height pixels) on the screen, through the night light's
+    /// filter when it is on. The filter is applied here, in the one copy every frame makes
+    /// anyway, so it costs a multiplication per pixel and nothing per window.
+    pub fn present(&mut self, frame: &[u32], warm: Option<Warm>) {
         let pitch = self.buffer.pitch() as usize;
         let (w, h, scale) = (self.width as usize, self.height as usize, self.scale as usize);
+        let mut warmed: Vec<u32> = Vec::new();
         if let Ok(mut map) = self.card.map_dumb_buffer(&mut self.buffer) {
             for y in 0..h * scale {
                 let row = &mut map.as_mut()[y * pitch..y * pitch + w * scale * 4];
-                let from = &frame[y / scale * w..(y / scale + 1) * w];
+                let source = &frame[y / scale * w..(y / scale + 1) * w];
+                let from: &[u32] = match warm {
+                    Some(warm) => {
+                        // A doubled screen shows each row twice: filter it once.
+                        if y % scale == 0 {
+                            warmed.clear();
+                            warmed.extend(source.iter().map(|&p| warm.apply(p)));
+                        }
+                        &warmed
+                    }
+                    None => source,
+                };
                 for (i, out) in row.chunks_exact_mut(4).enumerate() {
                     out.copy_from_slice(&from[i / scale].to_le_bytes());
                 }

@@ -71,6 +71,49 @@ pub fn filter(labels: &[&str], query: &str) -> Vec<usize> {
     labels.iter().enumerate().filter(|(_, l)| { let l = l.to_lowercase(); words.iter().all(|w| l.contains(w.as_str())) }).map(|(i, _)| i).collect()
 }
 
+/// Other words people look for a menu entry by, by its label: English names it is also
+/// known by, and Indonesian ones, so that "konsol" finds the terminal and "berkas" the files.
+pub const MENU_WORDS: [(&str, &str); 17] = [
+    ("Web browser", "internet peramban web"),
+    ("File explorer", "files folders berkas folder map"),
+    ("Text editor", "notepad teks catatan penyunting"),
+    ("Image viewer", "pictures photos gambar foto"),
+    ("Media player", "music video audio musik pemutar"),
+    ("Document viewer", "pdf dokumen"),
+    ("Terminal", "console shell command konsol perintah"),
+    ("Calculator", "kalkulator hitung"),
+    ("Network", "wifi internet jaringan"),
+    ("Software", "apps store install aplikasi toko"),
+    ("Task manager", "processes tugas proses"),
+    ("Disks", "storage usb format penyimpanan"),
+    ("System logs", "journal log catatan sistem"),
+    ("Settings", "preferences control panel pengaturan setelan"),
+    ("System monitor", "top processes cpu memory pemantau"),
+    ("Lock screen", "kunci layar"),
+    ("Log out", "sign out keluar"),
+];
+
+/// The menu's entries found by what was typed: first those whose label holds every word,
+/// then those that need the other words of [`MENU_WORDS`] too, each group in menu order;
+/// all of them for nothing typed. Enter starts the first, so a label match wins.
+pub fn find_entries(labels: &[&str], query: &str) -> Vec<usize> {
+    let mut found = filter(labels, query);
+    let wider: Vec<String> = labels
+        .iter()
+        .map(|l| match MENU_WORDS.iter().find(|w| w.0 == *l) {
+            Some((_, words)) => format!("{} {}", l, words),
+            None => l.to_string(),
+        })
+        .collect();
+    let wider: Vec<&str> = wider.iter().map(String::as_str).collect();
+    for i in filter(&wider, query) {
+        if !found.contains(&i) {
+            found.push(i);
+        }
+    }
+    found
+}
+
 /// The first battery: its charge in percent and whether it is charging.
 pub fn battery() -> Option<(u32, bool)> {
     let dir = std::fs::read_dir("/sys/class/power_supply").ok()?.flatten().map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("BAT")))?;
@@ -392,6 +435,21 @@ mod tests {
         assert_eq!(filter(&labels, "TEXT"), vec![2]);
         assert_eq!(filter(&labels, "e  r"), vec![0, 1, 2, 3, 4]);
         assert!(filter(&labels, "zzz").is_empty());
+    }
+
+    #[test]
+    fn menu_synonyms() {
+        let labels = ["Web browser", "File explorer", "Terminal", "Settings", "Midnight Commander", "Network"];
+        assert_eq!(find_entries(&labels, ""), vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(find_entries(&labels, "terminal"), vec![2]);
+        assert_eq!(find_entries(&labels, "Konsol"), vec![2]);
+        assert_eq!(find_entries(&labels, "files"), vec![1]);
+        assert_eq!(find_entries(&labels, "berkas"), vec![1]);
+        assert_eq!(find_entries(&labels, "pengaturan"), vec![3]);
+        assert_eq!(find_entries(&labels, "settings"), vec![3]);
+        // A label match comes before one through the other words, whatever the menu order.
+        assert_eq!(find_entries(&labels, "net"), vec![5, 0]);
+        assert!(find_entries(&labels, "zzz").is_empty());
     }
 
     #[test]

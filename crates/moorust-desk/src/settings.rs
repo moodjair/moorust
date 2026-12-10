@@ -9,6 +9,7 @@ use crate::canvas::{glyph_w, Canvas, GLYPH_H};
 use crate::keys::bytes_for;
 use crate::ui::{self, Rect};
 use crate::ipc;
+use crate::light;
 
 const W: i32 = 660;
 const H: i32 = 480;
@@ -52,6 +53,8 @@ enum Do {
     Mode(String),
     Scale(u32),
     Keyboard(&'static str),
+    Night(light::Schedule),
+    Strength(u32),
     Sound(&'static str),
     Interface(String),
     Dhcp,
@@ -112,7 +115,15 @@ enum Widget {
     Text(String),
     Button(String, Do, u32),
     Field(usize, bool),
+    /// The brightness slider, at this percentage.
+    Slider(u32),
 }
+
+/// Where the brightness and night light controls are, right of the desktop colours.
+const LIGHT_X: i32 = LEFT + 276;
+const LIGHT_W: i32 = W - 16 - LIGHT_X;
+/// The night light's strengths offered, in percent.
+const STRENGTHS: [(&str, u32); 3] = [("Low", 25), ("Medium", light::STRENGTH), ("Strong", 75)];
 
 #[derive(Default)]
 pub struct Settings {
@@ -130,6 +141,11 @@ pub struct Settings {
     /// A dangerous button pressed once.
     armed: Option<String>,
     timer: String,
+    /// The screen's brightness in percent, when it has a backlight; the slider is held.
+    brightness: Option<u32>,
+    sliding: bool,
+    night: Option<light::Schedule>,
+    strength: u32,
 }
 
 fn side(i: usize) -> Rect {
@@ -205,6 +221,15 @@ impl Settings {
                 Vec::new()
             }
             "Sound" => vec![format!("Volume: {}", output("/bin/sound", &["volume"]).trim())],
+            "Screen" => {
+                // Reading the backlight needs no rights; the desktop writes it.
+                self.brightness = light::Backlight::find(std::path::Path::new(light::BACKLIGHTS)).and_then(|b| b.percent());
+                let config = fs::read_to_string(format!("{}/.desk.conf", std::env::var("HOME").unwrap_or_default())).unwrap_or_default();
+                let value = |key: &str| config.lines().find_map(|l| l.strip_prefix(key).map(str::to_string)).unwrap_or_default();
+                self.night = Some(light::Schedule::parse(&value("nightlight=")));
+                self.strength = value("nightlight-strength=").trim().parse().unwrap_or(light::STRENGTH);
+                Vec::new()
+            }
             _ => Vec::new(),
         };
     }
@@ -256,6 +281,25 @@ impl Settings {
                 text(&mut out, 16, "Desktop colour".into());
                 for (i, (name, _)) in BACKGROUNDS.iter().enumerate() {
                     button(&mut out, LEFT, 40 + i as i32 * 28, 260, name, Do::Background(i), ui::BUTTON);
+                }
+                // Only a screen with a backlight (a laptop's, mostly) can be dimmed.
+                let at = |x: i32, y: i32, w: i32| Rect { x, y, w, h: GLYPH_H };
+                if let Some(percent) = self.brightness {
+                    out.push((at(LIGHT_X, 16, LIGHT_W), Widget::Text(format!("Brightness  {}%", percent))));
+                    out.push((Rect { x: LIGHT_X, y: 36, w: LIGHT_W, h: 28 }, Widget::Slider(percent)));
+                }
+                let pick = |on: bool| if on { ui::ACCENT } else { ui::BUTTON };
+                out.push((at(LIGHT_X, 72, LIGHT_W), Widget::Text("Night light (warmer colours)".into())));
+                let night = self.night.unwrap_or(light::Schedule::Off);
+                let schedules = [("Off", light::Schedule::Off, 50), ("Always", light::Schedule::Always, 66), ("19:00-07:00", light::Schedule::Evening, LIGHT_W - 128)];
+                let mut x = LIGHT_X;
+                for (label, schedule, w) in schedules {
+                    button(&mut out, x, 92, w, label, Do::Night(schedule), pick(night == schedule));
+                    x += w + 6;
+                }
+                out.push((at(LIGHT_X, 126, LIGHT_W), Widget::Text("Strength".into())));
+                for (i, (label, strength)) in STRENGTHS.into_iter().enumerate() {
+                    button(&mut out, LIGHT_X + i as i32 * 74, 146, 68, label, Do::Strength(strength), pick(self.strength == strength));
                 }
             }
             "Network" => {
@@ -404,6 +448,14 @@ impl Settings {
             }
             Do::LockAfter(minutes) => {
                 self.message = save_setting("lock", &minutes.to_string()).map_or_else(|e| e, |()| "saved".into());
+            }
+            Do::Night(schedule) => {
+                self.night = Some(schedule);
+                self.message = save_setting("nightlight", schedule.name()).and_then(|()| ipc::night_light_changed()).map_or_else(|e| e, |()| "night light saved".into());
+            }
+            Do::Strength(strength) => {
+                self.strength = strength;
+                self.message = save_setting("nightlight-strength", &strength.to_string()).and_then(|()| ipc::night_light_changed()).map_or_else(|e| e, |()| "night light saved".into());
             }
             Do::Mode(size) => self.message = save_setting("mode", &size).map_or_else(|e| e, |()| "changes in a few seconds".into()),
             Do::Scale(n) => self.message = save_setting("scale", &n.to_string()).map_or_else(|e| e, |()| "changes in a few seconds".into()),
@@ -611,6 +663,14 @@ impl App for Settings {
                         c.fill(r.x + 6, r.y + 5, 14, 14, BACKGROUNDS[i].1);
                     }
                 }
+                Widget::Slider(percent) => {
+                    // As the panel's volume: a track, the part up to the level, a knob.
+                    let (tx, tw, ty) = (r.x + 10, r.w - 20, r.y + r.h / 2 - 3);
+                    c.round(tx, ty, tw, 6, 3, 0x474747);
+                    let filled = tw * percent as i32 / 100;
+                    c.round(tx, ty, filled.max(6), 6, 3, ui::ACCENT);
+                    c.circle(tx + filled, ty + 3, 9, if self.sliding { 0xffffff } else { 0xdadada });
+                }
                 Widget::Field(i, secret) => {
                     c.fill(r.x, r.y, r.w, r.h, ui::FIELD);
                     if self.focus == Some(i) {
@@ -652,15 +712,71 @@ impl App for Settings {
             return self.show(i);
         }
         let hit = self.widgets().into_iter().find(|(r, w)| r.has(x, y) && !matches!(w, Widget::Text(_)));
-        match hit.map(|(_, w)| w) {
-            Some(Widget::Field(i, _)) => self.focus = Some(i),
-            Some(Widget::Button(_, d, _)) => self.act(d),
+        match hit {
+            Some((r, Widget::Slider(_))) => {
+                self.sliding = true;
+                self.slide_to(r, x);
+            }
+            Some((_, Widget::Field(i, _))) => self.focus = Some(i),
+            Some((_, Widget::Button(_, d, _))) => self.act(d),
             _ => self.focus = None,
         }
     }
 
+    fn motion(&mut self, x: i32, _: i32) {
+        if self.sliding {
+            if let Some(r) = self.slider() {
+                self.slide_to(r, x);
+            }
+        }
+    }
+
+    fn release(&mut self, _: i32, _: i32) {
+        // Kept for the next login once the slider is let go, not at every step of a drag.
+        if std::mem::take(&mut self.sliding) {
+            if let Some(percent) = self.brightness {
+                self.message = save_setting("brightness", &percent.to_string()).map_or_else(|e| e, |()| "brightness saved".into());
+            }
+        }
+    }
+
     fn scroll(&mut self, steps: i32) {
+        // Over the Screen page the wheel moves the brightness, a step at a time.
+        if PAGES[self.page] == "Screen" {
+            if let Some(percent) = self.brightness {
+                let mut next = percent;
+                for _ in 0..steps.unsigned_abs() {
+                    next = light::step(next, steps < 0);
+                }
+                self.set_brightness(next);
+                let _ = save_setting("brightness", &next.to_string());
+            }
+            return;
+        }
         let len = self.zones.len().saturating_sub(12);
         self.scroll = (self.scroll as i64 + steps as i64 * 3).clamp(0, len as i64) as usize;
+    }
+}
+
+impl Settings {
+    fn slider(&self) -> Option<Rect> {
+        self.widgets().into_iter().find_map(|(r, w)| matches!(w, Widget::Slider(_)).then_some(r))
+    }
+
+    /// The slider taken to `x`: the nearest step of five, and the desktop told at once.
+    fn slide_to(&mut self, r: Rect, x: i32) {
+        let (tx, tw) = (r.x + 10, (r.w - 20).max(1));
+        let raw = ((x - tx).clamp(0, tw) * 100 + tw / 2) / tw;
+        let percent = ((raw as u32 + light::STEP / 2) / light::STEP * light::STEP).clamp(light::LOWEST, 100);
+        if Some(percent) != self.brightness {
+            self.set_brightness(percent);
+        }
+    }
+
+    fn set_brightness(&mut self, percent: u32) {
+        self.brightness = Some(percent);
+        if let Err(e) = ipc::brightness(percent) {
+            self.message = e;
+        }
     }
 }

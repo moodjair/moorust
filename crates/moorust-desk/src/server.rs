@@ -15,6 +15,7 @@ use wayland_server::protocol::{
 };
 use wayland_server::{Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, New, Resource};
 
+mod history;
 mod primary;
 mod proto;
 mod touch;
@@ -22,6 +23,7 @@ mod touch;
 use crate::canvas::{glyph_w, Canvas, GLYPH_H};
 use crate::input::{self, Event};
 use crate::keys::bytes_for;
+use crate::light;
 use crate::media::Media;
 use crate::output::Output;
 use crate::panel;
@@ -87,10 +89,14 @@ enum Popup {
     Network,
     /// Where the right click was.
     Desktop(i32, i32),
+    /// The notifications kept: `State::history`, from `State::notes_top`.
+    Notes,
 }
 const QUICK_W: i32 = 34;
-/// Room at the right end of the panel for the network and the clock.
-const LINK_W: i32 = 116;
+/// The bell of the notifications, left of the clock.
+const BELL_W: i32 = 30;
+/// Room at the right end of the panel for the network, the bell and the clock.
+const LINK_W: i32 = 116 + BELL_W;
 const SOUND_W: i32 = 56;
 /// Rows of the panel's popups, tall enough for a finger.
 const POP_ROW: i32 = 32;
@@ -103,6 +109,11 @@ const NET_LIST: i32 = NET_HEAD + POP_ROW;
 const NET_ACTIONS: i32 = NET_LIST + NET_ROWS * POP_ROW + 6;
 const ICON_W: i32 = 84;
 const ICON_H: i32 = 76;
+/// The notifications popup: its width, the rows shown at once (the wheel scrolls the rest),
+/// and where the list starts below the heading with the do-not-disturb switch.
+const NOTE_W: i32 = 440;
+const NOTE_ROWS: i32 = 8;
+const NOTE_LIST: i32 = POP_ROW + 12;
 
 struct Window {
     toplevel: xdg_toplevel::XdgToplevel,
@@ -254,6 +265,15 @@ struct State {
     /// Typed into the open menu to find an entry.
     search: String,
     battery: Option<(u32, bool)>,
+    /// Every notification of the session, for the bell's popup, and the first row it shows.
+    history: history::History,
+    notes_top: usize,
+    /// The screen's backlight, when it has one, and a brightness set by the keys that is
+    /// still to be saved (once they rest, so that holding a key does not write each step).
+    backlight: Option<light::Backlight>,
+    brightness_save: Option<(u32, Instant)>,
+    /// The night light's filter while it is on, applied when the frame goes to the screen.
+    warm: Option<light::Warm>,
 }
 
 struct Quiet;
@@ -435,7 +455,7 @@ impl State {
     /// The menu's entries that match what was typed.
     fn menu_items(&self) -> Vec<usize> {
         let labels: Vec<&str> = MENU.iter().map(|m| m.0).collect();
-        panel::filter(&labels, &self.search)
+        panel::find_entries(&labels, &self.search)
     }
 
     fn popup_rect(&self, p: Popup) -> ui::Rect {
@@ -452,7 +472,26 @@ impl State {
                 let (mw, mh) = (220, DESKTOP_MENU.len() as i32 * ITEM_H + 8);
                 ui::Rect { x: x.min(w - mw - 2), y: y.min(top - mh - 2), w: mw, h: mh }
             }
+            Popup::Notes => {
+                let rows = (self.history.len() as i32).clamp(1, NOTE_ROWS);
+                let h = NOTE_LIST + rows * POP_ROW + 6 + POP_ROW + 8;
+                ui::Rect { x: (w - NOTE_W - 6).max(0), y: (top - h - 6).max(0), w: NOTE_W.min(w), h }
+            }
         }
+    }
+
+    /// The do-not-disturb switch and the "Clear all" button of the notifications popup `r`.
+    fn notes_buttons(&self, r: ui::Rect) -> (ui::Rect, ui::Rect) {
+        let quiet = ui::Rect { x: r.x + r.w - 196, y: r.y + 6, w: 184, h: POP_ROW };
+        let clear = ui::Rect { x: r.x + 12, y: r.y + r.h - POP_ROW - 8, w: 120, h: POP_ROW };
+        (quiet, clear)
+    }
+
+    /// Open the notifications: the newest at the top, and the bell's dot goes out.
+    fn open_notes(&mut self) {
+        self.history.seen();
+        self.notes_top = 0;
+        self.popup = Some(Popup::Notes);
     }
 
     /// A click inside an open popup.
@@ -521,6 +560,17 @@ impl State {
                     self.battery = panel::battery();
                 }
             },
+            Popup::Notes => {
+                // Rows only show what came; the popup stays open for more reading.
+                self.popup = Some(p);
+                let (quiet, clear) = self.notes_buttons(r);
+                if quiet.has(x, y) {
+                    self.history.quiet = !self.history.quiet;
+                } else if clear.has(x, y) && !self.history.is_empty() {
+                    self.history.clear();
+                    self.notes_top = 0;
+                }
+            }
         }
     }
 
@@ -580,6 +630,10 @@ impl State {
                 let most = self.wifi.found.len().saturating_sub(NET_ROWS as usize) as i64;
                 self.wifi.top = (self.wifi.top as i64 + steps as i64).clamp(0, most) as usize;
             }
+            Some(Popup::Notes) if self.popup_rect(Popup::Notes).has(x, y) => {
+                let most = self.history.len().saturating_sub(NOTE_ROWS as usize) as i64;
+                self.notes_top = (self.notes_top as i64 + steps as i64).clamp(0, most) as usize;
+            }
             // Over the speaker: read the level once; the popup it opens then keeps it.
             _ if y >= top && x >= w - LINK_W - SOUND_W - 6 && x < w - LINK_W - 6 => {
                 let (level, muted) = panel::volume().unwrap_or((0, false));
@@ -632,12 +686,67 @@ impl State {
         }
     }
 
+    /// A notification: kept for the bell's list, and shown in the corner for a few seconds
+    /// unless the user asked not to be disturbed or the screen is locked (whoever stands at
+    /// a locked screen should not read the session's messages).
     fn notify(&mut self, text: String) {
+        let time = if self.clock.is_empty() { "--:--" } else { self.clock.as_str() };
+        self.history.push(time, &text);
+        if self.popup == Some(Popup::Notes) {
+            // Being looked at already: nothing unread.
+            self.history.seen();
+        }
+        if !self.history.quiet && !self.screen_locked {
+            self.flash(text);
+        }
+        self.dirty = true;
+    }
+
+    /// A short notice in the corner that is not kept: the answer to a key just pressed
+    /// (volume, brightness), which would only crowd the list of notifications.
+    fn flash(&mut self, text: String) {
         if self.notes.len() == 4 {
             self.notes.remove(0);
         }
         self.notes.push((text, Instant::now()));
         self.dirty = true;
+    }
+
+    /// Set the screen's brightness in percent; with `notice`, say so on the screen.
+    fn set_brightness(&mut self, percent: u32, notice: bool) {
+        let Some(b) = &self.backlight else {
+            if notice {
+                self.flash("This screen has no brightness control".into());
+            }
+            return;
+        };
+        match b.set_percent(percent) {
+            Ok(set) if notice => self.flash(format!("Brightness {}%", set)),
+            Ok(_) => {}
+            Err(e) => self.flash(format!("brightness: {}", e)),
+        }
+    }
+
+    /// The brightness keys: one step, kept as the user's choice once the keys rest.
+    fn brightness_key(&mut self, up: bool) {
+        let Some(now) = self.brightness_save.map(|s| s.0).or_else(|| self.backlight.as_ref().and_then(|b| b.percent())) else {
+            return self.set_brightness(0, true);
+        };
+        let next = light::step(now, up);
+        self.set_brightness(next, true);
+        self.brightness_save = Some((next, Instant::now()));
+    }
+
+    /// The night light from the settings and the time of day; the frame is drawn again
+    /// when it changes, since the filter is applied as the frame goes to the screen.
+    fn read_night_light(&mut self) {
+        let home = self.session.as_ref().map(|s| s.user.home.clone());
+        let value = |key| setting(home.as_deref(), key).unwrap_or_default();
+        let warm = light::night_filter(&value("nightlight="), &value("nightlight-strength="), light::minute_of(&self.clock));
+        if warm != self.warm {
+            self.warm = warm;
+            self.dirty = true;
+        }
     }
 
     /// The screen changed size: keep windows and pointer on it.
@@ -663,7 +772,13 @@ impl State {
                 if let Ok(child) = Command::new("/bin/sound").args(["volume", &volume]).stderr(std::process::Stdio::null()).spawn() {
                     self.children.push(child);
                 }
+                // The brightness the user chose last time; the night light follows their settings.
+                let brightness = setting(Some(&s.user.home), "brightness=").and_then(|v| v.trim().parse().ok());
                 self.session = Some(s);
+                if let Some(percent) = brightness {
+                    self.set_brightness(percent, false);
+                }
+                self.read_night_light();
                 self.notify(format!("Welcome, {}", name));
             }
             Err(e) => self.notify(format!("cannot log in: {}", e)),
@@ -720,6 +835,10 @@ impl State {
         self.session = None;
         self.screen_locked = false;
         self.notes.clear();
+        // The next one to log in does not read this user's messages.
+        self.history = history::History::default();
+        self.brightness_save = None;
+        self.read_night_light();
         (self.menu, self.drag, self.resize, self.held, self.dirty) = (false, None, None, false, true);
         // With only an open root account there is nothing to log in to.
         let alone = moorust_users::all().len() == 1 && !moorust_users::has_password("root");
@@ -775,6 +894,13 @@ impl State {
                 }
             }
             Some((&"notify", [text])) => self.notify(text.chars().take(80).collect()),
+            // From Settings: its brightness slider, and "the night light settings changed".
+            Some((&"brightness", [value])) => {
+                if let Ok(percent) = value.trim().parse() {
+                    self.set_brightness(percent, false);
+                }
+            }
+            Some((&"light", [])) => self.read_night_light(),
             _ => {}
         }
     }
@@ -956,6 +1082,12 @@ impl State {
                     self.popup = (!opened(p)).then_some(p);
                     return;
                 }
+                if x >= w - 50 - BELL_W {
+                    if !opened(Popup::Notes) {
+                        self.open_notes();
+                    }
+                    return;
+                }
                 if x >= w - LINK_W - 6 {
                     if !opened(Popup::Network) {
                         self.open_network();
@@ -1078,6 +1210,11 @@ impl State {
             _ => 0,
         };
         let before = (self.mods, self.locked);
+        // The brightness keys work everywhere, the login screen too: one may need to see it.
+        if down && (code == 224 || code == 225) {
+            self.brightness_key(code == 225);
+            return;
+        }
         if self.greeting() {
             if code == 42 || code == 54 {
                 self.mods = if down { self.mods | 1 } else { self.mods & !1 };
@@ -1137,7 +1274,7 @@ impl State {
                 };
                 if let Ok(child) = Command::new("/bin/sound").args(args).spawn() {
                     self.children.push(child);
-                    self.notify(args.join(" "));
+                    self.flash(args.join(" "));
                 }
                 return;
             }
@@ -1349,6 +1486,12 @@ impl State {
 
     /// A finger held still long enough: a right click where it is.
     fn tick(&mut self) {
+        if let Some((percent, at)) = self.brightness_save {
+            if at.elapsed().as_millis() >= 800 {
+                self.brightness_save = None;
+                self.launch(&["set-setting", "brightness", &percent.to_string()]);
+            }
+        }
         if let Some(p) = self.press.as_mut().filter(|p| p.gesture == touch::Gesture::Pending) {
             if p.when.elapsed().as_millis() >= touch::LONG_MS {
                 p.gesture = touch::Gesture::Long;
@@ -1488,9 +1631,14 @@ impl State {
         if hover(w - LINK_W - SOUND_W - 6, w - LINK_W - 6) || open(Popup::Volume(0, false)) {
             c.round(w - LINK_W - SOUND_W + 4, top + 4, SOUND_W - 12, PANEL_H - 8, 4, 0x474747);
         }
-        if hover(w - LINK_W - 6, w - 50) || open(Popup::Network) {
-            c.round(w - LINK_W - 4, top + 4, LINK_W - 48, PANEL_H - 8, 4, 0x474747);
+        if hover(w - LINK_W - 6, w - 50 - BELL_W) || open(Popup::Network) {
+            c.round(w - LINK_W - 4, top + 4, LINK_W - 48 - BELL_W, PANEL_H - 8, 4, 0x474747);
         }
+        let bell = w - 50 - BELL_W;
+        if hover(bell, w - 50) || open(Popup::Notes) {
+            c.round(bell, top + 4, BELL_W - 2, PANEL_H - 8, 4, 0x474747);
+        }
+        draw_bell(c, bell + 7, top + 8, self.history.quiet, self.history.unread() > 0);
         c.text(w - 10 - self.clock.len() as i32 * glyph_w(), top + 9, &self.clock, 0xdadada);
         if let Some((level, charging)) = self.battery {
             // A battery outline filled to its charge; red when low.
@@ -1653,6 +1801,7 @@ impl State {
                 c.text(mute.x + mute.w + 14, mute.y + 8, "wheel: +/-5", ui::DIM);
             }
             Popup::Network => self.draw_network(c, r),
+            Popup::Notes => self.draw_history(c, r),
             Popup::Desktop(..) => {
                 for (k, label) in DESKTOP_MENU.iter().enumerate() {
                     let y = r.y + 4 + k as i32 * ITEM_H;
@@ -1738,6 +1887,50 @@ impl State {
         }
     }
 
+    /// The notifications popup: a heading with the do-not-disturb switch, the notifications
+    /// newest first with their time, and "Clear all".
+    fn draw_history(&self, c: &mut Canvas, r: ui::Rect) {
+        let hover = |b: ui::Rect| b.has(self.pointer.0, self.pointer.1);
+        let room = |px: i32| (px / glyph_w()).max(0) as usize;
+        let (quiet, clear) = self.notes_buttons(r);
+        c.text(r.x + 16, r.y + 6 + (POP_ROW - GLYPH_H) / 2, "Notifications", ui::TEXT);
+        // The switch: a track lit when on, with a knob at the side that is on.
+        if hover(quiet) {
+            c.round(quiet.x, quiet.y, quiet.w, quiet.h, 4, 0x474747);
+        }
+        c.text(quiet.x + 8, quiet.y + (POP_ROW - GLYPH_H) / 2, "Do not disturb", ui::TEXT);
+        let (sx, sy) = (quiet.x + quiet.w - 40, quiet.y + 8);
+        c.round(sx, sy, 32, 16, 8, if self.history.quiet { ui::ACCENT } else { 0x5a5a5a });
+        c.circle(if self.history.quiet { sx + 24 } else { sx + 8 }, sy + 8, 6, 0xffffff);
+        c.fill(r.x + 10, r.y + NOTE_LIST - 4, r.w - 20, 1, 0x454545);
+        let ly = r.y + NOTE_LIST;
+        if self.history.is_empty() {
+            c.text(r.x + 16, ly + (POP_ROW - GLYPH_H) / 2, "No notifications", ui::DIM);
+        }
+        let time_w = 6 * glyph_w();
+        for (k, note) in self.history.newest_first().skip(self.notes_top).take(NOTE_ROWS as usize).enumerate() {
+            let y = ly + k as i32 * POP_ROW;
+            if hover(ui::Rect { x: r.x, y, w: r.w, h: POP_ROW }) {
+                c.round(r.x + 4, y + 1, r.w - 8, POP_ROW - 2, 4, 0x3a3a3a);
+            }
+            let ty = y + (POP_ROW - GLYPH_H) / 2;
+            c.text(r.x + 14, ty, &note.time, ui::DIM);
+            c.text(r.x + 14 + time_w, ty, &ui::clip(&note.text, room(r.w - 28 - time_w)), ui::TEXT);
+        }
+        // Where the rows shown are among all of them.
+        let all = self.history.len() as i32;
+        if all > NOTE_ROWS {
+            let track = NOTE_ROWS * POP_ROW;
+            c.fill(r.x + r.w - 5, ly + track * self.notes_top as i32 / all, 3, track * NOTE_ROWS / all, 0x5a5a5a);
+        }
+        c.fill(r.x + 10, clear.y - 5, r.w - 20, 1, 0x454545);
+        let colour = if self.history.is_empty() { 0x3a3a3a } else if hover(clear) { 0x5a5a5a } else { ui::BUTTON };
+        ui::button(c, clear, "Clear all", colour);
+        if self.history.quiet {
+            c.text(clear.x + clear.w + 14, clear.y + (POP_ROW - GLYPH_H) / 2, "kept here, not shown", ui::DIM);
+        }
+    }
+
     fn draw_notes(&self, c: &mut Canvas) {
         for (i, (text, _)) in self.notes.iter().enumerate() {
             let width = text.chars().count() as i32 * glyph_w() + 40;
@@ -1778,6 +1971,27 @@ impl State {
 
     fn send_frames(&mut self) {
         self.all_frames();
+    }
+}
+
+/// The bell of the notifications, 16 by 18 from (x, y): crossed out for do not disturb, a
+/// dot when something came that was not looked at yet.
+fn draw_bell(c: &mut Canvas, x: i32, y: i32, quiet: bool, unread: bool) {
+    let colour = if quiet { 0x8a8a8a } else { 0xdadada };
+    // The dome, widening to the rim, then the rim and the clapper.
+    c.circle(x + 8, y + 6, 5, colour);
+    c.fill(x + 3, y + 6, 11, 6, colour);
+    c.fill(x + 1, y + 12, 15, 2, colour);
+    c.fill(x + 6, y + 15, 5, 2, colour);
+    if quiet {
+        for k in 0..18 {
+            c.fill(x + k, y + k, 2, 1, 0x2f2f2f);
+            c.fill(x + k - 1, y + k, 1, 1, colour);
+        }
+    }
+    if unread {
+        c.circle(x + 15, y + 2, 4, 0x2f2f2f);
+        c.circle(x + 15, y + 2, 3, ui::WARN);
     }
 }
 
@@ -2172,6 +2386,11 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
         popup: None,
         search: String::new(),
         battery: panel::battery(),
+        history: history::History::default(),
+        notes_top: 0,
+        backlight: light::Backlight::find(std::path::Path::new(light::BACKLIGHTS)),
+        brightness_save: None,
+        warm: None,
     };
     // Typed at the console, it is the console's root. At boot, ask who is there, unless
     // there is only an open root account.
@@ -2192,6 +2411,7 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
     let mut asked = Instant::now();
     let mut scanned = Instant::now();
     state.clock = clock();
+    state.read_night_light();
     (state.link, state.signal) = panel::link();
     let mut events = Vec::new();
     while !state.quit {
@@ -2287,6 +2507,8 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
                 state.resized(screen);
             }
             lock_after = setting(state.session.as_ref().map(|s| s.user.home.as_str()), "lock=").and_then(|v| v.parse().ok()).or(Some(10));
+            // Also turns the evening schedule on and off as the clock passes its hours.
+            state.read_night_light();
         }
         if state.dirty {
             state.dirty = false;
@@ -2295,7 +2517,9 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
             if let Some(area) = state.shot.take() {
                 state.save_shot(&canvas, area);
             }
-            output.present(&back);
+            // The night light is laid over only on the way to the screen: the picture kept
+            // in `back`, which screenshots are taken from, stays true to its colours.
+            output.present(&back, state.warm);
             state.send_frames();
         }
         display.flush_clients().map_err(|e| e.to_string())?;
@@ -2306,4 +2530,22 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
     }
     let _ = std::fs::remove_file(SOCKET);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_words_name_menu_entries() {
+        // A renamed entry would quietly lose its other words.
+        for (label, _) in panel::MENU_WORDS {
+            assert!(MENU.iter().any(|m| m.0 == label), "{} is not in the menu", label);
+        }
+        let labels: Vec<&str> = MENU.iter().map(|m| m.0).collect();
+        for (typed, wanted) in [("konsol", "Terminal"), ("berkas", "File explorer"), ("files", "File explorer"), ("pengaturan", "Settings"), ("terminal", "Terminal")] {
+            let first = panel::find_entries(&labels, typed).first().map(|&i| MENU[i].0);
+            assert_eq!(first, Some(wanted), "typed {}", typed);
+        }
+    }
 }

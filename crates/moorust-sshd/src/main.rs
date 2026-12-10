@@ -4,6 +4,10 @@ mod accounts_cli;
 use moorust_users as users;
 mod ssh_config;
 mod ssh_client;
+mod scp;
+mod sftp_client;
+mod sftp_proto;
+mod sftp_server;
 
 use std::collections::HashMap;
 use std::env;
@@ -13,7 +17,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use russh::keys::ssh_encoding::bytes::Bytes;
 use russh::keys::ssh_key::{PrivateKey, PublicKey};
@@ -24,10 +28,74 @@ use russh::server::{
 use russh::{Channel, ChannelId, Pty};
 use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
 use rustix::termios::{tcsetwinsize, Winsize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 const HOST_KEY_PATH: &str = "/etc/ssh/ssh_host_ed25519_key";
+
+/// Where sshd listens and finds its files. The defaults are the real system; the options
+/// exist so the tests can run a private sshd as an ordinary user on 127.0.0.1 (only whoever
+/// starts sshd chooses them, so they grant nothing to anyone logging in).
+struct Options {
+    listen: String,
+    port: u16,
+    host_key: String,
+    /// Accounts from this passwd-style file instead of /etc/passwd.
+    passwd: Option<String>,
+    log: String,
+    /// Put in front of PATH for commands (so the tests find our own `scp`).
+    path_prefix: Option<String>,
+}
+
+static OPTIONS: OnceLock<Options> = OnceLock::new();
+
+fn options() -> &'static Options {
+    OPTIONS.get_or_init(|| Options {
+        listen: "0.0.0.0".into(),
+        port: 22,
+        host_key: HOST_KEY_PATH.into(),
+        passwd: None,
+        log: "/var/log/sshd.log".into(),
+        path_prefix: None,
+    })
+}
+
+fn parse_options(args: &[String]) -> Result<Options, String> {
+    let mut o = Options {
+        listen: "0.0.0.0".into(),
+        port: 22,
+        host_key: HOST_KEY_PATH.into(),
+        passwd: None,
+        log: "/var/log/sshd.log".into(),
+        path_prefix: None,
+    };
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut value = || it.next().cloned().ok_or(format!("{} needs a value", a));
+        match a.as_str() {
+            "-p" | "--port" => o.port = value()?.parse().map_err(|_| "bad port".to_string())?,
+            "-b" | "--listen" => o.listen = value()?,
+            "-h" | "--host-key" => o.host_key = value()?,
+            "--passwd" => o.passwd = Some(value()?),
+            "--log" => o.log = value()?,
+            "--path" => o.path_prefix = Some(value()?),
+            "--help" => {
+                return Err("usage: sshd [-p PORT] [-b ADDRESS] [-h HOST_KEY] [--log FILE] [--passwd FILE] [--path DIR]".into())
+            }
+            other => return Err(format!("unknown option {}", other)),
+        }
+    }
+    Ok(o)
+}
+
+/// The account of someone logging in (from --passwd when given, normally /etc/passwd).
+fn account(name: &str) -> Option<users::User> {
+    match &options().passwd {
+        Some(file) => users::parse(&fs::read_to_string(file).ok()?).into_iter().find(|u| u.name == name),
+        None => users::lookup(name),
+    }
+}
+
 fn load_authorized_keys(user: &users::User) -> Vec<PublicKey> {
     let contents: String = users::authorized_keys(user).into_iter().map(|s| s + "\n").collect();
     contents
@@ -39,24 +107,25 @@ fn load_authorized_keys(user: &users::User) -> Vec<PublicKey> {
 }
 
 fn is_key_authorized(user: &str, candidate: &PublicKey) -> bool {
-    users::lookup(user).is_some_and(|u| load_authorized_keys(&u)
+    account(user).is_some_and(|u| load_authorized_keys(&u)
         .iter()
         .any(|k| k.key_data() == candidate.key_data()))
 }
 
 fn load_or_generate_host_key() -> PrivateKey {
-    if let Ok(pem) = fs::read_to_string(HOST_KEY_PATH) {
+    let path = options().host_key.as_str();
+    if let Ok(pem) = fs::read_to_string(path) {
         if let Ok(key) = PrivateKey::from_openssh(&pem) {
             return key;
         }
     }
     let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
         .expect("failed to generate Ed25519 host key");
-    if let Some(parent) = Path::new(HOST_KEY_PATH).parent() {
+    if let Some(parent) = Path::new(path).parent() {
         let _ = fs::create_dir_all(parent);
     }
     if let Ok(pem) = key.to_openssh(russh::keys::ssh_key::LineEnding::LF) {
-        if let Err(e) = users::write_private(HOST_KEY_PATH, pem.as_bytes()) {
+        if let Err(e) = users::write_private(path, pem.as_bytes()) {
             eprintln!("[sshd] cannot save host key: {}", e);
         }
     }
@@ -120,7 +189,7 @@ fn audit(text: String) {
     let file = fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open("/var/log/sshd.log");
+        .open(&options().log);
     if let Ok(mut f) = file {
         if f.metadata().is_ok_and(|m| m.len() > 1 << 20) {
             let _ = f.set_len(0);
@@ -181,7 +250,7 @@ impl SshHandler {
             .map_err(|e| format!("open slave {}: {}", slave_path, e))?;
         let slave_raw = slave_file.as_raw_fd();
 
-        let account = users::lookup(&self.user).ok_or("no such account")?;
+        let account = account(&self.user).ok_or("no such account")?;
         let mut cmd = Command::new("/bin/sh");
         let _ = fs::create_dir_all(&account.home);
         if account.uid != 0 {
@@ -265,6 +334,119 @@ impl SshHandler {
             },
         );
         Ok(())
+    }
+}
+
+impl SshHandler {
+    /// Run `command` with `sh -c` (an exec request), or the SFTP server when None, for this
+    /// channel: as the logged-in user, never as root unless that user is root. The uid/gid
+    /// switch happens in the child before exec, so the command's first file access is
+    /// already made with the user's rights.
+    fn start_command(&mut self, channel: ChannelId, session: &mut Session, command: Option<String>) {
+        let handle = session.handle();
+        let sftp = command.is_none();
+        let Some(account) = account(&self.user) else {
+            // The account vanished after login: run nothing (certainly not as root).
+            tokio::spawn(async move {
+                let msg = Bytes::from_static(b"sshd: this account no longer exists\n");
+                handle.extended_data(channel, 1, msg).await.ok();
+                handle.exit_status_request(channel, 1).await.ok();
+                handle.close(channel).await.ok();
+            });
+            return;
+        };
+        let mut cmd = match command {
+            Some(c) => {
+                let mut cmd = tokio::process::Command::new("/bin/sh");
+                cmd.args(["-c", &c]);
+                cmd
+            }
+            None => {
+                // Our own binary, by the kernel's link to it: right even while an update
+                // replaces /bin/sshd, and the same build as this sshd.
+                let exe = if Path::new("/proc/self/exe").exists() { "/proc/self/exe" } else { "/bin/sshd" };
+                let mut cmd = tokio::process::Command::new(exe);
+                cmd.arg0("sftp-server");
+                cmd
+            }
+        };
+        let path = match &options().path_prefix {
+            Some(p) => format!("{}:/bin:/data/bin:/data/dev/bin:/usr/bin", p),
+            None => "/bin:/data/bin:/data/dev/bin:/usr/bin".to_string(),
+        };
+        // Start in the home directory (or / if it is missing, rather than not at all).
+        let home = if Path::new(&account.home).is_dir() { account.home.as_str() } else { "/" };
+        cmd.env("PATH", path)
+            .env("HOME", &account.home)
+            .env("USER", &account.name)
+            .env("LOGNAME", &account.name)
+            .current_dir(home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(false);
+        if account.uid != 0 {
+            // SAFETY: setgroups only drops privileges before exec (std also clears the
+            // supplementary groups when it switches uid as root; this is belt and braces).
+            unsafe { cmd.pre_exec(|| { libc::setgroups(0, std::ptr::null()); Ok(()) }) };
+            cmd.uid(account.uid).gid(account.gid);
+        }
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                let msg = format!("sshd: exec failed: {}\n", e).into_bytes();
+                tokio::spawn(async move {
+                    handle.extended_data(channel, 1, Bytes::from(msg)).await.ok();
+                    handle.exit_status_request(channel, 127).await.ok();
+                    handle.close(channel).await.ok();
+                });
+                return;
+            }
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        self.inputs.insert(channel, tx);
+        if let Some(mut stdin) = child.stdin.take() {
+            tokio::spawn(async move {
+                while let Some(data) = rx.recv().await {
+                    if stdin.write_all(&data).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        let out = child.stdout.take().map(|o| tokio::spawn(forward(o, handle.clone(), channel, false)));
+        // The SFTP server's error output is its log of what was done: into sshd.log, under
+        // the user's name (it cannot write the log itself, it runs as the user).
+        let err = child.stderr.take().map(|e| {
+            if sftp {
+                tokio::spawn(log_lines(e, format!("sftp {:?}:", self.user)))
+            } else {
+                tokio::spawn(forward(e, handle.clone(), channel, true))
+            }
+        });
+        tokio::spawn(async move {
+            let code = child.wait().await.ok().and_then(|s| s.code()).unwrap_or(255);
+            for task in [out, err].into_iter().flatten() {
+                task.await.ok();
+            }
+            handle.exit_status_request(channel, code as u32).await.ok();
+            handle.eof(channel).await.ok();
+            handle.close(channel).await.ok();
+        });
+    }
+}
+
+/// Copy a child's lines into the log, made harmless: no control characters (a file name
+/// with a newline cannot fake a log line) and no endless lines.
+async fn log_lines(from: impl tokio::io::AsyncRead + Unpin, prefix: String) {
+    let mut reader = tokio::io::BufReader::new(from);
+    let mut buf = Vec::new();
+    while reader.read_until(b'\n', &mut buf).await.is_ok_and(|n| n > 0) {
+        let text: String = String::from_utf8_lossy(&buf).chars().filter(|c| !c.is_control()).take(500).collect();
+        if !text.is_empty() {
+            audit(format!("{} {}", prefix, text));
+        }
+        buf.clear();
     }
 }
 
@@ -382,58 +564,28 @@ impl russh::server::Handler for SshHandler {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         let cmd_str = String::from_utf8_lossy(data).into_owned();
+        // Legacy scp (`scp -t PATH` receives, `scp -f PATH` sends) is a file transfer: note it.
+        if cmd_str.trim_start().starts_with("scp ") {
+            audit(format!("scp for {:?} from {}: {:?}", self.user, self.peer, cmd_str));
+        }
         session.channel_success(channel)?;
-        let handle = session.handle();
-        let account = users::lookup(&self.user).unwrap_or(users::User { name: "root".into(), uid: 0, gid: 0, home: "/root".into() });
-        let mut command = tokio::process::Command::new("/bin/sh");
-        command
-            .args(["-c", &cmd_str])
-            .env("PATH", "/bin:/data/bin:/data/dev/bin:/usr/bin")
-            .env("HOME", &account.home)
-            .env("USER", &account.name)
-            .env("LOGNAME", &account.name)
-            .current_dir(&account.home)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if account.uid != 0 {
-            // SAFETY: setgroups only drops privileges before exec.
-            unsafe { command.pre_exec(|| { libc::setgroups(0, std::ptr::null()); Ok(()) }) };
-            command.uid(account.uid).gid(account.gid);
+        self.start_command(channel, session, Some(cmd_str));
+        Ok(())
+    }
+
+    async fn subsystem_request(
+        &mut self,
+        channel: ChannelId,
+        name: &str,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if name != "sftp" {
+            session.channel_failure(channel)?;
+            return Ok(());
         }
-        let spawned = command.spawn();
-        let mut child = match spawned {
-            Ok(child) => child,
-            Err(e) => {
-                let msg = format!("sshd: exec failed: {}\n", e).into_bytes();
-                handle.extended_data(channel, 1, Bytes::from(msg)).await.ok();
-                handle.exit_status_request(channel, 127).await.ok();
-                handle.close(channel).await.ok();
-                return Ok(());
-            }
-        };
-        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        self.inputs.insert(channel, tx);
-        if let Some(mut stdin) = child.stdin.take() {
-            tokio::spawn(async move {
-                while let Some(data) = rx.recv().await {
-                    if stdin.write_all(&data).await.is_err() {
-                        break;
-                    }
-                }
-            });
-        }
-        let out = child.stdout.take().map(|o| tokio::spawn(forward(o, handle.clone(), channel, false)));
-        let err = child.stderr.take().map(|e| tokio::spawn(forward(e, handle.clone(), channel, true)));
-        tokio::spawn(async move {
-            let code = child.wait().await.ok().and_then(|s| s.code()).unwrap_or(255);
-            for task in [out, err].into_iter().flatten() {
-                task.await.ok();
-            }
-            handle.exit_status_request(channel, code as u32).await.ok();
-            handle.eof(channel).await.ok();
-            handle.close(channel).await.ok();
-        });
+        audit(format!("sftp session for {:?} from {}", self.user, self.peer));
+        session.channel_success(channel)?;
+        self.start_command(channel, session, None);
         Ok(())
     }
 
@@ -448,6 +600,16 @@ impl russh::server::Handler for SshHandler {
         } else if let Some(input) = self.inputs.get(&channel) {
             let _ = input.send(data.to_vec());
         }
+        Ok(())
+    }
+
+    async fn channel_close(
+        &mut self,
+        channel: ChannelId,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        // A client may close without sending EOF first: let the command see its input end.
+        self.inputs.remove(&channel);
         Ok(())
     }
 
@@ -483,8 +645,23 @@ async fn main() {
         "login" => std::process::exit(password::run_login()),
         "adduser" => std::process::exit(accounts_cli::run_adduser(&args)),
         "deluser" => std::process::exit(accounts_cli::run_deluser(&args)),
+        "sftp-server" => std::process::exit(sftp_server::run(&args)),
+        "sftp" => std::process::exit(sftp_client::run_sftp(&args).await),
+        // One `scp` for both roles, as in OpenSSH: -t/-f is the far end of a copy.
+        "scp" if scp::is_server(&args) => std::process::exit(scp::serve(&args)),
+        "scp" => std::process::exit(sftp_client::run_scp(&args).await),
         _ => {}
     }
+    match parse_options(&args) {
+        Ok(o) => {
+            let _ = OPTIONS.set(o);
+        }
+        Err(e) => {
+            eprintln!("sshd: {}", e);
+            std::process::exit(2);
+        }
+    }
+    let opts = options();
 
     let host_key = load_or_generate_host_key();
     let config = Arc::new(russh::server::Config {
@@ -495,19 +672,21 @@ async fn main() {
         ..Default::default()
     });
 
-    let key_count = users::lookup("root").map_or(0, |u| load_authorized_keys(&u).len());
+    let key_count = account("root").map_or(0, |u| load_authorized_keys(&u).len());
     // To the log, not the screen: the console may already show a prompt.
-    if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open("/var/log/sshd.log") {
+    if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(&opts.log) {
         use std::io::Write;
         let _ = writeln!(
             log,
-            "[sshd] listening on 0.0.0.0:22 (user=root, authorized_keys={}, password login {})",
+            "[sshd] listening on {}:{} (user=root, authorized_keys={}, password login {})",
+            opts.listen,
+            opts.port,
             key_count,
             if password::is_set() { "on" } else { "off" }
         );
     }
     let mut server = SshServer;
-    if let Err(e) = server.run_on_address(config, ("0.0.0.0", 22)).await {
+    if let Err(e) = server.run_on_address(config, (opts.listen.as_str(), opts.port)).await {
         eprintln!("[sshd] server error: {}", e);
         std::process::exit(1);
     }

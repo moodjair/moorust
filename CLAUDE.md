@@ -25,7 +25,7 @@ v0.8.0 Complete (MooRust CLI): server features (`service`, `box`, logs, SNTP, co
   - `moorust-init` (`/init`)
   - `moorust-sh` (`/bin/sh` with history & Tab-complete + coreutils and `nano`/`mc`/`top`/`less` applets linked into `/bin`)
   - `moorust-net` (`/bin/netctl` + symlinks: `ifconfig`, `ip`, `route`, `netstat`, `ss`, `arp`, `ping`, `wget`, ... see `netctl help`)
-  - `moorust-sshd` (`/bin/sshd` + symlinks `/bin/ssh`, `/bin/ssh-keygen`, `passwd`, `login`)
+  - `moorust-sshd` (`/bin/sshd` + symlinks `/bin/ssh`, `/bin/ssh-keygen`, `passwd`, `login`, `scp`, `sftp`, `sftp-server`). The SFTP subsystem and `scp -t/-f` run after the switch to the user's uid; keep it that way (nothing in sshd touches user paths as root). `sshd -p PORT -b 127.0.0.1 -h KEY --passwd FILE --log FILE --path DIR` runs a private sshd for tests, without root.
   - `moorust-svc` (`/bin/svc` + symlinks `service`, `svcd`, `ntp`)
   - `moorust-box` (`/bin/box`, containers)
   - `moorust-os` (`/bin/moorust`: `install`, `update`, `status`, `rollback`, `confirm`)

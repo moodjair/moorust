@@ -64,10 +64,19 @@ pub fn helper(folder: &str) -> Result<(), String> {
             return Ok(());
         }
         let url = String::from_utf8_lossy(&buffer[..n as usize]).into_owned();
-        match fetch(&url, Path::new(folder)) {
-            Ok(name) => ipc::notify(&format!("Downloaded {}", name)),
-            Err(e) => ipc::notify(&e),
-        }
+        let news = match fetch(&url, Path::new(folder)) {
+            Ok(name) => {
+                ipc::notify(&format!("Downloaded {}", name));
+                format!("done\t{}", name)
+            }
+            Err(e) => {
+                ipc::notify(&e);
+                format!("failed\t{}", file_name(&url))
+            }
+        };
+        // Tell the browser too, for its download bar; it may be gone already.
+        // SAFETY: sending bytes on standard input, which is the browser's socket.
+        unsafe { libc::send(0, news.as_ptr().cast(), news.len(), libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT) };
     }
 }
 

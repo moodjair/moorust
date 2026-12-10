@@ -377,11 +377,18 @@ Compositor Wayland sendiri (`crates/moorust-desk`, Rust, tanpa libwayland/xkbcom
 
 
 ## Browser (Servo)
-Menu "Web browser" (atau `desk browser [URL]`). Dipasang terpisah: `sudo desk browser install URL|BERKAS` (bundel dari `scripts/build-browser.sh`). Tab (Ctrl+T, Ctrl+W, Ctrl+Tab), `<` `>` `R`, address bar (Ctrl+L), kata biasa dicari di DuckDuckGo.
+Menu "Web browser" (atau `desk browser [URL]`). Dipasang terpisah: `sudo desk browser install URL|BERKAS` (bundel dari `scripts/build-browser.sh`). Tampilan dan pintasan mengikuti Chrome, warna Mint-Y-Darker.
 
-- Bookmark: `*` atau Ctrl+D; daftar: `B` atau Ctrl+B. Riwayat: `H` atau Ctrl+H.
-- Unduhan ke `~/Downloads` (sesi root: `/data/downloads`): otomatis untuk tautan arsip/installer/dokumen (dikenali dari ekstensi), atau `Save` / Ctrl+S untuk alamat yang sedang dibuka.
-- Cookie, bookmark, dan riwayat per user di `/data/browser-profile/NAMA`.
+- **Tab**: Ctrl+T (halaman tab baru: kotak cari dan situs yang paling sering dibuka), Ctrl+W, Ctrl+Tab / Ctrl+Shift+Tab, Ctrl+1..8, Ctrl+9 (tab terakhir), Ctrl+Shift+T (buka lagi tab yang ditutup). Klik tengah menutup tab; klik kanan tab: muat ulang, duplikat, tutup tab lain. Ikon situs dan putaran saat memuat.
+- **Address bar** (Ctrl+L, F6, Alt+D): alamat atau kata yang dicari (DuckDuckGo, Google, Bing, Startpage; pilih di Settings), saran dari bookmark dan riwayat (panah atas/bawah), gembok untuk https dan "Not secure" untuk http, Alt+Enter membuka di tab baru.
+- **Navigasi**: Back/Forward (Alt+kiri/kanan), Reload (F5, Ctrl+R) yang menjadi Stop saat memuat (Esc), Home (Alt+Home; halaman awal di Settings).
+- **Bookmark**: bintang di address bar atau Ctrl+D; bilah bookmark di bawahnya (Ctrl+Shift+B), Ctrl+Shift+O untuk daftar.
+- **Halaman sendiri**: `about:newtab`, `about:history` (Ctrl+H), `about:downloads` (Ctrl+J), `about:bookmarks`, `about:settings` (mesin pencari, halaman awal, bilah bookmark, hapus riwayat).
+- **Cari di halaman** (Ctrl+F, Enter/F3 berikutnya, Shift+Enter sebelumnya), **zoom** (Ctrl+plus/minus/0, Ctrl+gulir; persentase tampil di address bar), **layar penuh** F11, menu ⋮ di kanan.
+- **Klik kanan halaman**: buka tautan di tab baru, salin/simpan tautan, buka/simpan/salin gambar, potong/salin/tempel di kolom isian, back/forward/reload, simpan, bookmark. Ctrl+klik atau klik tengah membuka tautan di tab belakang. Tooltip alamat tautan di kiri bawah.
+- **Unduhan** ke `~/Downloads` (sesi root: `/data/downloads`): otomatis untuk tautan arsip/installer/dokumen (dikenali dari ekstensi), Ctrl+S untuk alamat yang sedang dibuka; bilah unduhan di bawah seperti Chrome ("Show all", klik untuk membuka).
+- Dropdown `<select>` dan dialog `alert`/`confirm` halaman ditampilkan oleh browser.
+- Cookie, bookmark, riwayat, dan pengaturan per user di `/data/browser-profile/NAMA`.
 
 ## Dua edisi ISO
 | Edisi | Perintah | Hasil (`build/`) |

@@ -233,7 +233,7 @@ impl Viewer {
 /// Show a regular file until the user quits. The terminal must already be raw.
 pub fn view(path: &str) -> io::Result<()> {
     let mut data = Vec::new();
-    File::open(path)?.take(LIMIT + 1).read_to_end(&mut data)?;
+    File::open(crate::unicode::to_os(path))?.take(LIMIT + 1).read_to_end(&mut data)?;
     let truncated = data.len() as u64 > LIMIT;
     data.truncate(LIMIT as usize);
     let mut v = Viewer {

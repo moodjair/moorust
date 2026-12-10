@@ -2,6 +2,8 @@
 
 use noto_sans_mono_bitmap::{get_raster, get_raster_width, FontWeight, RasterHeight};
 
+use crate::unicode::char_width;
+
 pub const GLYPH_H: i32 = 16;
 
 pub fn glyph_w() -> i32 {
@@ -36,12 +38,39 @@ impl Canvas<'_> {
         }
     }
 
+    /// Draw one character with its top left corner at (x, y). Wide characters (CJK,
+    /// emoji) take two cells.
     pub fn glyph(&mut self, x: i32, y: i32, c: char, fg: u32, bold: bool) {
+        self.glyph_cells(x, y, c, fg, bold, char_width(c).max(1) as i32);
+    }
+
+    /// As `glyph`, in `cells` cells: a terminal gives a wide character one cell
+    /// when its right half has been written over.
+    pub fn glyph_cells(&mut self, x: i32, y: i32, c: char, fg: u32, bold: bool, cells: i32) {
         if self.line_art(x, y, c, fg) {
             return;
         }
         let weight = if bold { FontWeight::Bold } else { FontWeight::Regular };
-        // Marks that command line programs use, not in the font: the nearest plain character.
+        if let Some(r) = get_raster(c, weight, RasterHeight::Size16) {
+            for (dy, line) in r.raster().iter().enumerate() {
+                for (dx, &a) in line.iter().enumerate() {
+                    self.blend(x + dx as i32, y + dy as i32, fg, a as u32);
+                }
+            }
+            return;
+        }
+        if let Some(i) = extra_glyph(c) {
+            // These have no bold drawing; a second copy one pixel over stands in.
+            for shift in 0..=bold as i32 {
+                for p in 0..GLYPH_H * 7 {
+                    let byte = EXTRA[extra_offset(i) + p as usize / 2];
+                    let a = if p % 2 == 0 { byte >> 4 } else { byte & 15 } as u32 * 17;
+                    self.blend(x + shift + p % 7, y + p / 7, fg, a);
+                }
+            }
+            return;
+        }
+        // Marks that command line programs use, not in any font here: the nearest plain character.
         let near = match c {
             '❯' | '›' | '▶' | '►' | '▸' | '➜' | '→' => '>',
             '❮' | '‹' | '◀' | '◂' | '←' => '<',
@@ -50,31 +79,76 @@ impl Canvas<'_> {
             '↑' => '^',
             '✗' | '✘' | '✕' => 'x',
             '…' => '~',
-            c => c,
+            _ => return self.missing(x, y, fg, cells),
         };
-        let Some(r) = get_raster(c, weight, RasterHeight::Size16).or_else(|| get_raster(near, weight, RasterHeight::Size16)).or_else(|| get_raster('?', weight, RasterHeight::Size16)) else {
-            return;
-        };
-        for (dy, line) in r.raster().iter().enumerate() {
-            for (dx, &a) in line.iter().enumerate() {
-                let (px, py) = (x + dx as i32, y + dy as i32);
-                if a == 0 || px < 0 || py < 0 || px >= self.w || py >= self.h {
-                    continue;
-                }
-                let at = (py * self.w + px) as usize;
-                self.px[at] = mix(self.px[at], fg, a as u32);
-            }
-        }
+        self.glyph_cells(x, y, near, fg, bold, 1);
     }
 
-    /// The font has no box drawing characters, which mc and top use; draw them as lines.
+    /// A character no font here has (CJK, emoji, rare scripts): a hollow box as wide
+    /// as the character, so the text around it keeps its place.
+    fn missing(&mut self, x: i32, y: i32, fg: u32, cells: i32) {
+        let colour = mix(fg, 0, 96);
+        let (w, top, bottom) = (cells * glyph_w() - 2, y + 3, y + GLYPH_H - 3);
+        self.fill(x + 1, top, w, 1, colour);
+        self.fill(x + 1, bottom - 1, w, 1, colour);
+        self.fill(x + 1, top, 1, bottom - top, colour);
+        self.fill(x + w, top, 1, bottom - top, colour);
+    }
+
+    /// The font has no box drawing, block or braille characters, which mc, top and
+    /// graphs use; draw them so that they join up from cell to cell.
     fn line_art(&mut self, x: i32, y: i32, c: char, fg: u32) -> bool {
         let (w, h) = (glyph_w(), GLYPH_H);
+        let u = c as u32;
         match c {
-            '█' => self.fill(x, y, w, h, fg),
+            '░' | '▒' | '▓' => {
+                // A dot pattern, denser for each step.
+                let keep = match c {
+                    '░' => 1,
+                    '▒' => 2,
+                    _ => 3,
+                };
+                for dy in 0..h {
+                    for dx in 0..w {
+                        if (dx + dy * 3) % 4 < keep {
+                            self.blend(x + dx, y + dy, fg, 255);
+                        }
+                    }
+                }
+            }
+            // Lower eighths, then left eighths.
+            '\u{2581}'..='\u{2588}' => {
+                let n = (u - 0x2580) as i32;
+                self.fill(x, y + h - h * n / 8, w, h * n / 8, fg);
+            }
+            '\u{2589}'..='\u{258f}' => {
+                let n = (0x2590 - u) as i32;
+                self.fill(x, y, (w * n + 4) / 8, h, fg);
+            }
             '▀' => self.fill(x, y, w, h / 2, fg),
-            '▄' => self.fill(x, y + h / 2, w, h / 2, fg),
-            '░' | '▒' | '▓' => self.fill(x + 1, y + 2, w - 2, h - 4, mix(fg, 0, 128)),
+            '▐' => self.fill(x + w / 2, y, w - w / 2, h, fg),
+            '▔' => self.fill(x, y, w, h / 8, fg),
+            '▕' => self.fill(x + w - w / 8 - 1, y, w / 8 + 1, h, fg),
+            // Quadrants: which of upper left, upper right, lower left, lower right are lit.
+            '\u{2596}'..='\u{259f}' => {
+                let bits = [0b0010, 0b0001, 0b1000, 0b1011, 0b1001, 0b1110, 0b1101, 0b0100, 0b0110, 0b0111][(u - 0x2596) as usize];
+                let (hw, hh) = (w / 2, h / 2);
+                for (i, (qx, qy, qw, qh)) in [(0, 0, hw, hh), (hw, 0, w - hw, hh), (0, hh, hw, h - hh), (hw, hh, w - hw, h - hh)].into_iter().enumerate() {
+                    if bits & (8 >> i) != 0 {
+                        self.fill(x + qx, y + qy, qw, qh, fg);
+                    }
+                }
+            }
+            // Braille: eight dots, two columns of four; bit n is dot n+1.
+            '\u{2800}'..='\u{28ff}' => {
+                let bits = u - 0x2800;
+                const DOTS: [(i32, i32); 8] = [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2), (0, 3), (1, 3)];
+                for (i, (col, row)) in DOTS.iter().enumerate() {
+                    if bits & (1 << i) != 0 {
+                        self.fill(x + 1 + col * 3, y + 2 + row * 4, 2, 2, fg);
+                    }
+                }
+            }
             _ => {
                 let Some(sides) = box_sides(c) else { return false };
                 let (mx, my) = (x + w / 2, y + h / 2);
@@ -95,12 +169,73 @@ impl Canvas<'_> {
         true
     }
 
+    /// Draw a line of text. Wide characters take two cells; a combining accent is
+    /// joined to the letter before it where Unicode has the pair as one character
+    /// (decomposed "café" from a Mac), and left out where it has not.
     pub fn text(&mut self, mut x: i32, y: i32, text: &str, fg: u32) {
-        for c in text.chars() {
+        for c in composed(text) {
             self.glyph(x, y, c, fg, false);
-            x += glyph_w();
+            x += char_width(c) as i32 * glyph_w();
         }
     }
+}
+
+/// Width in pixels of a line drawn by `Canvas::text`.
+pub fn text_width(text: &str) -> i32 {
+    composed(text).map(|c| char_width(c) as i32).sum::<i32>() * glyph_w()
+}
+
+/// `text` with letter + accent pairs composed and other zero-width characters dropped.
+fn composed(text: &str) -> impl Iterator<Item = char> + '_ {
+    let mut chars = text.chars().peekable();
+    std::iter::from_fn(move || loop {
+        let mut c = chars.next()?;
+        if char_width(c) == 0 && !c.is_control() {
+            continue;
+        }
+        while let Some(&m) = chars.peek().filter(|&&m| char_width(m) == 0 && !m.is_control()) {
+            chars.next();
+            c = compose(c, m).unwrap_or(c);
+        }
+        return Some(c);
+    })
+}
+
+mod table {
+    include!("compose_table.rs");
+}
+
+/// The single character for `base` followed by the combining mark `mark`, if any.
+pub fn compose(base: char, mark: char) -> Option<char> {
+    let key = (u16::try_from(base as u32).ok()?, u16::try_from(mark as u32).ok()?);
+    let i = table::COMPOSE.binary_search_by(|e| (e.0, e.1).cmp(&key)).ok()?;
+    char::from_u32(table::COMPOSE[i].2 as u32)
+}
+
+/// Glyphs the font crate lacks (Greek, Cyrillic, symbols...), made by
+/// scripts/gen-glyphs.py: a count, the code points, then 7x16 pixels at 4 bits each.
+static EXTRA: &[u8] = include_bytes!("../assets/glyphs.bin");
+
+fn extra_count() -> usize {
+    u16::from_le_bytes([EXTRA[0], EXTRA[1]]) as usize
+}
+
+fn extra_offset(i: usize) -> usize {
+    2 + 4 * extra_count() + i * GLYPH_H as usize * 7 / 2
+}
+
+fn extra_glyph(c: char) -> Option<usize> {
+    let at = |i: usize| u32::from_le_bytes(EXTRA[2 + 4 * i..6 + 4 * i].try_into().unwrap_or_default());
+    let (mut lo, mut hi) = (0, extra_count());
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        match at(mid).cmp(&(c as u32)) {
+            std::cmp::Ordering::Equal => return Some(mid),
+            std::cmp::Ordering::Less => lo = mid + 1,
+            std::cmp::Ordering::Greater => hi = mid,
+        }
+    }
+    None
 }
 
 impl Canvas<'_> {

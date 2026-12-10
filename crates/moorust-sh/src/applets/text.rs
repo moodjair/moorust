@@ -43,50 +43,74 @@ pub fn run(name: &str, args: &[String]) -> Option<Res> {
 }
 
 /// Interpret backslash escapes. The flag is true when `\c` asked to stop output.
+/// `\0NNN` (and `\NNN` in a printf format or `tr` set, see `unescape_octal`) and
+/// `\xHH` give bytes, not characters, so `printf 'caf\303\251'` prints "café" as
+/// in other shells. Bytes that are not valid UTF-8 become stand-ins (see `unicode`)
+/// and go out unchanged.
 fn unescape(s: &str) -> (String, bool) {
-    let mut out = String::new();
+    unescape_with(s, false)
+}
+
+/// As `unescape`, also taking `\NNN` without the leading zero (printf formats, `tr`).
+fn unescape_octal(s: &str) -> (String, bool) {
+    unescape_with(s, true)
+}
+
+fn unescape_with(s: &str, bare_octal: bool) -> (String, bool) {
+    let mut out: Vec<u8> = Vec::new();
     let mut it = s.chars().peekable();
+    let push = |out: &mut Vec<u8>, c: char| out.extend_from_slice(&crate::unicode::to_bytes(c.encode_utf8(&mut [0; 4])));
+    let number = |radix: u32, max: usize, first: u32, it: &mut std::iter::Peekable<std::str::Chars>| {
+        let mut v = first;
+        for _ in 0..max {
+            match it.peek().and_then(|d| d.to_digit(radix)) {
+                Some(d) => {
+                    v = v * radix + d;
+                    it.next();
+                }
+                None => break,
+            }
+        }
+        v
+    };
     while let Some(c) = it.next() {
         if c != '\\' {
-            out.push(c);
+            push(&mut out, c);
             continue;
         }
-        let mut number = |radix: u32, max: usize, it: &mut std::iter::Peekable<std::str::Chars>| {
-            let mut v = 0;
-            for _ in 0..max {
-                match it.peek().and_then(|d| d.to_digit(radix)) {
-                    Some(d) => {
-                        v = v * radix + d;
-                        it.next();
-                    }
-                    None => break,
-                }
-            }
-            out.extend(char::from_u32(v));
-        };
         match it.next() {
-            Some('0') => number(8, 3, &mut it),
-            Some('x') => number(16, 2, &mut it),
-            Some('c') => return (out, true),
+            Some('0') if !bare_octal => out.push(number(8, 3, 0, &mut it) as u8),
+            Some(d @ '0'..='7') if bare_octal => out.push(number(8, 2, d as u32 - '0' as u32, &mut it) as u8),
+            Some('x') => out.push(number(16, 2, 0, &mut it) as u8),
+            Some(u @ ('u' | 'U')) => {
+                let v = number(16, if u == 'u' { 4 } else { 8 }, 0, &mut it);
+                push(&mut out, char::from_u32(v).unwrap_or('\u{fffd}'));
+            }
+            Some('c') => return (crate::unicode::from_bytes(&out), true),
             Some(e) => match e {
-                'n' => out.push('\n'),
-                't' => out.push('\t'),
-                'r' => out.push('\r'),
-                'e' => out.push('\x1b'),
-                'a' => out.push('\x07'),
-                'b' => out.push('\x08'),
-                'f' => out.push('\x0c'),
-                'v' => out.push('\x0b'),
-                '\\' => out.push('\\'),
+                'n' => out.push(b'\n'),
+                't' => out.push(b'\t'),
+                'r' => out.push(b'\r'),
+                'e' => out.push(0x1b),
+                'a' => out.push(7),
+                'b' => out.push(8),
+                'f' => out.push(0x0c),
+                'v' => out.push(0x0b),
+                '\\' => out.push(b'\\'),
                 o => {
-                    out.push('\\');
-                    out.push(o);
+                    out.push(b'\\');
+                    push(&mut out, o);
                 }
             },
-            None => out.push('\\'),
+            None => out.push(b'\\'),
         }
     }
-    (out, false)
+    (crate::unicode::from_bytes(&out), false)
+}
+
+/// Write text from the shell, turning stand-ins for invalid UTF-8 back into bytes.
+fn write_text(text: &str) -> io::Result<()> {
+    io::stdout().write_all(&crate::unicode::to_bytes(text))
 }
 
 fn echo(args: &[String]) -> Res {
@@ -111,9 +135,8 @@ fn echo(args: &[String]) -> Res {
         text = t;
         newline &= !stop;
     }
-    let mut out = io::stdout();
-    out.write_all(text.as_bytes())
-        .and_then(|_| if newline { out.write_all(b"\n") } else { Ok(()) })
+    write_text(&text)
+        .and_then(|_| if newline { io::stdout().write_all(b"\n") } else { Ok(()) })
         .map_err(|e| e.to_string())?;
     Ok(0)
 }
@@ -139,7 +162,7 @@ fn printf(args: &[String]) -> Res {
                 i += 1;
                 continue;
             }
-            out.push_str(&unescape(&literal).0);
+            out.push_str(&unescape_octal(&literal).0);
             literal.clear();
             i += 1;
             if fmt.get(i) == Some(&'%') {
@@ -199,7 +222,8 @@ fn printf(args: &[String]) -> Res {
                 }
                 other => return Err(format!("%{}: invalid conversion", other)),
             };
-            let pad = width.saturating_sub(body.chars().count());
+            // Widths count screen columns, so tables with accents and CJK line up.
+            let pad = width.saturating_sub(crate::unicode::str_width(&body));
             if left {
                 out.push_str(&body);
                 out.push_str(&" ".repeat(pad));
@@ -213,15 +237,13 @@ fn printf(args: &[String]) -> Res {
                 out.push_str(&body);
             }
         }
-        out.push_str(&unescape(&literal).0);
+        out.push_str(&unescape_octal(&literal).0);
         // The format is reused while it keeps consuming arguments.
         if rest.is_empty() || rest.len() == before {
             break;
         }
     }
-    io::stdout()
-        .write_all(out.as_bytes())
-        .map_err(|e| e.to_string())?;
+    write_text(&out).map_err(|e| e.to_string())?;
     Ok(0)
 }
 
@@ -1046,7 +1068,8 @@ fn wc(args: &[String]) -> Res {
             text.split_whitespace().count(),
             text.chars().count(),
             data.len(),
-            text.lines().map(|l| l.chars().count()).max().unwrap_or(0),
+            // -L is the widest line in screen columns, as in GNU wc.
+            text.lines().map(crate::unicode::str_width).max().unwrap_or(0),
         ];
         for (t, x) in total.iter_mut().zip(v) {
             *t += x;
@@ -1208,16 +1231,33 @@ fn parse_ranges(spec: &str) -> Result<Vec<(usize, usize)>, String> {
 fn cut(args: &[String]) -> Res {
     let o = Opts::parse(args, "s", "dfcb")?;
     let delim = o.value('d').and_then(|s| s.chars().next()).unwrap_or('\t');
-    let by_char = o.value('c').or(o.value('b'));
+    let (by_char, by_byte) = (o.value('c'), o.value('b'));
     let spec = by_char
+        .or(by_byte)
         .or(o.value('f'))
         .ok_or("you must specify a list of bytes, characters, or fields")?;
     let ranges = parse_ranges(spec)?;
     let wanted = |n: usize| ranges.iter().any(|&(a, b)| n >= a && n <= b);
     Ok(each_input("cut", &o.args, |_, r| {
+        if by_byte.is_some() && by_char.is_none() {
+            // -b counts bytes: a multibyte character may be cut in two, as asked.
+            let mut out = io::stdout().lock();
+            for line in r.split(b'\n') {
+                let mut picked: Vec<u8> = line?
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(i, _)| wanted(i + 1))
+                    .map(|(_, b)| b)
+                    .collect();
+                picked.push(b'\n');
+                out.write_all(&picked)?;
+            }
+            return Ok(());
+        }
         for line in lines(r) {
             let line = line?;
             if by_char.is_some() {
+                // -c counts characters, so "café" -c4 is "é", not half of it.
                 let s: String = line
                     .chars()
                     .enumerate()
@@ -1245,7 +1285,7 @@ fn cut(args: &[String]) -> Res {
 
 /// Expand a `tr` set: ranges, escapes and `[:class:]`.
 fn tr_set(spec: &str) -> Vec<char> {
-    let mut s = unescape(spec).0;
+    let mut s = unescape_octal(spec).0;
     for (name, f) in [
         ("[:lower:]", (|c: char| c.is_ascii_lowercase()) as fn(char) -> bool),
         ("[:upper:]", |c| c.is_ascii_uppercase()),
@@ -1287,7 +1327,9 @@ fn tr(args: &[String]) -> Res {
     let data = read_all(&mut io::stdin().lock()).map_err(|e| e.to_string())?;
     let mut out = String::new();
     let mut last = None;
-    for c in String::from_utf8_lossy(&data).chars() {
+    // Characters, not bytes, so 'é' maps to one character; bytes that are not
+    // UTF-8 are carried through unchanged (or matched by an octal escape).
+    for c in crate::unicode::from_bytes(&data).chars() {
         let pos = set1.iter().position(|&x| x == c);
         let member = pos.is_some() != complement;
         if delete && member {
@@ -1313,9 +1355,7 @@ fn tr(args: &[String]) -> Res {
         last = Some(n);
         out.push(n);
     }
-    io::stdout()
-        .write_all(out.as_bytes())
-        .map_err(|e| e.to_string())?;
+    write_text(&out).map_err(|e| e.to_string())?;
     Ok(0)
 }
 
@@ -1463,5 +1503,17 @@ mod tests {
         assert_eq!(parse_ranges("2,4-").unwrap(), vec![(2, 2), (4, usize::MAX)]);
         assert!(parse_ranges("0").is_err());
         assert_eq!(tr_set("a-c"), vec!['a', 'b', 'c']);
+        assert_eq!(tr_set("é-ê"), vec!['é', 'ê']);
+    }
+
+    #[test]
+    fn escapes_make_bytes() {
+        // Octal escapes are bytes: two of them make one UTF-8 character.
+        assert_eq!(unescape_octal("caf\\303\\251\\n").0, "café\n");
+        assert_eq!(unescape("caf\\0303\\0251").0, "café");
+        assert_eq!(unescape("\\xc3\\xa9\\u00e9\\U0001F600").0, "éé😀");
+        // A lone invalid byte survives as itself on the way out.
+        assert_eq!(crate::unicode::to_bytes(&unescape_octal("\\377").0), b"\xff");
+        assert_eq!(unescape("a\\cb"), ("a".to_string(), true));
     }
 }

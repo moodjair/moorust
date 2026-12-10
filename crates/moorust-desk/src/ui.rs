@@ -34,7 +34,7 @@ impl Rect {
 pub fn button(c: &mut Canvas, r: Rect, label: &str, colour: u32) {
     c.round(r.x, r.y, r.w, r.h, 4, BORDER);
     c.round(r.x + 1, r.y + 1, r.w - 2, r.h - 2, 3, colour);
-    let width = label.chars().count() as i32 * glyph_w();
+    let width = crate::canvas::text_width(label);
     c.text(r.x + (r.w - width) / 2, r.y + (r.h - GLYPH_H) / 2, label, TEXT);
 }
 
@@ -44,19 +44,30 @@ pub fn row(x: i32, y: i32, labels: &[&str]) -> Vec<Rect> {
     labels
         .iter()
         .map(|l| {
-            let r = Rect { x: at, y, w: l.chars().count() as i32 * glyph_w() + 18, h: 24 };
+            let r = Rect { x: at, y, w: crate::canvas::text_width(l) + 18, h: 24 };
             at += r.w + 6;
             r
         })
         .collect()
 }
 
-/// At most `room` characters, saying so when some are left out.
+/// At most `room` cells of text (CJK characters take two), saying so when some
+/// are left out.
 pub fn clip(text: &str, room: usize) -> String {
-    if text.chars().count() <= room {
+    let cells = |s: &str| (crate::canvas::text_width(s) / glyph_w()) as usize;
+    if cells(text) <= room {
         return text.to_string();
     }
-    text.chars().take(room.saturating_sub(1)).chain(['~']).collect()
+    let mut out = String::new();
+    for c in text.chars() {
+        out.push(c);
+        if cells(&out) + 1 > room {
+            out.pop();
+            break;
+        }
+    }
+    out.push('~');
+    out
 }
 
 /// A small picture for an application or place, `s` pixels square, by name:

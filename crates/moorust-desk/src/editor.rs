@@ -3,7 +3,7 @@
 use std::fs;
 
 use crate::app::{App, Press};
-use crate::canvas::{glyph_w, Canvas, GLYPH_H};
+use crate::canvas::{glyph_w, text_width, Canvas, GLYPH_H};
 use crate::clip;
 use crate::dialog::{Dialog, Outcome};
 use crate::keys::bytes_for;
@@ -127,7 +127,10 @@ impl Editor {
     /// Put the cursor where the mouse is.
     fn point(&mut self, x: i32, y: i32) {
         let line = self.top + ((y - BAR_H - 4).max(0) / GLYPH_H) as usize;
-        self.move_to(line, self.left + ((x - 8 + glyph_w() / 2).max(0) / glyph_w()) as usize);
+        // Characters are not all one cell wide (CJK takes two, accents none).
+        let chars = self.lines.get(line.min(self.lines.len() - 1)).map(|l| &l[self.left.min(l.len())..]).unwrap_or(&[]);
+        let col = (0..=chars.len()).take_while(|&n| n == 0 || 8 + span(&chars[..n]) - glyph_w() / 2 <= x).last().unwrap_or(0);
+        self.move_to(line, self.left + col);
     }
 
     fn follow(&mut self) {
@@ -359,17 +362,30 @@ impl App for Editor {
                 }
                 let a = if l == from.0 { from.1 } else { 0 };
                 let b = if l == to.0 { to.1 } else { self.lines[l].len() + 1 };
-                let (a, b) = (a.saturating_sub(self.left).min(self.cols), b.saturating_sub(self.left).min(self.cols));
-                c.fill(8 + a as i32 * glyph_w(), BAR_H + 4 + row as i32 * GLYPH_H, (b - a) as i32 * glyph_w(), GLYPH_H, ui::SELECT);
+                let line = &self.lines[l][self.left.min(self.lines[l].len())..];
+                let at = |n: usize| span(&line[..n.saturating_sub(self.left).min(line.len())]) + if n > self.left + line.len() { glyph_w() } else { 0 };
+                let (a, b) = (at(a), at(b));
+                c.fill(8 + a, BAR_H + 4 + row as i32 * GLYPH_H, (b - a).min(self.cols as i32 * glyph_w() - a), GLYPH_H, ui::SELECT);
             }
         }
         for (i, line) in self.lines.iter().skip(self.top).take(self.rows).enumerate() {
-            let shown: String = line.iter().skip(self.left).take(self.cols).map(|&ch| if ch.is_control() { ' ' } else { ch }).collect();
+            let mut room = self.cols as i32 * glyph_w();
+            let shown: String = line
+                .iter()
+                .skip(self.left)
+                .map(|&ch| if ch.is_control() { ' ' } else { ch })
+                .take_while(|&ch| {
+                    room -= text_width(ch.encode_utf8(&mut [0; 4]));
+                    room >= 0
+                })
+                .collect();
             c.text(8, BAR_H + 4 + i as i32 * GLYPH_H, &shown, ui::TEXT);
         }
         if self.dialog.is_none() && self.at.0 >= self.top && self.at.0 < self.top + self.rows {
-            let (x, y) = ((self.at.1 - self.left) as i32, (self.at.0 - self.top) as i32);
-            c.fill(8 + x * glyph_w(), BAR_H + 4 + y * GLYPH_H, 2, GLYPH_H, ui::ACCENT);
+            let line = &self.lines[self.at.0];
+            let x = span(&line[self.left.min(line.len())..self.at.1.max(self.left).min(line.len())]);
+            let y = (self.at.0 - self.top) as i32;
+            c.fill(8 + x, BAR_H + 4 + y * GLYPH_H, 2, GLYPH_H, ui::ACCENT);
         }
         let bottom = c.h - 24;
         c.fill(0, bottom, c.w, 24, ui::BAR);
@@ -454,6 +470,12 @@ impl App for Editor {
         (self.close_warned, self.message) = (true, "not saved! close again to throw the changes away".into());
         false
     }
+}
+
+/// Pixels that `chars` take when drawn: CJK takes two cells, accents none.
+fn span(chars: &[char]) -> i32 {
+    // Control characters (tabs) are drawn as one blank cell.
+    text_width(&chars.iter().map(|&c| if c.is_control() { ' ' } else { c }).collect::<String>())
 }
 
 #[cfg(test)]

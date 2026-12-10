@@ -198,6 +198,8 @@ impl SshHandler {
             .env("LOGNAME", &account.name)
             .env("TERM", "xterm-256color")
             .env("PATH", "/bin")
+            // UTF-8 text for the session and the programs it starts.
+            .env("LANG", "C.UTF-8")
             .stdin(Stdio::from(rustix::io::dup(&slave_file).unwrap()))
             .stdout(Stdio::from(rustix::io::dup(&slave_file).unwrap()))
             .stderr(Stdio::from(rustix::io::dup(&slave_file).unwrap()));
@@ -392,6 +394,7 @@ impl russh::server::Handler for SshHandler {
             .env("HOME", &account.home)
             .env("USER", &account.name)
             .env("LOGNAME", &account.name)
+            .env("LANG", "C.UTF-8")
             .current_dir(&account.home)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

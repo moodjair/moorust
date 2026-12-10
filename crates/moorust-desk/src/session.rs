@@ -60,6 +60,8 @@ impl Session {
             .env("USER", &u.name)
             .env("LOGNAME", &u.name)
             .env("PATH", "/bin:/data/bin:/data/dev/bin:/usr/bin")
+            // Applications and what they start (terminals, bundles) use UTF-8 text.
+            .env("LANG", "C.UTF-8")
             .current_dir(&u.home);
         if args.first() == Some(&"browser") {
             c.env("DESK_UID", u.uid.to_string()).env("DESK_GID", u.gid.to_string());
@@ -136,7 +138,7 @@ impl Greeter {
             .buttons()
             .iter()
             .map(|l| {
-                let r = Rect { x: at, y: screen.1 - 40, w: l.len() as i32 * glyph_w() + 24, h: 26 };
+                let r = Rect { x: at, y: screen.1 - 40, w: crate::canvas::text_width(l) + 24, h: 26 };
                 at += r.w + 8;
                 r
             })

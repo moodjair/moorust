@@ -13,6 +13,7 @@ use crate::cmds::{copy_recursive, move_path, remove_path};
 use crate::regex::glob_match;
 use crate::remote::{self, Remote};
 use crate::subshell::Subshell;
+use crate::unicode;
 use crate::term::{
     self, is_tty_stdin, str_width, term_size, truncate_pad, truncate_width, write_out,
     AltScreenGuard, Key, RawModeGuard,
@@ -150,7 +151,7 @@ struct Panel {
 }
 
 fn read_entry(dir: &Path, name: String) -> Option<Entry> {
-    let path = dir.join(&name);
+    let path = dir.join(unicode::to_os(&name));
     let link = fs::symlink_metadata(&path).ok()?;
     let target = fs::metadata(&path).ok();
     let m = target.as_ref().unwrap_or(&link);
@@ -232,7 +233,7 @@ impl Panel {
                 .into_iter()
                 .flatten()
                 .flatten()
-                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .map(|e| unicode::from_os(&e.file_name()))
                 .filter(|n| hidden || !n.starts_with('.'))
                 .filter_map(|n| read_entry(&self.cwd, n))
                 .collect()
@@ -293,7 +294,7 @@ impl Panel {
         };
         // Going up leaves the cursor on the directory we came from.
         let came_from = (self.cwd.parent() == Some(&target))
-            .then(|| self.cwd.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .then(|| self.cwd.file_name().map(unicode::from_os))
             .flatten();
         self.cwd = target;
         self.entries.clear();
@@ -803,12 +804,12 @@ impl Mc {
             return;
         }
         // Devices and pipes would block or never end.
-        let path = p.cwd.join(&e.name);
+        let path = p.cwd.join(unicode::to_os(&e.name));
         if !fs::metadata(&path).map(|m| m.is_file()).unwrap_or(edit) {
             self.error("Not a regular file".into());
             return;
         }
-        let path = path.to_string_lossy().into_owned();
+        let path = unicode::from_os(path.as_os_str());
         if edit {
             let mut status = 0;
             self.outside(|| status = crate::nano::run_nano(Some(&path)));
@@ -836,13 +837,13 @@ impl Mc {
     fn remote_view_or_edit(&mut self, edit: bool) {
         let p = &self.panels[self.active];
         let (Some(r), Some(e)) = (p.remote.clone(), p.current()) else { return };
-        let (name, path) = (e.name.clone(), p.cwd.join(&e.name));
+        let (name, path) = (e.name.clone(), p.cwd.join(unicode::to_os(&e.name)));
         let dir = std::env::temp_dir().join(format!("mc-ssh-{}", std::process::id()));
         {
             use std::os::unix::fs::DirBuilderExt;
             let _ = fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir);
         }
-        let local = dir.join(&name);
+        let local = dir.join(unicode::to_os(&name));
         self.message = format!("Downloading {}...", name);
         self.draw();
         if let Err(err) = r.download(&path, &local) {
@@ -851,7 +852,7 @@ impl Mc {
             return;
         }
         let before = fs::read(&local).unwrap_or_default();
-        let lp = local.to_string_lossy().into_owned();
+        let lp = unicode::from_os(local.as_os_str());
         if edit {
             let mut status = 0;
             self.outside(|| status = crate::nano::run_nano(Some(&lp)));
@@ -971,7 +972,7 @@ impl Mc {
                 continue;
             }
             if self.panels[b].entries.iter().any(|e| e.name == *name) && !overwrite_all {
-                let lines = [format!("{} already exists", to.join(name).display())];
+                let lines = [format!("{} already exists", to.join(unicode::to_os(name)).display())];
                 match self.choose("Overwrite?", &lines, &["Yes", "No", "All"]) {
                     Some(0) => {}
                     Some(2) => overwrite_all = true,
@@ -981,7 +982,7 @@ impl Mc {
             }
             self.message = format!("{}: {}", verb, name);
             self.draw();
-            let (s, d) = (from.join(name), to.join(name));
+            let (s, d) = (from.join(unicode::to_os(name)), to.join(unicode::to_os(name)));
             let result = match (&src, &dst) {
                 (Some(r), None) => r.download(&s, &d),
                 (None, Some(r)) => r.upload(&s, &d),
@@ -1034,9 +1035,9 @@ impl Mc {
         }
         let (mut overwrite_all, mut skip_all, mut done) = (false, false, 0);
         for name in &names {
-            let src = from.join(name);
+            let src = from.join(unicode::to_os(name));
             let target = if dest.is_dir() {
-                dest.join(name)
+                dest.join(unicode::to_os(name))
             } else {
                 dest.clone()
             };
@@ -1094,7 +1095,7 @@ impl Mc {
         let remote = self.panels[self.active].remote.clone();
         let mut delete_all = false;
         for name in &names {
-            let path = from.join(name);
+            let path = from.join(unicode::to_os(name));
             if let Some(r) = &remote {
                 if let Err(e) = r.remove(&path) {
                     self.error(format!("{}: {}", name, e));
@@ -1130,7 +1131,7 @@ impl Mc {
         if name.is_empty() {
             return;
         }
-        let path = self.panels[self.active].cwd.join(&name);
+        let path = self.panels[self.active].cwd.join(unicode::to_os(&name));
         let made = match self.panels[self.active].remote.clone() {
             Some(r) => r.mkdir(&path),
             None => fs::create_dir_all(&path),
@@ -1176,8 +1177,8 @@ impl Mc {
         let Some(name) = self.panels[self.active].targets().first().cloned() else {
             return;
         };
-        let target = self.panels[self.active].cwd.join(&name);
-        let initial = self.panels[1 - self.active].cwd.join(&name);
+        let target = self.panels[self.active].cwd.join(unicode::to_os(&name));
+        let initial = self.panels[1 - self.active].cwd.join(unicode::to_os(&name));
         let Some(link) = self.input_box(
             "Symbolic link",
             "Symbolic link filename:",
@@ -1399,7 +1400,7 @@ impl Mc {
             self.unlink();
         } else if is_dir {
             let hidden = self.hidden;
-            if let Err(err) = self.panel().chdir(Path::new(&name), hidden) {
+            if let Err(err) = self.panel().chdir(Path::new(&unicode::to_os(&name)), hidden) {
                 self.error(format!("{}: {}", name, err));
             }
         } else if exec && self.panels[self.active].remote.is_none() {
@@ -1530,7 +1531,7 @@ impl Mc {
 /// Looks like text (and is not huge): worth opening in the editor's view mode.
 fn is_text(path: &str) -> bool {
     use std::io::Read;
-    let Ok(mut file) = fs::File::open(path) else {
+    let Ok(mut file) = fs::File::open(unicode::to_os(path)) else {
         return false;
     };
     if file.metadata().is_ok_and(|m| m.len() > 32 << 20) {

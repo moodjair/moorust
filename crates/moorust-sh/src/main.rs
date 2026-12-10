@@ -14,6 +14,7 @@ mod syntax;
 mod term;
 mod top;
 mod ui;
+mod unicode;
 mod viewer;
 
 use std::env;
@@ -150,7 +151,8 @@ fn main() {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
-    let mut args = env::args_os().map(|a| a.to_string_lossy().into_owned());
+    // Arguments may be file names that are not valid UTF-8; keep their bytes.
+    let mut args = env::args_os().map(|a| unicode::from_os(&a));
     let argv0 = args.next().unwrap_or_default();
     let args: Vec<String> = args.collect();
     let name = Path::new(&argv0)

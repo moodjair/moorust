@@ -60,7 +60,7 @@ fn check(account: &str, prompt: &str, stdin: bool) -> Result<(), String> {
 /// Replace this program by `command`, running as `user` with a clean environment.
 fn become_and_run(user: &User, mut command: Command) -> String {
     let term = std::env::var("TERM").ok().filter(|t| t.len() < 40 && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')).unwrap_or_else(|| "linux".into());
-    command.env_clear().env("PATH", PATH).env("HOME", &user.home).env("USER", &user.name).env("LOGNAME", &user.name).env("TERM", term);
+    command.env_clear().env("PATH", PATH).env("HOME", &user.home).env("USER", &user.name).env("LOGNAME", &user.name).env("TERM", term).env("LANG", "C.UTF-8");
     let (uid, gid) = (user.uid, user.gid);
     // SAFETY: only async-signal-safe calls between fork and exec.
     unsafe {

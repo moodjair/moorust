@@ -371,6 +371,7 @@ Compositor Wayland sendiri (`crates/moorust-desk`, Rust, tanpa libwayland/xkbcom
 - **Layar** (Settings → Screen): resolusi, skala 200% (layar lebar), layout keyboard US/Dvorak/Colemak.
 
 ## Backup dan update
+- Dari mesin pengembang ke sistem terpasang: `EDITION=gui KERNEL_FLAVOR=lts ./scripts/make-iso.sh && ./scripts/push-update.sh root@ALAMAT` (data tetap; versi lama kembali sendiri bila yang baru tidak tersambung jaringan).
 - `moorust backup FILE.tar.gz` / `moorust restore FILE.tar.gz` (atau Settings → Backup): akun, pengaturan, kunci, `/root`, `/data/home`, profil browser. Berkasnya memuat hash kata sandi dan kunci; simpan baik-baik.
 - `KERNEL_FLAVOR=lts EDITION=gui ./scripts/make-bundle.sh` membuat `build/moorust-VERSI.bundle` bertanda tangan ed25519. Kunci privat dibuat sekali di `~/.config/moorust/update.key` (**cadangkan**). Image yang dibangun sesudah kunci itu ada hanya menerima bundel bertanda tangan: `moorust update BERKAS|URL [--reboot]` (atau Settings → Update); `--unsigned` untuk melewatinya dengan sengaja.
 

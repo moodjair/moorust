@@ -670,9 +670,9 @@ def signed(data, key):
     return out.getvalue()
 
 
-def modified_initrd(files):
+def modified_initrd(files, executable=()):
     directory = tempfile.mkdtemp(dir=WORK)
-    with open(initrd_with(directory, files), 'rb') as f:
+    with open(initrd_with(directory, files, executable=executable), 'rb') as f:
         return f.read()
 
 
@@ -816,8 +816,19 @@ def install():
         survives('boots but has no network',
                  bundle('n', modified_initrd({'bin/netctl': b'#!/bin/sh\nexit 1\n'})),
                  'not reachable')
-        r = ssh('moorust status')
+        # An address but a router that does not answer is not healthy either (the default
+        # route is moved to an address nobody has, then back).
+        r = ssh('moorust health')
+        check('health: a working system passes', r.returncode == 0 and 'router answers' in r.stdout, r.stdout + r.stderr)
+        r = ssh('route del default; route add default gw 10.0.2.99 dev eth0; moorust health;'
+                ' route del default; route add default gw 10.0.2.2 dev eth0')
+        check('health: a silent router fails it', 'router (default gateway) does not answer' in r.stderr,
+              r.stdout + r.stderr)
+        r = ssh('moorust status; cat /var/log/update.log; ls /var/log')
         check('still on the good version', 'default slot : b' in r.stdout, r.stdout)
+        check('update decisions are kept in update.log',
+              'works and is now the default' in r.stdout and 'is not reachable' in r.stdout, r.stdout)
+        check('the kernel log of the boot before is kept', 'kernel.prev.log' in r.stdout, r.stdout)
         ssh('poweroff')
         vm.term.exited(60)
     finally:
@@ -998,6 +1009,15 @@ def wireless():
         out = vm.run('hostapd_cli -p /run/hostapd -i wlan1 deauthenticate $(cat /sys/class/net/wlan0/address);'
                      ' sleep 30; wifi status', 90)
         check('reconnects after being thrown off', 'connected to Rumah Uji' in out, out)
+        # Connected and addressed, but the router is gone (nobody has 192.168.77.1): the
+        # daemon notices, and after three minutes connects again.
+        vm.run('netctl add wlan0 192.168.77.2/24; route add default gw 192.168.77.1 dev wlan0 metric 1')
+        out = vm.run('sleep 45; wifi status', 90)
+        check('a silent router is noticed', 'router does not answer' in out, out)
+        out = vm.run('sleep 190; grep -c "connecting again" /var/log/wifi.log; wifi status', 260)
+        check('and the connection is made again', out.split()[0].isdigit() and int(out.split()[0]) >= 1
+              and 'connected to Rumah Uji' in out, out)
+        vm.run('route del default gw 192.168.77.1 dev wlan0')
         vm.run('wifi forget "Rumah Uji"')
 
         access_point('pmf')

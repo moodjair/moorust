@@ -69,6 +69,22 @@ pub fn bytes_for(code: u32, mods: u32, locked: u32, app_cursor: bool) -> Vec<u8>
     if let Some(s) = special {
         return s.as_bytes().to_vec();
     }
+    // The keypad: digits with Num Lock on, otherwise the keys printed below them.
+    let keypad = match code {
+        55 => Some("*"),
+        74 => Some("-"),
+        78 => Some("+"),
+        98 => Some("/"),
+        71..=83 if locked & 16 != 0 => ["7", "8", "9", "", "4", "5", "6", "", "1", "2", "3", "0", "."].get((code - 71) as usize).copied().filter(|k| !k.is_empty()),
+        71..=83 => ["\x1b[H", if app_cursor { "\x1bOA" } else { "\x1b[A" }, "\x1b[5~", "", if app_cursor { "\x1bOD" } else { "\x1b[D" }, "", if app_cursor { "\x1bOC" } else { "\x1b[C" }, "", "\x1b[F", if app_cursor { "\x1bOB" } else { "\x1b[B" }, "\x1b[6~", "\x1b[2~", "\x1b[3~"]
+            .get((code - 71) as usize)
+            .copied()
+            .filter(|k| !k.is_empty()),
+        _ => None,
+    };
+    if let Some(k) = keypad {
+        return k.as_bytes().to_vec();
+    }
     let rows = ROWS[LAYOUT.load(Ordering::Relaxed)];
     for (first, plain, shifted) in rows {
         let Some(mut c) = code.checked_sub(first).and_then(|i| plain.chars().nth(i as usize)) else { continue };
@@ -100,5 +116,10 @@ mod tests {
         assert_eq!(bytes_for(3, 1, 0, false), b"@");
         assert_eq!(bytes_for(53, 0, 0, false), b"/");
         assert_eq!(bytes_for(103, 0, 0, true), b"\x1bOA");
+        // Keypad: digits with Num Lock (16), arrows without.
+        assert_eq!(bytes_for(79, 0, 16, false), b"1");
+        assert_eq!(bytes_for(83, 0, 16, false), b".");
+        assert_eq!(bytes_for(72, 0, 0, false), b"\x1b[A");
+        assert_eq!(bytes_for(78, 0, 0, false), b"+");
     }
 }

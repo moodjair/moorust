@@ -21,8 +21,14 @@ fn status(text: &str) {
     if fs::write(&temporary, format!("{}\n", text)).is_ok() {
         let _ = fs::rename(temporary, STATUS);
     }
-    println!("[wifi] {}", text);
+    let up = fs::read_to_string("/proc/uptime").ok().and_then(|u| u.split('.').next()?.parse::<u64>().ok()).unwrap_or(0);
+    println!("[wifi +{}s] {}", up, text);
 }
+
+/// How long a connection may go without the router answering (or without an address)
+/// before the daemon starts again, trying the other saved networks first.
+const SILENT_LIMIT: Duration = Duration::from_secs(180);
+const CHECK_EVERY: Duration = Duration::from_secs(15);
 
 fn held() -> bool {
     fs::read_to_string(HOLD)
@@ -51,12 +57,19 @@ fn dhcp(interface: &str) -> Option<Child> {
 
 /// One attempt: connect to the first saved network in range and stay until it drops.
 /// Returns how long to wait before the next attempt.
-fn session(config: &Config, wifi: &mut Wireless) -> Result<Duration, String> {
+/// `avoid` names a network that connected but carried nothing: others come first next time.
+fn session(config: &Config, wifi: &mut Wireless, avoid: &mut Option<String>) -> Result<Duration, String> {
     let found = wifi.scan(config.profiles.first().map(|p| p.ssid.as_str()))?;
-    let Some((profile, network)) = config.profiles.iter().find_map(|p| {
-        let n = found.iter().find(|n| n.ssid == p.ssid && station::suits(p, n.security))?;
-        Some((p, n))
-    }) else {
+    let in_range: Vec<_> = config
+        .profiles
+        .iter()
+        .filter_map(|p| {
+            let n = found.iter().find(|n| n.ssid == p.ssid && station::suits(p, n.security))?;
+            Some((p, n))
+        })
+        .collect();
+    let chosen = in_range.iter().find(|(p, _)| Some(&p.ssid) != avoid.as_ref()).or(in_range.first()).copied();
+    let Some((profile, network)) = chosen else {
         status("no saved network in range");
         return Ok(Duration::from_secs(5));
     };
@@ -68,7 +81,43 @@ fn session(config: &Config, wifi: &mut Wireless) -> Result<Duration, String> {
     let mut addressed = false;
     let mut reported = false;
     let mut next = Duration::from_secs(5);
+    let linked = Instant::now();
+    let mut heard = Instant::now();
+    let mut checked = Instant::now();
+    let mut silent = false;
+    let mut asked = Vec::new();
     while !reload_requested() {
+        // Connected is not enough: the router must answer (it may have dropped us silently,
+        // or the network may give no address).
+        if checked.elapsed() >= CHECK_EVERY {
+            checked = Instant::now();
+            // Asked at the last check: answered by now, or the router is gone.
+            // An address may also be set by hand (netctl set-ip): a route through us shows it.
+            let routes = fs::read_to_string("/proc/net/route").unwrap_or_default();
+            let has_address = addressed || routes.lines().skip(1).any(|l| l.split_whitespace().next() == Some(wifi.name.as_str()));
+            let answered = asked.is_empty() || asked.iter().any(|g| crate::gateway::known(*g));
+            asked = if has_address { crate::gateway::poke(Some(&wifi.name)) } else { Vec::new() };
+            if has_address && answered {
+                if silent {
+                    status(&connected);
+                    silent = false;
+                }
+                heard = Instant::now();
+                *avoid = None;
+            } else if has_address && !silent {
+                status(&format!("{}, but the router does not answer", connected));
+                silent = true;
+            }
+            if heard.elapsed() >= SILENT_LIMIT && linked.elapsed() >= SILENT_LIMIT {
+                let why = if has_address { "the router does not answer" } else { "no IP address" };
+                status(&format!("{} on {} for {} s; connecting again", why, network.ssid, SILENT_LIMIT.as_secs()));
+                if in_range.len() > 1 {
+                    *avoid = Some(network.ssid.clone());
+                }
+                next = Duration::from_secs(1);
+                break;
+            }
+        }
         // Thrown off (or out of range): say so, and try again soon.
         if let Err(e) = link.poll(wifi, Duration::from_millis(300)) {
             status(&format!("lost {}: {}", network.ssid, e));
@@ -100,6 +149,7 @@ fn session(config: &Config, wifi: &mut Wireless) -> Result<Duration, String> {
 
 pub fn run() -> Result<(), String> {
     let mut last_error = String::new();
+    let mut avoid = None;
     loop {
         while held() {
             thread::sleep(Duration::from_millis(300));
@@ -132,7 +182,7 @@ pub fn run() -> Result<(), String> {
             if let Some(c) = &config.country {
                 wifi.set_country(c);
             }
-            session(&config, &mut wifi)
+            session(&config, &mut wifi, &mut avoid)
         });
         match result {
             Ok(wait) => {

@@ -1,5 +1,6 @@
 //! `moorust`: install the system to a disk, and update it with a way back.
 
+mod gateway;
 mod apk;
 mod backup;
 mod dev;
@@ -24,7 +25,8 @@ const USAGE: &str = "usage:
   moorust restore FILE.tar.gz            put them back
   moorust disk format DEVICE ext4|fat32 [LABEL] --yes   ERASES a stick or partition
   moorust status
-  moorust rollback                       boot the other slot from now on";
+  moorust rollback                       boot the other slot from now on
+  moorust health                         would an update be kept like this (SSH, address, router)";
 
 fn main() {
     // SAFETY: restoring the default disposition before any other thread exists.
@@ -53,6 +55,8 @@ fn main() {
         Some("status") => slots::status(),
         Some("usb-data") => usb::run(rest),
         Some("rollback") => slots::rollback(),
+        // What decides whether an update is kept, checked now.
+        Some("health") => slots::health(),
         // Run by init at boot.
         Some("confirm") => slots::confirm(),
         _ => Err(USAGE.into()),

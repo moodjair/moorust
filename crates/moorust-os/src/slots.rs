@@ -203,7 +203,7 @@ fn menu(serial: bool) -> String {
     };
     let entry = |title: &str, slot: &str, extra: &str| {
         format!(
-            "menuentry \"{title}\" {{\n    linux /{slot}/vmlinuz {console} init=/init panic=10 moorust.wait=5 moorust.slot={slot}{extra}\n    initrd /{slot}/initrd\n}}\n"
+            "menuentry \"{title}\" {{\n    linux /{slot}/vmlinuz {console} init=/init panic=10 pci=noaer moorust.wait=5 moorust.slot={slot}{extra}\n    initrd /{slot}/initrd\n}}\n"
         )
     };
     let mut out = String::from(
@@ -350,14 +350,36 @@ pub fn rollback() -> Result<(), String> {
     Ok(())
 }
 
-/// Reachable for administration: SSH answers and an interface has an address.
-fn healthy() -> bool {
+/// Reachable for administration: SSH answers, an interface has an address and, when
+/// there is a default route, the router answers (an address alone is not a connection).
+fn healthy() -> Result<(), &'static str> {
     let ssh = SocketAddr::from(([127, 0, 0, 1], 22));
     if TcpStream::connect_timeout(&ssh, Duration::from_secs(2)).is_err() {
-        return false;
+        return Err("SSH does not answer");
     }
     // A route table with an entry beyond the header means an interface is configured.
-    fs::read_to_string("/proc/net/route").is_ok_and(|r| r.lines().count() > 1)
+    if !fs::read_to_string("/proc/net/route").is_ok_and(|r| r.lines().count() > 1) {
+        return Err("no network interface has an address");
+    }
+    if crate::gateway::answers(None) == Some(false) {
+        return Err("the router (default gateway) does not answer");
+    }
+    Ok(())
+}
+
+/// `moorust health`: would a new version be kept if it ran like this?
+pub fn health() -> Result<(), String> {
+    healthy().map_err(|p| format!("not healthy: {}", p))?;
+    println!("healthy: SSH answers, an address is set and the router answers");
+    Ok(())
+}
+
+/// On the console, and in /var/log/update.log for later.
+fn say(text: &str) {
+    println!("{}", text);
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open("/var/log/update.log") {
+        let _ = io::Write::write_all(&mut f, format!("{}\n", text).as_bytes());
+    }
 }
 
 pub fn confirm() -> Result<(), String> {
@@ -369,21 +391,31 @@ pub fn confirm() -> Result<(), String> {
         return Ok(());
     }
     drop(s);
-    println!("[update] new version on trial in slot {}", booted);
+    say(&format!("[update] new version on trial in slot {}", booted));
     let end = Instant::now() + HEALTH_TIME;
     let mut good = 0;
+    let mut problem = "";
     while Instant::now() < end {
         // Stay healthy for a while, not just for an instant.
-        good = if healthy() { good + 1 } else { 0 };
+        good = match healthy() {
+            Ok(()) => good + 1,
+            Err(p) => {
+                if p != problem {
+                    say(&format!("[update] not yet: {}", p));
+                    problem = p;
+                }
+                0
+            }
+        };
         if good >= 10 {
             let s = state()?;
             write_env(Path::new(&s.esp.0), booted, None)?;
-            println!("[update] slot {} works and is now the default", booted);
+            say(&format!("[update] slot {} works and is now the default", booted));
             return Ok(());
         }
         thread::sleep(Duration::from_secs(1));
     }
-    println!("[update] slot {} is not reachable; rebooting into the previous version", booted);
+    say(&format!("[update] slot {} is not reachable ({}); rebooting into the previous version", booted, problem));
     let _ = Command::new("/bin/reboot").status();
     Ok(())
 }

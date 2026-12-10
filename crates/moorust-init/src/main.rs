@@ -1,3 +1,4 @@
+mod bootlog;
 mod storage;
 mod tune;
 
@@ -321,7 +322,7 @@ fn spawn_router() -> Option<Child> {
         .ok()
 }
 
-fn supervise_forever() -> ! {
+fn supervise_forever(mut bootlog: bootlog::BootLog) -> ! {
     // Firewalls must be in place before anything starts listening.
     match Command::new("/bin/netctl").args(["firewall", "apply"]).status() {
         Ok(s) if s.success() => {}
@@ -368,6 +369,7 @@ fn supervise_forever() -> ! {
         }
 
         reap_zombies();
+        bootlog.tick();
 
         // `wifi` saves networks here; the daemon connects while the file exists.
         if wireless.is_none() && fs::metadata("/etc/wifi.conf").is_ok() {
@@ -415,6 +417,7 @@ fn main() {
     let _watcher = load_kernel_modules();
     // Before anything reads /etc.
     let disk = storage::mount_persistent();
+    let bootlog = bootlog::BootLog::begin();
     load_listed_modules();
     if let Ok(name) = fs::read_to_string("/etc/hostname") {
         let _ = sethostname(name.trim().as_bytes());
@@ -426,5 +429,5 @@ fn main() {
         Some(device) => println!("Storage: {} keeps /etc, /root, /data and /var/log.\n", device),
         None => println!("Storage: RAM only, changes are lost at reboot.\n"),
     }
-    supervise_forever();
+    supervise_forever(bootlog);
 }

@@ -2,6 +2,7 @@
 
 mod config;
 mod daemon;
+mod gateway;
 mod devices;
 mod eap;
 mod ie;

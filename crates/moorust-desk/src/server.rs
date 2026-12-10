@@ -611,8 +611,11 @@ impl State {
                 (_, y) if y <= 2 => Some(1),
                 _ => None,
             };
+            let screen_w = self.screen.0;
             if let Some(w) = self.windows.iter_mut().find(|w| w.surface == surface) {
-                (w.x, w.y) = (x - dx, (y - dy).clamp(TITLE_H, limit));
+                // Some of the title bar always stays on the screen, to take it back by.
+                let width = Self::size_of(&w.surface).0.max(MIN_W);
+                (w.x, w.y) = ((x - dx).clamp(80 - width, screen_w - 80), (y - dy).clamp(TITLE_H, limit));
             }
             return;
         }
@@ -863,6 +866,8 @@ impl State {
                 self.mods = if down { self.mods | 1 } else { self.mods & !1 };
             } else if code == 58 && down {
                 self.locked ^= 2;
+            } else if code == 69 && down {
+                self.locked ^= 16;
             } else if down {
                 // Leaving for the console is for the login screen only, never past a lock.
                 if code == 14 && self.mods & 12 == 12 && !self.screen_locked {
@@ -882,6 +887,9 @@ impl State {
             self.mods |= bit;
             if code == 58 {
                 self.locked ^= 2;
+            }
+            if code == 69 {
+                self.locked ^= 16;
             }
         } else {
             self.mods &= !bit;
@@ -1660,6 +1668,7 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
     let mut output = Output::open()?;
     let mut devices = Vec::new();
     input::scan(&mut devices);
+    let mut lights = (u32::MAX, 0);
     if devices.is_empty() {
         return Err("no keyboard or mouse in /dev/input (modprobe evdev)".into());
     }
@@ -1699,7 +1708,8 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
         menu: false,
         dirty: true,
         mods: 0,
-        locked: 0,
+        // Num Lock on, as on the text console.
+        locked: 16,
         serial: 0,
         started: Instant::now(),
         children: Vec::new(),
@@ -1771,6 +1781,13 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
         for e in events.drain(..) {
             state.last_input = Instant::now();
             state.input(e);
+        }
+        // Keyboard lights follow the locks (also on keyboards plugged in later).
+        if lights != (state.locked, devices.len()) {
+            lights = (state.locked, devices.len());
+            for d in &mut devices {
+                d.show_locks(state.locked);
+            }
         }
         if let (Some(minutes), false) = (lock_after, state.screen_locked) {
             if minutes > 0 && state.session.is_some() && state.last_input.elapsed().as_secs() >= minutes * 60 {

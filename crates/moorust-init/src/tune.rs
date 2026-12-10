@@ -34,6 +34,20 @@ pub fn apply() {
         if let Err(e) = fs::write(format!("/proc/sys/{}", path), value) {
             eprintln!("[init] sysctl {}: {}", path.replace('/', "."), e);
         }
+    }    quiet_corrected_pcie_errors();
+}
+
+/// Errors that PCIe corrected by itself are logged for every one; a flaky device (such as
+/// the card reader of some NUCs) then fills the kernel's log within minutes, hiding what
+/// matters. At most one such line per device per hour (kernels that have the setting).
+/// New installations also boot with pci=noaer.
+fn quiet_corrected_pcie_errors() {
+    for device in fs::read_dir("/sys/bus/pci/devices").into_iter().flatten().flatten() {
+        let aer = device.path().join("aer");
+        if aer.join("correctable_ratelimit_burst").exists() {
+            let _ = fs::write(aer.join("correctable_ratelimit_interval_ms"), "3600000");
+            let _ = fs::write(aer.join("correctable_ratelimit_burst"), "1");
+        }
     }
 }
 

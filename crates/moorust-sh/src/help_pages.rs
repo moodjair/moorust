@@ -236,6 +236,8 @@ Zstandard. Unpacking is complete; compressing uses the fastest (weakest) level o
 The input file is kept unless --rm is given.
 Example:
   tar -xf backup.tar.zst"),
+    ("locale", "locale
+Show the language settings. MooRust always uses UTF-8 (LANG=C.UTF-8)."),
     // ───────────── editors and viewers ─────────────
     ("nano edit", "nano [FILE]   (also: edit)
 Simple full-screen editor. ^O save, ^X leave, ^W search, ^K cut line, ^U paste,

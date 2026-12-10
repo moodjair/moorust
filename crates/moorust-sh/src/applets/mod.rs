@@ -6,6 +6,7 @@ mod disks;
 mod fetch;
 mod files;
 mod logins;
+mod locale;
 mod modules;
 mod pack;
 mod system;
@@ -21,6 +22,7 @@ pub const APPLETS: &[&str] = &[
     "dmesg", "du", "echo", "edit", "fbview", "env", "false", "find", "free", "grep", "halt", "head",
     "htop", "id", "insmod", "kill", "killall", "less", "ln", "ls", "lsmod", "mc", "mkdir",
     "modprobe",
+    "locale",
     "more", "mount", "mv", "nano", "neofetch", "poweroff", "printf", "ps", "pwd", "readlink", "realpath",
     "reboot", "rm", "rmdir", "rmmod", "sed", "seq", "sha256sum", "sleep", "sort", "stat",
     "sync", "tail", "tee", "test", "timezone", "top", "touch", "tr", "true", "umount", "uname", "uniq",
@@ -99,11 +101,17 @@ impl Opts {
     }
 }
 
-pub fn open_input(path: &str) -> io::Result<Box<dyn BufRead>> {
-    Ok(if path == "-" {
+/// The file an operand names. Operands keep the bytes of names that are not valid
+/// UTF-8 as stand-in characters (see `unicode`); this turns them back.
+pub fn path(operand: &str) -> std::path::PathBuf {
+    crate::unicode::to_os(operand).into()
+}
+
+pub fn open_input(name: &str) -> io::Result<Box<dyn BufRead>> {
+    Ok(if name == "-" {
         Box::new(BufReader::new(io::stdin()))
     } else {
-        Box::new(BufReader::new(std::fs::File::open(path)?))
+        Box::new(BufReader::new(std::fs::File::open(path(name))?))
     })
 }
 
@@ -151,6 +159,7 @@ pub fn run(name: &str, args: &[String]) -> Option<i32> {
         .or_else(|| (name == "man").then(|| Ok(crate::help_pages::man(args))))
         .or_else(|| pack::run(name, args))
         .or_else(|| (name == "neofetch").then(|| fetch::neofetch(args)))
+        .or_else(|| (name == "locale").then(|| locale::locale(args)))
         .or_else(|| system::run(name, args))?;
     let _ = io::stdout().flush();
     Some(res.unwrap_or_else(|e| {

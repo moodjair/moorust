@@ -365,41 +365,8 @@ pub fn write_out(s: &str) {
     let _ = out.flush();
 }
 
-/// Display width of a single char (0 for combining, 2 for wide CJK/emoji).
-pub fn char_width(c: char) -> usize {
-    let u = c as u32;
-    if u < 0x20 || (0x7f..0xa0).contains(&u) {
-        return 0;
-    }
-    if u < 0x300 {
-        return 1;
-    }
-    if (0x300..=0x36f).contains(&u)
-        || (0x200b..=0x200f).contains(&u)
-        || (0xfe00..=0xfe0f).contains(&u)
-        || u == 0xfeff
-    {
-        return 0;
-    }
-    if (0x1100..=0x115f).contains(&u)
-        || (0x2e80..=0xa4cf).contains(&u)
-        || (0xac00..=0xd7a3).contains(&u)
-        || (0xf900..=0xfaff).contains(&u)
-        || (0xfe30..=0xfe6f).contains(&u)
-        || (0xff00..=0xff60).contains(&u)
-        || (0xffe0..=0xffe6).contains(&u)
-        || (0x1f300..=0x1f64f).contains(&u)
-        || (0x1f900..=0x1f9ff).contains(&u)
-        || (0x20000..=0x3fffd).contains(&u)
-    {
-        return 2;
-    }
-    1
-}
-
-pub fn str_width(s: &str) -> usize {
-    s.chars().map(char_width).sum()
-}
+// Columns per character live in `unicode`, shared with the desktop terminal.
+pub use crate::unicode::{char_width, str_width};
 
 /// Truncate to at most `width` display columns (no padding).
 pub fn truncate_width(s: &str, width: usize) -> String {
@@ -410,7 +377,15 @@ pub fn truncate_width(s: &str, width: usize) -> String {
         if w + cw > width {
             break;
         }
-        out.push(if ch.is_control() { '?' } else { ch });
+        // Control characters and bytes of names that are not UTF-8 must not reach
+        // the terminal as they are.
+        out.push(if ch.is_control() {
+            '?'
+        } else if crate::unicode::is_raw(ch) {
+            '\u{fffd}'
+        } else {
+            ch
+        });
         w += cw;
     }
     out

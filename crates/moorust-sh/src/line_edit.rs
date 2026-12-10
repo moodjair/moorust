@@ -3,6 +3,7 @@ use std::io::{self, BufRead, Write};
 use std::path::Path;
 
 use crate::term::{is_tty_stdin, read_key_timeout, Key, RawModeGuard};
+use crate::unicode::{self, char_width, str_width};
 
 const BUILTINS: &[&str] = &[
     "alias", "bg", "break", "cd", "command", "continue", "eval", "exec", "exit", "export", "fg",
@@ -35,7 +36,7 @@ fn complete_token(buf: &str, cursor: usize) -> Option<(usize, usize, Vec<String>
         }
         if let Ok(entries) = fs::read_dir("/bin") {
             for e in entries.flatten() {
-                let name = e.file_name().to_string_lossy().into_owned();
+                let name = unicode::from_os(&e.file_name());
                 if name.starts_with(token) {
                     let cand = format!("{} ", name);
                     if !matches.contains(&cand) {
@@ -54,7 +55,7 @@ fn complete_token(buf: &str, cursor: usize) -> Option<(usize, usize, Vec<String>
     let search_dir = if dir_part.is_empty() { "." } else { dir_part };
     if let Ok(entries) = fs::read_dir(Path::new(search_dir)) {
         for e in entries.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
+            let name = unicode::from_os(&e.file_name());
             if name.starts_with('.') && !prefix.starts_with('.') {
                 continue;
             }
@@ -94,12 +95,44 @@ fn common_prefix(items: &[String]) -> String {
     first[..prefix_len].to_string()
 }
 
+/// Byte offset of the character before `at`, together with any combining marks it
+/// carries, so that one key press moves over (or erases) what looks like one letter.
+fn prev_boundary(buf: &str, at: usize) -> usize {
+    let mut i = at;
+    while let Some((j, c)) = buf[..i].char_indices().next_back() {
+        i = j;
+        if char_width(c) > 0 {
+            break;
+        }
+    }
+    i
+}
+
+/// Byte offset after the character at `at` and the combining marks that follow it.
+fn next_boundary(buf: &str, at: usize) -> usize {
+    let mut chars = buf[at..].char_indices().skip(1);
+    loop {
+        match chars.next() {
+            Some((j, c)) if char_width(c) > 0 => return at + j,
+            Some(_) => {}
+            None => return buf.len(),
+        }
+    }
+}
+
+/// How many columns to move left after printing the line: the screen width of the
+/// text after the cursor (two for each CJK character, none for combining marks).
+fn columns_after(buf: &str, cursor: usize) -> usize {
+    str_width(&buf[cursor..])
+}
+
 fn redraw_prompt(prompt: &str, buf: &str, cursor: usize) {
     let mut out = io::stdout();
-    let chars_after = buf[cursor..].chars().count();
-    let _ = write!(out, "\r\x1b[2K{}{}", prompt, buf);
-    if chars_after > 0 {
-        let _ = write!(out, "\x1b[{}D", chars_after);
+    let back = columns_after(buf, cursor);
+    // Bytes of a name that is not valid UTF-8 show as U+FFFD (same width).
+    let _ = write!(out, "\r\x1b[2K{}{}", prompt, unicode::shown(buf));
+    if back > 0 {
+        let _ = write!(out, "\x1b[{}D", back);
     }
     let _ = out.flush();
 }
@@ -192,11 +225,7 @@ pub fn read_command_line(prompt: &str, history: &mut Vec<String>) -> ReadOutcome
             }
             Key::Backspace => {
                 if cursor > 0 {
-                    let prev = buf[..cursor]
-                        .char_indices()
-                        .last()
-                        .map(|(i, _)| i)
-                        .unwrap_or(0);
+                    let prev = prev_boundary(&buf, cursor);
                     buf.drain(prev..cursor);
                     cursor = prev;
                     redraw_prompt(prompt, &buf, cursor);
@@ -204,32 +233,20 @@ pub fn read_command_line(prompt: &str, history: &mut Vec<String>) -> ReadOutcome
             }
             Key::Delete => {
                 if cursor < buf.len() {
-                    let next = buf[cursor..]
-                        .chars()
-                        .next()
-                        .map(|c| cursor + c.len_utf8())
-                        .unwrap_or(cursor);
+                    let next = next_boundary(&buf, cursor);
                     buf.drain(cursor..next);
                     redraw_prompt(prompt, &buf, cursor);
                 }
             }
             Key::Left => {
                 if cursor > 0 {
-                    cursor = buf[..cursor]
-                        .char_indices()
-                        .last()
-                        .map(|(i, _)| i)
-                        .unwrap_or(0);
+                    cursor = prev_boundary(&buf, cursor);
                     redraw_prompt(prompt, &buf, cursor);
                 }
             }
             Key::Right => {
                 if cursor < buf.len() {
-                    cursor = buf[cursor..]
-                        .chars()
-                        .next()
-                        .map(|c| cursor + c.len_utf8())
-                        .unwrap_or(cursor);
+                    cursor = next_boundary(&buf, cursor);
                     redraw_prompt(prompt, &buf, cursor);
                 }
             }
@@ -287,5 +304,40 @@ pub fn read_command_line(prompt: &str, history: &mut Vec<String>) -> ReadOutcome
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_moves_by_letter_not_byte() {
+        let s = "aé日\u{301}b";
+        // a(1) é(2) 日(3) U+301(2) b(1)
+        assert_eq!(next_boundary(s, 0), 1);
+        assert_eq!(next_boundary(s, 1), 3);
+        assert_eq!(next_boundary(s, 3), 8, "the combining accent goes with 日");
+        assert_eq!(next_boundary(s, 8), 9);
+        assert_eq!(prev_boundary(s, 9), 8);
+        assert_eq!(prev_boundary(s, 8), 3);
+        assert_eq!(prev_boundary(s, 3), 1);
+        assert_eq!(prev_boundary(s, 1), 0);
+        assert_eq!(prev_boundary(s, 0), 0);
+    }
+
+    #[test]
+    fn columns_after_the_cursor() {
+        let s = "ls café-日本.txt";
+        assert_eq!(columns_after(s, s.len()), 0);
+        assert_eq!(columns_after(s, 3), 13);
+        let at = s.find('日').unwrap();
+        assert_eq!(columns_after(s, at), 8);
+    }
+
+    #[test]
+    fn history_and_completion_keep_utf8() {
+        let items = vec!["café-日本.txt ".to_string(), "café-日記 ".to_string()];
+        assert_eq!(common_prefix(&items), "café-日");
     }
 }

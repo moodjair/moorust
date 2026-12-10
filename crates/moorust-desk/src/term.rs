@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 use crate::app::{self, App, Press};
 use crate::canvas::{glyph_w, Canvas, GLYPH_H};
 use crate::{clip, ui};
-use crate::grid::{Grid, BG};
+use crate::grid::{Grid, BG, RIGHT_HALF};
 use crate::keys::bytes_for;
 
 const COLS: usize = 80;
@@ -87,7 +87,7 @@ impl Terminal {
             .map(|line| {
                 let row = line.saturating_sub(first).min(self.rows - 1);
                 let (a, b) = (if line == from.0 { from.1 } else { 0 }, if line == to.0 { to.1 } else { self.cols - 1 });
-                (a..=b).map(|x| self.grid.seen(x, row, self.back).c).collect::<String>().trim_end().to_string()
+                (a..=b).map(|x| self.grid.seen(x, row, self.back).c).filter(|&c| c != RIGHT_HALF).collect::<String>().trim_end().to_string()
             })
             .collect::<Vec<_>>()
             .join("\n")
@@ -134,6 +134,12 @@ impl App for Terminal {
         for row in 0..self.rows {
             for col in 0..self.cols {
                 let cell = self.grid.seen(col, row, self.back);
+                // The right half of a wide character was drawn with its left half.
+                if cell.c == RIGHT_HALF {
+                    continue;
+                }
+                let wide = col + 1 < self.cols && self.grid.seen(col + 1, row, self.back).c == RIGHT_HALF;
+                let cells = 1 + wide as i32;
                 let (x, y) = (PAD + col as i32 * glyph_w(), PAD + row as i32 * GLYPH_H);
                 let cursor = self.back == 0 && self.grid.cursor && (col, row) == (self.grid.x, self.grid.y);
                 let (mut fg, mut bg) = if cursor { (cell.bg, cell.fg) } else { (cell.fg, cell.bg) };
@@ -141,10 +147,10 @@ impl App for Terminal {
                     (fg, bg) = (0xffffff, ui::SELECT);
                 }
                 if bg != BG {
-                    c.fill(x, y, glyph_w(), GLYPH_H, bg);
+                    c.fill(x, y, cells * glyph_w(), GLYPH_H, bg);
                 }
                 if cell.c != ' ' {
-                    c.glyph(x, y, cell.c, fg, cell.bold);
+                    c.glyph_cells(x, y, cell.c, fg, cell.bold, cells);
                 }
             }
         }
@@ -216,6 +222,8 @@ impl App for Terminal {
         let mut data = [0u8; 4096];
         match self.master.read(&mut data) {
             Ok(n) if n > 0 => {
+                // The parser lives as long as the terminal and decodes UTF-8 itself, so
+                // a character split between two reads is put together again.
                 for &b in &data[..n] {
                     self.parser.advance(&mut self.grid, b);
                 }

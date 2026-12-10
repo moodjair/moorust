@@ -302,6 +302,8 @@ fn spawn_console_shell() -> Option<Child> {
     cmd.env("PATH", "/bin")
         .env("HOME", "/root")
         .env("TERM", term)
+        // The console login, its shell and the desktop all use UTF-8 text.
+        .env("LANG", "C.UTF-8")
         .stdin(input)
         .stdout(output)
         .stderr(tty);

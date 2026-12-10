@@ -11,6 +11,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::applets;
+use crate::unicode;
 use crate::regex::glob_match;
 
 // ───────────────────────────── Lexer ─────────────────────────────
@@ -1001,7 +1002,8 @@ fn self_exe() -> PathBuf {
 
 impl Shell {
     pub fn new(interactive: bool) -> Shell {
-        let mut vars: HashMap<String, String> = std::env::vars().collect();
+        // vars() would panic on a value that is not UTF-8; keep its bytes instead.
+        let mut vars: HashMap<String, String> = std::env::vars_os().map(|(k, v)| (unicode::from_os(&k), unicode::from_os(&v))).collect();
         let mut exported: HashSet<String> = vars.keys().cloned().collect();
         let defaults = [
             ("PATH", "/bin:/sbin:/usr/bin:/usr/sbin"),
@@ -1010,6 +1012,9 @@ impl Shell {
             ("LOGNAME", "root"),
             ("SHELL", "/bin/sh"),
             ("TERM", "linux"),
+            // Text is UTF-8 everywhere; programs from bundles (Python, Node, Chrome)
+            // read this to decide, and fall back to ASCII without it.
+            ("LANG", "C.UTF-8"),
             // Colours as in Ubuntu: user@host green, directory blue.
             ("PS1", "\\[\\e[1;32m\\]\\u@\\h\\[\\e[0m\\]:\\[\\e[1;34m\\]\\w\\[\\e[0m\\]\\$ "),
             ("PS2", "> "),
@@ -1172,7 +1177,7 @@ impl Shell {
         let mut out = Vec::new();
         let _ = io::Read::read_to_end(&mut reader, &mut out);
         self.status = wait_pid(pid, 0).unwrap_or(1);
-        let mut s = String::from_utf8_lossy(&out).into_owned();
+        let mut s = unicode::from_bytes(&out);
         while s.ends_with('\n') {
             s.pop();
         }
@@ -1618,7 +1623,7 @@ impl Shell {
             }
             match kind {
                 RKind::In => {
-                    let f = File::open(target).map_err(|e| format!("{}: {}", target, io_err(&e)))?;
+                    let f = File::open(unicode::to_os(target)).map_err(|e| format!("{}: {}", target, io_err(&e)))?;
                     fds.f[n] = Some(f.into());
                 }
                 RKind::Out | RKind::Append => {
@@ -1629,7 +1634,7 @@ impl Shell {
                     } else {
                         oo.truncate(true);
                     }
-                    let f = oo.open(target).map_err(|e| format!("{}: {}", target, io_err(&e)))?;
+                    let f = oo.open(unicode::to_os(target)).map_err(|e| format!("{}: {}", target, io_err(&e)))?;
                     fds.f[n] = Some(f.into());
                 }
                 RKind::DupOut | RKind::DupIn => {
@@ -2110,7 +2115,8 @@ impl Shell {
         let env = self.child_env(envs);
         let build = |prog: &Path, arg0: &str, rest: &[String], fds_in: [Option<OwnedFd>; 3]| {
             let mut cmd = Command::new(prog);
-            cmd.arg0(arg0).args(rest).env_clear().envs(env.iter().cloned());
+            // Names with invalid UTF-8 go out as the bytes they came in as.
+            cmd.arg0(unicode::to_os(arg0)).args(rest.iter().map(|a| unicode::to_os(a))).env_clear().envs(env.iter().cloned());
             let [i, o, e] = fds_in;
             if let Some(f) = i {
                 cmd.stdin(Stdio::from(f));
@@ -2298,7 +2304,7 @@ impl Shell {
                     Some(t) => t.to_string(),
                 };
                 let old = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default();
-                match std::env::set_current_dir(&target) {
+                match std::env::set_current_dir(unicode::to_os(&target)) {
                     Ok(()) => {
                         if args.first().map(String::as_str) == Some("-") {
                             println!("{}", target);
@@ -2610,7 +2616,7 @@ impl Shell {
                 let env = self.child_env(&[]);
                 let name_ = &args[0];
                 let prog = self.find_in_path(name_).unwrap_or_else(|| if applets::is_applet(name_) { self_exe() } else { PathBuf::from(name_) });
-                let e = Command::new(prog).arg0(name_).args(&args[1..]).env_clear().envs(env).exec();
+                let e = Command::new(prog).arg0(unicode::to_os(name_)).args(args[1..].iter().map(|a| unicode::to_os(a))).env_clear().envs(env).exec();
                 eprintln!("exec: {}: {}", name_, io_err(&e));
                 126
             }
@@ -2662,7 +2668,7 @@ impl Shell {
                 }
             }
         }
-        let text = String::from_utf8_lossy(&line).into_owned();
+        let text = unicode::from_bytes(&line);
         let names: Vec<String> = if vars.is_empty() { vec!["REPLY".to_string()] } else { vars.iter().map(|s| s.to_string()).collect() };
         if vars.is_empty() {
             self.set_var("REPLY", text);
@@ -2915,7 +2921,7 @@ pub fn glob_expand(pat: &str) -> Vec<String> {
             if has_meta(comp) {
                 let dir = if base.is_empty() { ".".to_string() } else { base.clone() };
                 if let Ok(rd) = fs::read_dir(&dir) {
-                    let mut names: Vec<String> = rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+                    let mut names: Vec<String> = rd.flatten().map(|e| unicode::from_os(&e.file_name())).collect();
                     names.sort();
                     for n in names {
                         if n.starts_with('.') && !comp.starts_with('.') {
@@ -2923,7 +2929,7 @@ pub fn glob_expand(pat: &str) -> Vec<String> {
                         }
                         if glob_match(comp, &n) {
                             let full = if base.is_empty() { n.clone() } else if base.ends_with('/') { format!("{}{}", base, n) } else { format!("{}/{}", base, n) };
-                            if last || Path::new(&full).is_dir() {
+                            if last || Path::new(&unicode::to_os(&full)).is_dir() {
                                 next.push(full);
                             }
                         }
@@ -2932,7 +2938,7 @@ pub fn glob_expand(pat: &str) -> Vec<String> {
             } else {
                 let n = unescape(comp);
                 let full = if base.is_empty() { n } else if base.ends_with('/') { format!("{}{}", base, n) } else { format!("{}/{}", base, n) };
-                if Path::new(&full).exists() || fs::symlink_metadata(&full).is_ok() {
+                if Path::new(&unicode::to_os(&full)).exists() || fs::symlink_metadata(unicode::to_os(&full)).is_ok() {
                     next.push(full);
                 }
             }

@@ -3,11 +3,13 @@
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::os::unix::fs::{symlink, FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::system::{fmt_time, user_name};
-use super::Opts;
+use super::{path, Opts};
+use crate::unicode;
 use crate::cmds::{copy_recursive, format_bytes, move_path, remove_path};
 use crate::regex::glob_match;
 
@@ -43,8 +45,8 @@ fn each(prog: &str, args: &[String], f: impl Fn(&Path) -> io::Result<()>) -> Res
     }
     let mut rc = 0;
     for a in args {
-        if let Err(e) = f(Path::new(a)) {
-            eprintln!("{}: {}: {}", prog, a, e);
+        if let Err(e) = f(&path(a)) {
+            eprintln!("{}: {}: {}", prog, unicode::shown(a), e);
             rc = 1;
         }
     }
@@ -123,18 +125,18 @@ fn ls(args: &[String]) -> Res {
     };
     let (mut files, mut dirs, mut rc) = (Vec::new(), Vec::new(), 0);
     for t in &targets {
-        match fs::symlink_metadata(t) {
+        match fs::symlink_metadata(path(t)) {
             Ok(m) => {
                 let is_dir = m.is_dir()
-                    || (m.file_type().is_symlink() && !l.long && Path::new(t).is_dir());
+                    || (m.file_type().is_symlink() && !l.long && path(t).is_dir());
                 if is_dir && !l.dir_itself {
-                    dirs.push(PathBuf::from(t));
+                    dirs.push(path(t));
                 } else {
-                    files.push((t.clone(), PathBuf::from(t), m));
+                    files.push((t.clone(), path(t), m));
                 }
             }
             Err(e) => {
-                eprintln!("ls: cannot access '{}': {}", t, e);
+                eprintln!("ls: cannot access '{}': {}", unicode::shown(t), e);
                 rc = 2;
             }
         }
@@ -163,7 +165,7 @@ fn ls(args: &[String]) -> Res {
             }
         }
         for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
+            let name = unicode::from_os(&e.file_name());
             if name.starts_with('.') && !l.all && !l.almost_all {
                 continue;
             }
@@ -175,7 +177,7 @@ fn ls(args: &[String]) -> Res {
             if printed {
                 println!();
             }
-            println!("{}:", dir.display());
+            println!("{}:", unicode::shown(&unicode::from_os(dir.as_os_str())));
         }
         printed = true;
         if l.long {
@@ -213,7 +215,10 @@ fn ls_print(entries: &mut [(String, PathBuf, fs::Metadata)], l: &LsOpts) {
             ord
         }
     });
+    // On a terminal, names are made safe to show (invalid bytes as U+FFFD, control
+    // characters as '?'); into a pipe they go out as their own bytes.
     let paint = |name: &str, m: &fs::Metadata| -> String {
+        let name: &str = &if l.color { unicode::shown(name) } else { name.into() };
         let code = if !l.color {
             ""
         } else if m.is_dir() {
@@ -270,30 +275,47 @@ fn ls_print(entries: &mut [(String, PathBuf, fs::Metadata)], l: &LsOpts) {
             );
             if m.file_type().is_symlink() {
                 if let Ok(t) = fs::read_link(path) {
-                    line.push_str(&format!(" -> {}", t.display()));
+                    let t = unicode::from_os(t.as_os_str());
+                    line.push_str(" -> ");
+                    line.push_str(&if l.color { unicode::shown(&t) } else { t.as_str().into() });
                 }
             }
-            println!("{}", line);
+            out_line(&line);
         }
     } else if l.one {
         for (name, _, m) in entries.iter() {
-            println!("{}", paint(name, m));
+            out_line(&paint(name, m));
         }
     } else {
-        // Column-major layout like coreutils.
-        let width = crate::term::term_size().1.max(20) as usize;
-        let col = entries.iter().map(|e| e.0.chars().count()).max().unwrap_or(1) + 2;
-        let cols = (width / col).max(1);
-        let rows = entries.len().div_ceil(cols);
+        // Column-major layout like coreutils, measured in screen columns so that
+        // names with accents or CJK characters still line up.
+        let width = crate::term::term_size().0.max(20);
+        let widths: Vec<usize> = entries.iter().map(|e| unicode::str_width(&e.0)).collect();
+        let (rows, col) = layout(&widths, width);
         for r in 0..rows {
             let mut line = String::new();
-            for (name, _, m) in entries.iter().skip(r).step_by(rows) {
+            for (i, (name, _, m)) in entries.iter().enumerate().skip(r).step_by(rows) {
                 line.push_str(&paint(name, m));
-                line.push_str(&" ".repeat(col - name.chars().count()));
+                line.push_str(&" ".repeat(col - widths[i]));
             }
-            println!("{}", line.trim_end());
+            out_line(line.trim_end());
         }
     }
+}
+
+/// Print a line, turning stand-ins for invalid UTF-8 back into the original bytes.
+fn out_line(s: &str) {
+    let mut out = io::stdout().lock();
+    let _ = out.write_all(&unicode::to_bytes(s));
+    let _ = out.write_all(b"\n");
+}
+
+/// Rows and column width (in screen columns) to show names of these widths in a
+/// terminal `width` columns wide, filled column by column.
+fn layout(widths: &[usize], width: usize) -> (usize, usize) {
+    let col = widths.iter().copied().max().unwrap_or(1) + 2;
+    let cols = (width / col).max(1);
+    (widths.len().div_ceil(cols).max(1), col)
 }
 
 /// Destination for `src` when copying/moving onto `dst`.
@@ -323,13 +345,13 @@ fn transfer(prog: &str, srcs: &[String], op: impl Fn(&Path, &Path) -> io::Result
     let Some((dst, srcs)) = srcs.split_last().filter(|(_, s)| !s.is_empty()) else {
         return Err("missing destination operand".into());
     };
-    let dst = Path::new(dst);
+    let dst = &path(dst);
     if srcs.len() > 1 && !dst.is_dir() {
         return Err(format!("target '{}' is not a directory", dst.display()));
     }
     let mut rc = 0;
     for s in srcs {
-        let src = Path::new(s);
+        let src = &path(s);
         let target = target_for(src, dst);
         let res = if fs::symlink_metadata(src).is_ok() && is_within(src, &target) {
             Err(io::Error::other("source and destination are the same"))
@@ -378,7 +400,7 @@ fn rm(args: &[String]) -> Res {
     }
     let mut rc = 0;
     for a in &o.args {
-        let p = Path::new(a);
+        let p = &path(a);
         let last = a.trim_end_matches('/').rsplit('/').next().unwrap_or("");
         if last == "." || last == ".." || fs::canonicalize(p).is_ok_and(|c| c == Path::new("/")) {
             eprintln!("rm: refusing to remove '{}'", a);
@@ -858,7 +880,7 @@ fn find(args: &[String]) -> Res {
         tests.iter().all(|(neg, t)| {
             let hit = match t {
                 Test::Name(pat, icase) => {
-                    let n = p.file_name().unwrap_or(p.as_os_str()).to_string_lossy();
+                    let n = unicode::from_os(p.file_name().unwrap_or(p.as_os_str()));
                     if *icase {
                         glob_match(pat, &n.to_lowercase())
                     } else {
@@ -884,7 +906,7 @@ fn find(args: &[String]) -> Res {
     };
 
     let mut rc = 0;
-    let mut stack: Vec<(PathBuf, usize)> = roots.iter().rev().map(|r| (r.into(), 0)).collect();
+    let mut stack: Vec<(PathBuf, usize)> = roots.iter().rev().map(|r| (path(r), 0)).collect();
     let mut doomed: Vec<(PathBuf, bool)> = Vec::new();
     while let Some((p, depth)) = stack.pop() {
         let m = match fs::symlink_metadata(&p) {
@@ -914,19 +936,21 @@ fn find(args: &[String]) -> Res {
         if let Some(cmd) = &exec {
             let argv: Vec<String> = cmd
                 .iter()
-                .map(|c| c.replace("{}", &p.to_string_lossy()))
+                .map(|c| c.replace("{}", &unicode::from_os(p.as_os_str())))
                 .collect();
             let _ = io::stdout().flush();
-            if let Err(e) = std::process::Command::new(&argv[0]).args(&argv[1..]).status() {
+            let os: Vec<_> = argv.iter().map(|a| unicode::to_os(a)).collect();
+            if let Err(e) = std::process::Command::new(&os[0]).args(&os[1..]).status() {
                 eprintln!("find: {}: {}", argv[0], e);
                 rc = 1;
             }
         } else if delete {
             doomed.push((p, m.is_dir()));
-        } else if print0 {
-            print!("{}\0", p.display());
         } else {
-            println!("{}", p.display());
+            // The name's own bytes, so `find | xargs rm` reaches names that are not UTF-8.
+            let mut out = io::stdout().lock();
+            let _ = out.write_all(p.as_os_str().as_bytes());
+            let _ = out.write_all(if print0 { b"\0" } else { b"\n" });
         }
     }
     // Children were discovered after their parents, so delete in reverse.
@@ -947,6 +971,17 @@ fn find(args: &[String]) -> Res {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ls_columns_count_screen_columns() {
+        let names = ["a", "café-日本.txt", "b"];
+        let widths: Vec<usize> = names.iter().map(|n| unicode::str_width(n)).collect();
+        // The CJK name is 13 columns (11 characters): columns of 15 fit 5 in 80.
+        assert_eq!(layout(&widths, 80), (1, 15));
+        assert_eq!(layout(&widths, 30), (2, 15));
+        assert_eq!(layout(&widths, 10), (3, 15));
+        assert_eq!(layout(&[], 80), (1, 3));
+    }
 
     #[test]
     fn modes() {

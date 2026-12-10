@@ -9,6 +9,7 @@ use crate::term::{
     AltScreenGuard, Key, RawModeGuard,
 };
 use crate::ui::{LineInput, RESET, REV};
+use crate::unicode;
 
 const TAB: usize = 8;
 // Colours of the screen furniture (the text itself is coloured by `syntax`).
@@ -192,13 +193,14 @@ impl Editor {
     /// A missing file is a new buffer; any other failure is reported so nothing gets overwritten.
     fn open(&mut self, path: &str) -> Result<(), String> {
         self.name = Some(path.to_string());
-        match fs::read(path) {
+        match fs::read(unicode::to_os(path)) {
             Ok(bytes) => {
                 if bytes.contains(&0) {
                     return Err(format!("{}: is a binary file", path));
                 }
-                let text =
-                    String::from_utf8(bytes).map_err(|_| format!("{}: not valid UTF-8", path))?;
+                // Bytes that are not UTF-8 (a Latin-1 file, say) are kept as stand-ins,
+                // shown as U+FFFD and written back unchanged.
+                let text = unicode::from_bytes(&bytes);
                 self.set_text(&text);
                 self.status = format!("[ Read {} lines ]", self.lines.len());
                 Ok(())
@@ -593,6 +595,7 @@ impl Editor {
                         out.push('^');
                         out.push(((c as u8) ^ 0x40) as char);
                     }
+                    c if unicode::is_raw(c) => out.push('\u{fffd}'),
                     c => out.push(c),
                 }
             }
@@ -886,7 +889,7 @@ impl Editor {
     // ───────────── commands ─────────────
 
     fn write_file(&mut self, path: &str) -> bool {
-        match fs::write(path, self.text()) {
+        match fs::write(unicode::to_os(path), unicode::to_bytes(&self.text())) {
             Ok(()) => {
                 self.name = Some(path.to_string());
                 self.saved_revision = self.revision;
@@ -1143,6 +1146,10 @@ impl Editor {
             Key::Left | Key::Ctrl('b') => {
                 if self.cx > 0 {
                     self.cx -= 1;
+                    // Step over combining marks too: they share the letter's column.
+                    while self.cx > 0 && char_width(self.lines[self.cy][self.cx]) == 0 && !self.lines[self.cy][self.cx].is_control() {
+                        self.cx -= 1;
+                    }
                 } else if self.cy > 0 {
                     self.cy -= 1;
                     self.cx = self.lines[self.cy].len();
@@ -1151,6 +1158,10 @@ impl Editor {
             Key::Right | Key::Ctrl('f') => {
                 if self.cx < self.lines[self.cy].len() {
                     self.cx += 1;
+                    let line = &self.lines[self.cy];
+                    while self.cx < line.len() && char_width(line[self.cx]) == 0 && !line[self.cx].is_control() {
+                        self.cx += 1;
+                    }
                 } else if self.cy + 1 < self.lines.len() {
                     self.cy += 1;
                     self.cx = 0;

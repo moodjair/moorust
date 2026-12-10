@@ -219,7 +219,7 @@ impl Dialog {
             .iter()
             .rev()
             .map(|l| {
-                let w = l.len() as i32 * glyph_w() + 22;
+                let w = crate::canvas::text_width(l) + 22;
                 at -= w;
                 let r = Rect { x: at, y: a.y + a.h - 34, w, h: 26 };
                 at -= 6;

@@ -1596,7 +1596,7 @@ impl State {
                 c.round(x + 4, y, ICON_W - 8, ICON_H - 6, 6, 0x4a5a40);
             }
             ui::icon(c, kind, x + 22, y + 4, 40);
-            let lx = x + (ICON_W - label.len() as i32 * glyph_w()) / 2;
+            let lx = x + (ICON_W - crate::canvas::text_width(label)) / 2;
             c.text(lx + 1, y + 50, label, 0x000000);
             c.text(lx, y + 49, label, 0xffffff);
         }

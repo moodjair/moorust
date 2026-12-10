@@ -324,7 +324,7 @@ impl Settings {
                 let mut x = LEFT;
                 for u in users.iter().take(8) {
                     let label = format!("{}{}", u.name, if moorust_users::is_admin(&u.name) { " *" } else { "" });
-                    let w = label.len() as i32 * glyph_w() + 24;
+                    let w = crate::canvas::text_width(&label) + 24;
                     button(&mut out, x, 12, w, &label, Do::Select(u.name.clone()), if u.name == self.selected { ui::ACCENT } else { ui::BUTTON });
                     x += w + 6;
                 }

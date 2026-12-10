@@ -202,11 +202,11 @@ impl Pager {
             } else if chars.is_empty() {
                 rows.push((i, String::new()));
             } else {
-                for (n, chunk) in chars.chunks(body_w).enumerate() {
+                for (n, chunk) in wrap(&text, body_w).into_iter().enumerate() {
                     if rows.len() >= page {
                         break;
                     }
-                    rows.push((if n == 0 { i } else { usize::MAX }, chunk.iter().collect()));
+                    rows.push((if n == 0 { i } else { usize::MAX }, chunk));
                 }
             }
             i += 1;
@@ -471,5 +471,36 @@ impl Pager {
                 _ => {}
             }
         }
+    }
+}
+
+/// Split a line into screen rows of at most `width` columns. A wide character that
+/// would straddle the edge starts the next row, as on a terminal.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut rows = vec![String::new()];
+    let mut used = 0;
+    for c in text.chars() {
+        let c = if c.is_control() { '?' } else if crate::unicode::is_raw(c) { '\u{fffd}' } else { c };
+        let w = term::char_width(c);
+        if used + w > width && used > 0 {
+            rows.push(String::new());
+            used = 0;
+        }
+        rows.last_mut().expect("there is always a row").push(c);
+        used += w;
+    }
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wrap;
+
+    #[test]
+    fn wraps_by_screen_columns() {
+        assert_eq!(wrap("abcdef", 4), ["abcd", "ef"]);
+        // 日本語 is six columns: a wide character never straddles the edge.
+        assert_eq!(wrap("a日本語", 4), ["a日", "本語"]);
+        assert_eq!(wrap("cafe\u{301}s", 4), ["cafe\u{301}", "s"]);
     }
 }

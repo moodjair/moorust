@@ -2,6 +2,8 @@
 
 use std::collections::VecDeque;
 
+use moorust_desk::canvas::compose;
+use moorust_desk::unicode::char_width;
 use vte::{Params, Perform};
 
 const HISTORY: usize = 2000;
@@ -12,6 +14,10 @@ const BASE: [u32; 16] = [
     0x262626, 0xcc4c4c, 0x8fa876, 0xc7a23a, 0x3b6fd1, 0xa458b8, 0x2fa3a3, 0xc0c2c6,
     0x5c6068, 0xff6e6e, 0xa9c48c, 0xf4d35e, 0x6c9bff, 0xd07fe6, 0x52d6d6, 0xffffff,
 ];
+
+/// The right half of a wide (CJK, emoji) character, which takes two cells, has
+/// this in place of a character.
+pub const RIGHT_HALF: char = '\0';
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Cell {
@@ -66,12 +72,16 @@ pub struct Grid {
     pub title: Option<String>,
     /// Answers to questions from the program, to be written back to it.
     pub reply: Vec<u8>,
+    /// Whether G0 and G1 hold the DEC line drawing set (`ESC ( 0`), which mc,
+    /// dialog and ncurses programs use for boxes, and which of the two is in use.
+    line_drawing: [bool; 2],
+    shifted: bool,
 }
 
 impl Grid {
     pub fn new(cols: usize, rows: usize) -> Grid {
         let blank = Cell { c: ' ', fg: FG, bg: BG, bold: false };
-        Grid { cols, rows, cells: vec![blank; cols * rows], other: None, x: 0, y: 0, saved: (0, 0), top: 0, bottom: rows - 1, wrap: false, pen: PLAIN, cursor: true, app_cursor: false, history: VecDeque::new(), title: None, reply: Vec::new() }
+        Grid { cols, rows, cells: vec![blank; cols * rows], other: None, x: 0, y: 0, saved: (0, 0), top: 0, bottom: rows - 1, wrap: false, pen: PLAIN, cursor: true, app_cursor: false, history: VecDeque::new(), title: None, reply: Vec::new(), line_drawing: [false; 2], shifted: false }
     }
 
     fn cell(&self, c: char) -> Cell {
@@ -80,6 +90,17 @@ impl Grid {
         let bg = p.bg.unwrap_or(BG);
         let (fg, bg) = if p.reverse { (bg, fg) } else { (fg, bg) };
         Cell { c, fg, bg, bold: p.bold }
+    }
+
+    /// Before cell `i` is written over: if it is one half of a wide character, blank
+    /// the other half so that no half character is left on the screen.
+    fn unpair(&mut self, i: usize) {
+        let col = i % self.cols;
+        if self.cells[i].c == RIGHT_HALF && col > 0 {
+            self.cells[i - 1].c = ' ';
+        } else if char_width(self.cells[i].c) == 2 && col + 1 < self.cols && self.cells[i + 1].c == RIGHT_HALF {
+            self.cells[i + 1].c = ' ';
+        }
     }
 
     fn erase(&mut self, from: usize, to: usize) {
@@ -222,17 +243,47 @@ impl Grid {
 
 impl Perform for Grid {
     fn print(&mut self, c: char) {
+        let c = if self.line_drawing[self.shifted as usize] { dec_graphics(c) } else { c };
+        let width = char_width(c);
+        if width == 0 {
+            // A combining accent belongs to the character before it: join the two
+            // where Unicode has one character for the pair, otherwise leave it out
+            // rather than let it take a cell of its own.
+            let x = if self.wrap { self.x } else if self.x > 0 { self.x - 1 } else { return };
+            let mut i = self.y * self.cols + x;
+            if self.cells[i].c == RIGHT_HALF && x > 0 {
+                i -= 1;
+            }
+            if let Some(joined) = compose(self.cells[i].c, c) {
+                self.cells[i].c = joined;
+            }
+            return;
+        }
         if self.wrap {
             self.x = 0;
             self.line_feed();
             self.wrap = false;
         }
-        let cell = self.cell(c);
-        self.cells[self.y * self.cols + self.x] = cell;
-        if self.x + 1 == self.cols {
+        if width == 2 && self.x + 1 == self.cols {
+            // No room for both halves on this line: it goes on the next, as in xterm.
+            let i = self.y * self.cols + self.x;
+            self.unpair(i);
+            self.cells[i] = self.cell(' ');
+            self.x = 0;
+            self.line_feed();
+        }
+        let i = self.y * self.cols + self.x;
+        self.unpair(i);
+        self.cells[i] = self.cell(c);
+        if width == 2 {
+            self.unpair(i + 1);
+            self.cells[i + 1] = self.cell(RIGHT_HALF);
+        }
+        if self.x + width >= self.cols {
+            self.x = self.cols - 1;
             self.wrap = true;
         } else {
-            self.x += 1;
+            self.x += width;
         }
     }
 
@@ -242,6 +293,9 @@ impl Perform for Grid {
             b'\r' => self.goto(0, self.y),
             8 => self.goto(self.x.saturating_sub(1), self.y),
             b'\t' => self.goto((self.x / 8 + 1) * 8, self.y),
+            // Shift Out and Shift In: use G1 or G0.
+            0x0e => self.shifted = true,
+            0x0f => self.shifted = false,
             _ => {}
         }
     }
@@ -320,6 +374,11 @@ impl Perform for Grid {
     }
 
     fn esc_dispatch(&mut self, extra: &[u8], _: bool, byte: u8) {
+        // ESC ( 0 and ESC ) 0: line drawing in G0 or G1; ESC ( B: back to ASCII.
+        if let [set @ (b'(' | b')')] = extra {
+            self.line_drawing[(*set == b')') as usize] = byte == b'0';
+            return;
+        }
         if !extra.is_empty() {
             return;
         }
@@ -350,6 +409,15 @@ impl Perform for Grid {
     }
 }
 
+/// The DEC special graphics set: what `ESC ( 0` turns the letters into.
+fn dec_graphics(c: char) -> char {
+    const SET: &str = " ◆▒␉␌␍␊°±␤␋┘┐┌└┼⎺⎻─⎼⎽├┤┴┬│≤≥π≠£·";
+    match c {
+        '_'..='~' => SET.chars().nth(c as usize - '_' as usize).unwrap_or(c),
+        c => c,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,7 +430,53 @@ mod tests {
     }
 
     fn line(g: &Grid, y: usize) -> String {
-        g.cells[y * g.cols..(y + 1) * g.cols].iter().map(|c| c.c).collect::<String>().trim_end().to_string()
+        g.cells[y * g.cols..(y + 1) * g.cols].iter().map(|c| c.c).filter(|&c| c != RIGHT_HALF).collect::<String>().trim_end().to_string()
+    }
+
+    #[test]
+    fn utf8_split_across_reads() {
+        // One parser for the whole session: a character cut in two by read() still
+        // comes out whole.
+        let mut g = Grid::new(10, 2);
+        let mut p = vte::Parser::new();
+        let text = "caf\u{e9} \u{65e5}".as_bytes();
+        let (a, b) = text.split_at(4);
+        assert_eq!(a.last(), Some(&0xc3));
+        for chunk in [a, b] {
+            for &byte in chunk {
+                p.advance(&mut g, byte);
+            }
+        }
+        assert_eq!(line(&g, 0), "café 日");
+    }
+
+    #[test]
+    fn wide_characters_take_two_cells() {
+        let mut g = Grid::new(5, 3);
+        feed(&mut g, "a日本");
+        assert_eq!((g.cells[1].c, g.cells[2].c, g.cells[3].c, g.cells[4].c), ('日', RIGHT_HALF, '本', RIGHT_HALF));
+        // The next one does not fit in the last column: it starts the next line.
+        let mut g = Grid::new(4, 3);
+        feed(&mut g, "abc日x");
+        assert_eq!((line(&g, 0), line(&g, 1)), ("abc".into(), "日x".into()));
+        // Writing over half of one leaves no half character behind.
+        feed(&mut g, "\x1b[2;2Hz");
+        assert_eq!(line(&g, 1), " zx");
+    }
+
+    #[test]
+    fn combining_marks_join_the_letter() {
+        let mut g = Grid::new(10, 2);
+        feed(&mut g, "cafe\u{301}!\u{20d7}");
+        assert_eq!(line(&g, 0), "café!");
+        assert_eq!(g.x, 5);
+    }
+
+    #[test]
+    fn dec_line_drawing() {
+        let mut g = Grid::new(10, 2);
+        feed(&mut g, "\x1b(0lqk\x1b(Bx\x1b)0\x0emj\x0fq");
+        assert_eq!(line(&g, 0), "┌─┐x└┘q");
     }
 
     #[test]

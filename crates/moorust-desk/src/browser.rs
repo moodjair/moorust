@@ -174,7 +174,19 @@ pub fn run(url: Option<&str>, from: Option<&str>) -> Result<(), String> {
             });
         }
     }
-    helper.spawn().map_err(|e| format!("downloads: {}", e))?;
+    // Started through a middle process that leaves at once, so that init and not the
+    // browser (which never waits for children) collects the helper when it ends.
+    // SAFETY: fork and _exit are async-signal-safe.
+    unsafe {
+        helper.pre_exec(|| {
+            match libc::fork() {
+                -1 => Err(std::io::Error::last_os_error()),
+                0 => Ok(()),
+                _ => libc::_exit(0),
+            }
+        });
+    }
+    let _ = helper.spawn().map_err(|e| format!("downloads: {}", e))?.wait();
     let ours = ours.into_raw_fd();
     // SAFETY: let the browser inherit this end.
     unsafe { libc::fcntl(ours, libc::F_SETFD, 0) };

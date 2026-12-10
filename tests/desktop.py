@@ -271,9 +271,10 @@ def autostart():
             time.sleep(5)
             width, _, pixels = screen('autostart')
             r, g, b = pixels[(10 * width + width // 2) * 3:][:3]
-            if (b > 30 and b > r) or time.time() > end:
+            # The console is black; any wallpaper is not.
+            if r + g + b > 50 or time.time() > end:
                 break
-        check('the desktop starts at boot', b > 30 and b > r, 'pixel %s' % ((r, g, b),))
+        check('the desktop starts at boot', r + g + b > 50, 'pixel %s' % ((r, g, b),))
     finally:
         vm.kill()
 

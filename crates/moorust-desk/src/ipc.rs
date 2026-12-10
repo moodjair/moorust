@@ -30,6 +30,21 @@ pub fn eject(device: &str) -> Result<(), String> {
     send(&["eject", device])
 }
 
+/// Ask the desktop running now to save a screenshot into its user's Pictures. Run as
+/// root (over SSH, for example), it finds the session by itself.
+pub fn screenshot() -> Result<(), String> {
+    let mut sockets: Vec<std::path::PathBuf> = std::fs::read_dir("/run/user").into_iter().flatten().flatten().map(|e| e.path().join("desk.sock")).filter(|p| p.exists()).collect();
+    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
+        sockets.insert(0, std::path::Path::new(&dir).join("desk.sock"));
+    }
+    for path in sockets {
+        if UnixDatagram::unbound().and_then(|s| s.send_to(b"shot", &path)).is_ok() {
+            return Ok(());
+        }
+    }
+    Err("no desktop session is running".into())
+}
+
 /// Show a short message in the corner of the screen.
 pub fn notify(text: &str) {
     let _ = send(&["notify", text]);

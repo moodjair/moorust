@@ -192,13 +192,13 @@ impl App for Network {
         for (row, f) in self.found.iter().skip(self.top).take(SHOWN).enumerate() {
             let y = TOP + row as i32 * ROW;
             if Some(&f.name) == self.selected.as_ref() {
-                c.fill(8, y, W - 16, ROW, 0x35567f);
+                c.fill(8, y, W - 16, ROW, ui::SELECT);
             }
             c.text(14, y + 4, &ui::clip(&f.name, 34), ui::TEXT);
             // Four bars from -90 dBm to -50 dBm.
             for bar in 0..4 {
                 let lit = f.signal > -90 + bar * 12;
-                c.fill(300 + bar * 8, y + 16 - bar * 3, 6, 4 + bar * 3, if lit { 0x7fd16f } else { ui::BUTTON });
+                c.fill(300 + bar * 8, y + 16 - bar * 3, 6, 4 + bar * 3, if lit { ui::ACCENT } else { ui::BUTTON });
             }
             c.text(400, y + 4, &ui::clip(&f.security, 24), ui::DIM);
         }
@@ -222,7 +222,7 @@ impl App for Network {
         for (r, label) in buttons() {
             ui::button(c, r, label, if label == "Forget" { ui::BUTTON } else { ui::ACCENT });
         }
-        c.text(12, H - 26, &ui::clip(&self.message, ((W - 24) / glyph_w()) as usize), 0xe8c070);
+        c.text(12, H - 26, &ui::clip(&self.message, ((W - 24) / glyph_w()) as usize), ui::NOTE);
     }
 
     fn key(&mut self, p: Press) {

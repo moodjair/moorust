@@ -92,7 +92,64 @@ impl Canvas<'_> {
     }
 }
 
-fn mix(back: u32, front: u32, a: u32) -> u32 {
+impl Canvas<'_> {
+    /// A rectangle with rounded corners of radius `r`, edges smoothed.
+    pub fn round(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, colour: u32) {
+        let r = r.min(w / 2).min(h / 2).max(0);
+        if r == 0 {
+            return self.fill(x, y, w, h, colour);
+        }
+        self.fill(x, y + r, w, h - 2 * r, colour);
+        self.fill(x + r, y, w - 2 * r, r, colour);
+        self.fill(x + r, y + h - r, w - 2 * r, r, colour);
+        for dy in 0..r {
+            for dx in 0..r {
+                // Coverage of this corner pixel, from its distance to the corner's centre.
+                let (fx, fy) = (r as f32 - dx as f32 - 0.5, r as f32 - dy as f32 - 0.5);
+                let a = ((r as f32 + 0.5 - (fx * fx + fy * fy).sqrt()).clamp(0.0, 1.0) * 255.0) as u32;
+                for (px, py) in [(x + dx, y + dy), (x + w - 1 - dx, y + dy), (x + dx, y + h - 1 - dy), (x + w - 1 - dx, y + h - 1 - dy)] {
+                    self.blend(px, py, colour, a);
+                }
+            }
+        }
+    }
+
+    /// A smooth filled circle.
+    pub fn circle(&mut self, cx: i32, cy: i32, r: i32, colour: u32) {
+        self.round(cx - r, cy - r, 2 * r, 2 * r, r, colour);
+    }
+
+    fn blend(&mut self, x: i32, y: i32, colour: u32, a: u32) {
+        if a > 0 && x >= 0 && y >= 0 && x < self.w && y < self.h {
+            let at = (y * self.w + x) as usize;
+            self.px[at] = mix(self.px[at], colour, a);
+        }
+    }
+
+    /// Darken a rectangle by `a` out of 255: shadows and see-through panels.
+    pub fn shade(&mut self, x: i32, y: i32, w: i32, h: i32, a: u32) {
+        let (x0, x1) = (x.clamp(0, self.w), (x + w).clamp(0, self.w));
+        for row in y.clamp(0, self.h)..(y + h).clamp(0, self.h) {
+            for p in &mut self.px[(row * self.w + x0) as usize..(row * self.w + x1) as usize] {
+                *p = mix(*p, 0, a);
+            }
+        }
+    }
+
+    /// A soft shadow around a box, fading out over `size` pixels.
+    pub fn shadow(&mut self, x: i32, y: i32, w: i32, h: i32, size: i32) {
+        for k in 1..=size {
+            let a = (70 * (size - k + 1) / size / size).max(1) as u32;
+            let (x, y, w, h) = (x - k, y - k + 2, w + 2 * k, h + 2 * k);
+            self.shade(x, y, w, 1, a);
+            self.shade(x, y + h - 1, w, 1, a);
+            self.shade(x, y + 1, 1, h - 2, a);
+            self.shade(x + w - 1, y + 1, 1, h - 2, a);
+        }
+    }
+}
+
+pub fn mix(back: u32, front: u32, a: u32) -> u32 {
     [16, 8, 0].iter().fold(0, |out, s| {
         let (b, f) = ((back >> s) & 255, (front >> s) & 255);
         out | (((b * (255 - a) + f * a) / 255) << s)

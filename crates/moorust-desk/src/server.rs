@@ -53,12 +53,12 @@ const MENU: [(&str, &[&str]); 14] = [
 ];
 /// Shortcuts on the panel, and the icons on the desktop.
 const QUICK: [(&str, &str); 3] = [("files", "F"), ("browser", "W"), ("term", ">")];
-const ICONS: [(&str, &[&str], u32); 5] = [
-    ("Files", &["files"], 0xd9a93f),
-    ("Browser", &["browser"], 0x3b6fd1),
-    ("Terminal", &["term"], 0x16181d),
-    ("Trash", &["files", "trash"], 0x8f96a3),
-    ("Settings", &["settings"], 0x7a5bb0),
+const ICONS: [(&str, &[&str], &str); 5] = [
+    ("Computer", &["files", "/"], "computer"),
+    ("Home", &["files"], "home"),
+    ("Browser", &["browser"], "browser"),
+    ("Terminal", &["term"], "term"),
+    ("Trash", &["files", "trash"], "trash"),
 ];
 const QUICK_W: i32 = 34;
 /// Room at the right end of the panel for the network and the clock.
@@ -459,6 +459,10 @@ impl State {
                     self.launch(args);
                 }
             }
+            Some((&"shot", [])) => {
+                self.shot = Some(ui::Rect { x: 0, y: 0, w: self.screen.0, h: self.screen.1 });
+                self.dirty = true;
+            }
             Some((&"power", ["restart"])) => self.choose(Choice::Restart),
             Some((&"power", ["off"])) => self.choose(Choice::ShutDown),
             Some((&"eject", [device])) => {
@@ -579,6 +583,11 @@ impl State {
                 return;
             }
             if x < BUTTON_W && y >= self.screen.1 - PANEL_H {
+                return;
+            }
+            // The name at the top of the menu is not a button: keep it open.
+            if x < MENU_W && y >= top - 34 && y < top {
+                self.menu = true;
                 return;
             }
         }
@@ -823,9 +832,10 @@ impl State {
         // Wallpaper: a quiet vertical gradient.
         let base = wallpaper(self.session.as_ref().map(|x| x.user.home.as_str()));
         for y in 0..h {
-            let t = (y * 255 / h) as u32;
-            let lift = |shift: u32, by: u32| (((base >> shift) & 255) + t / by).min(255) << shift;
-            c.fill(0, y, w, 1, lift(16, 12) | lift(8, 9) | lift(0, 6));
+            // Darker at the top, lighter below, keeping the colour's own hue.
+            let t = 70 + (y * 70 / h.max(1)) as u32;
+            let lift = |shift: u32| ((((base >> shift) & 255) * t / 100).min(255)) << shift;
+            c.fill(0, y, w, 1, lift(16) | lift(8) | lift(0));
         }
         if self.greeting() {
             self.greeter.draw(c);
@@ -833,11 +843,15 @@ impl State {
             self.draw_pointer(c);
             return;
         }
-        for (k, (label, _, colour)) in ICONS.iter().enumerate() {
+        for (k, (label, _, kind)) in ICONS.iter().enumerate() {
             let (x, y) = (16, 16 + k as i32 * ICON_H);
-            c.fill(x + 22, y + 6, 40, 36, *colour);
-            c.fill(x + 22, y + 6, 40, 6, 0xdfe3ea);
-            c.text(x + (ICON_W - label.len() as i32 * glyph_w()) / 2, y + 48, label, 0xffffff);
+            if self.clicked_icon.is_some_and(|(j, _)| j == k) {
+                c.round(x + 4, y, ICON_W - 8, ICON_H - 6, 6, 0x4a5a40);
+            }
+            ui::icon(c, kind, x + 22, y + 4, 40);
+            let lx = x + (ICON_W - label.len() as i32 * glyph_w()) / 2;
+            c.text(lx + 1, y + 50, label, 0x000000);
+            c.text(lx, y + 49, label, 0xffffff);
         }
         for win in self.windows.iter().filter(|w| !w.minimized) {
             let Some(data) = win.surface.data::<SurfaceData>() else { continue };
@@ -847,62 +861,127 @@ impl State {
                 continue;
             }
             let active = self.focus.as_ref() == Some(&win.surface);
-            c.fill(win.x - 1, win.y - TITLE_H - 1, iw + 2, ih + TITLE_H + 2, 0x14161a);
-            c.fill(win.x, win.y - TITLE_H, iw, TITLE_H, if active { 0x3c4250 } else { 0x2b2e36 });
+            let (x, y) = (win.x, win.y - TITLE_H);
+            c.shadow(x, y, iw, ih + TITLE_H, if active { 14 } else { 8 });
+            let bar = if active { 0x2b2b2b } else { 0x353535 };
+            c.round(x - 1, y - 1, iw + 2, ih + TITLE_H + 2, 7, ui::BORDER);
+            c.round(x, y, iw, TITLE_H + 8, 6, bar);
+            c.fill(x, y + TITLE_H - 1, iw, 1, 0x232323);
             let buttons = if win.fixed { 2 } else { 3 };
-            let room = ((iw - buttons * TITLE_H - 16) / glyph_w()).max(0) as usize;
+            let room = ((iw - 2 * buttons * TITLE_H - 16) / glyph_w()).max(0) as usize;
             let title: String = win.title.chars().take(room).collect();
-            c.text(win.x + 8, win.y - TITLE_H + 5, &title, if active { 0xffffff } else { 0x9aa0aa });
-            c.fill(win.x + iw - TITLE_H + 4, win.y - TITLE_H + 4, TITLE_H - 8, TITLE_H - 8, 0xc0504d);
-            c.glyph(win.x + iw - TITLE_H + 9, win.y - TITLE_H + 5, '×', 0xffffff, true);
-            let at = |k: i32| win.x + iw - (k + 1) * TITLE_H;
-            let y = win.y - TITLE_H;
-            // Minimize: a line. Maximize: a box.
-            let low = at(if win.fixed { 1 } else { 2 });
-            c.fill(low + 8, y + TITLE_H - 9, TITLE_H - 16, 2, 0xe6e6e6);
-            if !win.fixed {
-                c.fill(at(1) + 7, y + 7, TITLE_H - 14, TITLE_H - 14, 0xe6e6e6);
-                c.fill(at(1) + 9, y + 10, TITLE_H - 18, TITLE_H - 19, if active { 0x3c4250 } else { 0x2b2e36 });
+            let tx = x + (iw - title.chars().count() as i32 * glyph_w()) / 2;
+            c.text(tx, y + 5, &title, if active { 0xdadada } else { 0x8a8a8a });
+            // Close, maximize, minimize from the right; round, as in Mint-Y.
+            let cell = |k: i32| (x + iw - (k + 1) * TITLE_H + TITLE_H / 2, y + TITLE_H / 2);
+            let under = |k: i32| {
+                let (cx, cy) = cell(k);
+                (self.pointer.0 - cx).abs() < TITLE_H / 2 && (self.pointer.1 - cy).abs() < TITLE_H / 2
+            };
+            let (cx, cy) = cell(0);
+            let close = if under(0) { ui::WARN } else if active { ui::ACCENT } else { 0x5a5a5a };
+            c.circle(cx, cy, 8, close);
+            for d in -3..=3 {
+                c.fill(cx + d, cy + d, 2, 2, 0x2b2b2b);
+                c.fill(cx + d, cy - d - 1, 2, 2, 0x2b2b2b);
+            }
+            let others: &[(i32, bool)] = if win.fixed { &[(1, false)] } else { &[(1, true), (2, false)] };
+            for &(k, maximize) in others {
+                let (cx, cy) = cell(k);
+                if under(k) {
+                    c.circle(cx, cy, 9, 0x4a4a4a);
+                }
+                let mark = if active { 0xc8c8c8 } else { 0x7a7a7a };
+                if maximize {
+                    c.fill(cx - 4, cy - 4, 9, 9, mark);
+                    c.fill(cx - 3, cy - 2, 7, 6, if under(k) { 0x4a4a4a } else { bar });
+                } else {
+                    c.fill(cx - 4, cy + 2, 9, 2, mark);
+                }
             }
             c.blit(win.x, win.y, px, iw, ih);
             if !win.fixed && win.restore.is_none() {
                 for k in 0..3 {
-                    c.fill(win.x + iw - 4 - k * 4, win.y + ih - 3, 2, 2, 0x8f96a3);
-                    c.fill(win.x + iw - 3, win.y + ih - 4 - k * 4, 2, 2, 0x8f96a3);
+                    c.fill(win.x + iw - 4 - k * 4, win.y + ih - 3, 2, 2, 0x7a7a7a);
+                    c.fill(win.x + iw - 3, win.y + ih - 4 - k * 4, 2, 2, 0x7a7a7a);
                 }
             }
         }
         let top = h - PANEL_H;
-        c.fill(0, top, w, PANEL_H, 0x202329);
-        c.fill(4, top + 4, BUTTON_W - 8, PANEL_H - 8, if self.menu { 0x5a9e4b } else { 0x3f7a35 });
-        c.text(22, top + 9, "Menu", 0xffffff);
-        for (k, (_, mark)) in QUICK.iter().enumerate() {
+        c.fill(0, top, w, PANEL_H, 0x2f2f2f);
+        c.fill(0, top, w, 1, 0x454545);
+        let on_menu = self.menu || (self.pointer.1 >= top && self.pointer.0 < BUTTON_W);
+        if on_menu {
+            c.round(4, top + 4, BUTTON_W - 8, PANEL_H - 8, 4, 0x474747);
+        }
+        // The Mint leaf: a green disc with a white bar.
+        c.circle(20, top + PANEL_H / 2, 9, ui::ACCENT);
+        c.fill(16, top + 12, 3, 11, 0xffffff);
+        c.fill(16, top + 20, 9, 3, 0xffffff);
+        c.text(34, top + 9, "Menu", 0xdadada);
+        let quick = [("files", "folder"), ("browser", "browser"), ("term", "term")];
+        for (k, (_, kind)) in quick.iter().enumerate() {
             let x = BUTTON_W + 8 + k as i32 * QUICK_W;
-            ui::button(c, ui::Rect { x, y: top + 4, w: QUICK_W - 4, h: PANEL_H - 8 }, mark, 0x2d3139);
+            if self.pointer.1 >= top && self.pointer.0 >= x && self.pointer.0 < x + QUICK_W - 4 {
+                c.round(x, top + 4, QUICK_W - 4, PANEL_H - 8, 4, 0x474747);
+            }
+            ui::icon(c, kind, x + 5, top + 7, 20);
         }
         let task = self.task_width();
         for (k, i) in self.tasks().into_iter().enumerate() {
             let win = &self.windows[i];
             let x = self.tasks_left() + k as i32 * task;
             let active = self.focus.as_ref() == Some(&win.surface);
-            c.fill(x, top + 4, task - 6, PANEL_H - 8, if active { 0x434956 } else { 0x2d3139 });
+            if active {
+                c.round(x, top + 4, task - 6, PANEL_H - 8, 4, 0x474747);
+                c.fill(x + 4, top + PANEL_H - 6, task - 14, 2, ui::ACCENT);
+            } else if !win.minimized {
+                c.round(x, top + 4, task - 6, PANEL_H - 8, 4, 0x3a3a3a);
+            }
             let title: String = win.title.chars().take(((task - 20) / glyph_w()).max(0) as usize).collect();
-            c.text(x + 8, top + 9, &title, if win.minimized { 0x8f96a3 } else { 0xe6e6e6 });
+            c.text(x + 8, top + 9, &title, if win.minimized { 0x8a8a8a } else { 0xdadada });
         }
-        c.text(w - 10 - self.clock.len() as i32 * glyph_w(), top + 9, &self.clock, 0xe6e6e6);
-        let colour = if self.link == "offline" { 0xd08770 } else { 0x9fd38f };
-        c.text(w - LINK_W, top + 9, self.link, colour);
-        c.text(w - LINK_W - SOUND_W, top + 9, "Sound", 0xe6e6e6);
+        c.text(w - 10 - self.clock.len() as i32 * glyph_w(), top + 9, &self.clock, 0xdadada);
+        // Network: bars, or a red mark when offline.
+        let nx = w - LINK_W;
+        let online = self.link != "offline";
+        for b in 0..4 {
+            c.fill(nx + b * 5, top + 23 - b * 4, 3, 4 + b * 4, if online { 0xdadada } else { 0x5a5a5a });
+        }
+        c.text(nx + 24, top + 9, self.link, if online { 0xdadada } else { 0xd87878 });
+        // Sound: a speaker.
+        let sx = w - LINK_W - SOUND_W + 14;
+        c.fill(sx, top + 13, 4, 8, 0xdadada);
+        for k in 0..6 {
+            c.fill(sx + 4 + k, top + 13 - k, 1, 8 + 2 * k, 0xdadada);
+        }
+        c.fill(sx + 13, top + 12, 2, 10, 0xdadada);
+        c.fill(sx + 17, top + 9, 2, 16, 0xdadada);
         if self.menu {
             let mt = self.menu_top();
-            c.fill(0, mt - 1, MENU_W + 1, top - mt + 1, 0x14161a);
-            c.fill(0, mt, MENU_W, top - mt, 0x2b2e36);
-            for (i, (label, _)) in MENU.iter().enumerate() {
+            c.shadow(0, mt - 34, MENU_W, top - mt + 34, 10);
+            c.round(0, mt - 34, MENU_W, top - mt + 40, 6, 0x2f2f2f);
+            let who = self.session.as_ref().map_or("", |s| s.user.name.as_str());
+            c.circle(18, mt - 17, 10, ui::ACCENT);
+            c.glyph(15, mt - 25, who.chars().next().unwrap_or('?').to_ascii_uppercase(), 0xffffff, true);
+            c.text(36, mt - 25, who, 0xdadada);
+            c.fill(8, mt - 2, MENU_W - 16, 1, 0x454545);
+            for (i, (label, args)) in MENU.iter().enumerate() {
                 let y = mt + i as i32 * ITEM_H;
-                if self.pointer.0 < MENU_W && self.pointer.1 >= y && self.pointer.1 < y + ITEM_H {
-                    c.fill(0, y, MENU_W, ITEM_H, 0x3f7a35);
+                if args.first() == Some(&"lock") {
+                    c.fill(8, y, MENU_W - 16, 1, 0x454545);
                 }
-                c.text(14, y + (ITEM_H - GLYPH_H) / 2, label, 0xffffff);
+                if self.pointer.0 < MENU_W && self.pointer.1 >= y && self.pointer.1 < y + ITEM_H {
+                    c.round(4, y + 1, MENU_W - 8, ITEM_H - 2, 4, ui::SELECT);
+                }
+                let kind = match args {
+                    ["term", "top"] => "tasks",
+                    ["term", "mc"] => "mc",
+                    [first, ..] => first,
+                    [] => "logout",
+                };
+                ui::icon(c, kind, 10, y + 4, 20);
+                c.text(40, y + (ITEM_H - GLYPH_H) / 2, label, 0xdadada);
             }
         }
         if let Some(Some((sx, sy))) = self.selecting {
@@ -918,11 +997,13 @@ impl State {
 
     fn draw_notes(&self, c: &mut Canvas) {
         for (i, (text, _)) in self.notes.iter().enumerate() {
-            let width = text.chars().count() as i32 * glyph_w() + 28;
-            let r = ui::Rect { x: self.screen.0 - width - 12, y: 12 + i as i32 * 38, w: width, h: 32 };
-            c.fill(r.x - 1, r.y - 1, r.w + 2, r.h + 2, 0x5a9e4b);
-            c.fill(r.x, r.y, r.w, r.h, 0x23262d);
-            c.text(r.x + 14, r.y + 8, text, 0xffffff);
+            let width = text.chars().count() as i32 * glyph_w() + 40;
+            let r = ui::Rect { x: self.screen.0 - width - 12, y: 12 + i as i32 * 44, w: width, h: 36 };
+            c.shadow(r.x, r.y, r.w, r.h, 8);
+            c.round(r.x - 1, r.y - 1, r.w + 2, r.h + 2, 7, ui::BORDER);
+            c.round(r.x, r.y, r.w, r.h, 6, 0x2f2f2f);
+            c.circle(r.x + 15, r.y + r.h / 2, 5, ui::ACCENT);
+            c.text(r.x + 28, r.y + 10, text, 0xdadada);
         }
     }
 

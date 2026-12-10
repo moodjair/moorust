@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 
 use crate::app::{self, App, Press};
 use crate::canvas::{glyph_w, Canvas, GLYPH_H};
-use crate::clip;
+use crate::{clip, ui};
 use crate::grid::{Grid, BG};
 use crate::keys::bytes_for;
 
@@ -133,7 +133,7 @@ impl App for Terminal {
                 let cursor = self.back == 0 && self.grid.cursor && (col, row) == (self.grid.x, self.grid.y);
                 let (mut fg, mut bg) = if cursor { (cell.bg, cell.fg) } else { (cell.fg, cell.bg) };
                 if self.selected(first + row, col) {
-                    (fg, bg) = (0xffffff, 0x3b5a8a);
+                    (fg, bg) = (0xffffff, ui::SELECT);
                 }
                 if bg != BG {
                     c.fill(x, y, glyph_w(), GLYPH_H, bg);

@@ -336,7 +336,7 @@ impl App for Editor {
                 let a = if l == from.0 { from.1 } else { 0 };
                 let b = if l == to.0 { to.1 } else { self.lines[l].len() + 1 };
                 let (a, b) = (a.saturating_sub(self.left).min(self.cols), b.saturating_sub(self.left).min(self.cols));
-                c.fill(8 + a as i32 * glyph_w(), BAR_H + 4 + row as i32 * GLYPH_H, (b - a) as i32 * glyph_w(), GLYPH_H, 0x3b5a8a);
+                c.fill(8 + a as i32 * glyph_w(), BAR_H + 4 + row as i32 * GLYPH_H, (b - a) as i32 * glyph_w(), GLYPH_H, ui::SELECT);
             }
         }
         for (i, line) in self.lines.iter().skip(self.top).take(self.rows).enumerate() {
@@ -345,7 +345,7 @@ impl App for Editor {
         }
         if self.naming.is_none() && self.at.0 >= self.top && self.at.0 < self.top + self.rows {
             let (x, y) = ((self.at.1 - self.left) as i32, (self.at.0 - self.top) as i32);
-            c.fill(8 + x * glyph_w(), BAR_H + 4 + y * GLYPH_H, 2, GLYPH_H, 0x6fd86f);
+            c.fill(8 + x * glyph_w(), BAR_H + 4 + y * GLYPH_H, 2, GLYPH_H, ui::ACCENT);
         }
         let bottom = c.h - 24;
         c.fill(0, bottom, c.w, 24, ui::BAR);

@@ -126,10 +126,10 @@ impl Greeter {
 
     fn layout(&self, screen: (i32, i32)) -> (Rect, Vec<Rect>, Rect, Rect, Vec<Rect>) {
         let rows = self.users.len().min(6) as i32;
-        let h = 170 + rows * 32;
+        let h = 240 + rows * 32;
         let b = Rect { x: (screen.0 - BOX_W) / 2, y: (screen.1 - h) / 2, w: BOX_W, h };
-        let names = (0..rows).map(|i| Rect { x: b.x + 24, y: b.y + 44 + i * 32, w: BOX_W - 48, h: 28 }).collect();
-        let field = Rect { x: b.x + 24, y: b.y + 56 + rows * 32, w: BOX_W - 48, h: 28 };
+        let names = (0..rows).map(|i| Rect { x: b.x + 24, y: b.y + 114 + i * 32, w: BOX_W - 48, h: 28 }).collect();
+        let field = Rect { x: b.x + 24, y: b.y + 126 + rows * 32, w: BOX_W - 48, h: 28 };
         let enter = Rect { x: b.x + 24, y: field.y + 40, w: BOX_W - 48, h: 30 };
         let mut at = 16;
         let power = self
@@ -146,20 +146,31 @@ impl Greeter {
 
     pub fn draw(&self, c: &mut Canvas) {
         let (b, names, field, enter, power) = self.layout((c.w, c.h));
-        c.fill(b.x, b.y, b.w, b.h, ui::BACK);
-        let heading = if self.lock { "Locked" } else { "MooRust" };
-        c.text(b.x + (b.w - heading.len() as i32 * glyph_w()) / 2, b.y + 16, heading, ui::TEXT);
+        c.shadow(b.x, b.y, b.w, b.h, 18);
+        c.round(b.x - 1, b.y - 1, b.w + 2, b.h + 2, 11, ui::BORDER);
+        c.round(b.x, b.y, b.w, b.h, 10, 0x2f2f2f);
+        // The chosen account's picture: its first letter on a green disc.
+        let name = self.users.get(self.chosen).map_or("?", |u| u.name.as_str());
+        let (cx, cy) = (b.x + b.w / 2, b.y + 46);
+        c.circle(cx, cy, 30, 0x6f8a5a);
+        c.circle(cx, cy, 28, ui::ACCENT);
+        c.glyph(cx - glyph_w() / 2, cy - 8, name.chars().next().unwrap_or('?').to_ascii_uppercase(), 0xffffff, true);
+        let heading = if self.lock { format!("{} (locked)", name) } else { "Welcome to MooRust".to_string() };
+        c.text(b.x + (b.w - heading.chars().count() as i32 * glyph_w()) / 2, b.y + 86, &heading, ui::TEXT);
         let first = self.chosen.saturating_sub(5);
         for (r, (i, u)) in names.into_iter().zip(self.users.iter().enumerate().skip(first)) {
             ui::button(c, r, &u.name, if i == self.chosen { ui::ACCENT } else { ui::BUTTON });
         }
-        c.fill(field.x, field.y, field.w, field.h, ui::FIELD);
+        c.round(field.x, field.y, field.w, field.h, 4, ui::ACCENT);
+        c.round(field.x + 1, field.y + 1, field.w - 2, field.h - 2, 3, ui::FIELD);
         let stars: String = "*".repeat(self.password.chars().count().min(40));
-        c.text(field.x + 8, field.y + 6, &format!("{}_", stars), ui::TEXT);
+        let shown = if self.password.is_empty() { "Password".to_string() } else { format!("{}_", stars) };
+        c.text(field.x + 8, field.y + 6, &shown, if self.password.is_empty() { ui::DIM } else { ui::TEXT });
         ui::button(c, enter, if self.lock { "Unlock" } else { "Log in" }, ui::ACCENT);
-        c.text(b.x + 24, enter.y + 40, &ui::clip(&self.message, ((b.w - 48) / glyph_w()) as usize), 0xe8a0a0);
+        c.text(b.x + 24, enter.y + 40, &ui::clip(&self.message, ((b.w - 48) / glyph_w()) as usize), 0xe88a8a);
         for (r, label) in power.into_iter().zip(self.buttons()) {
-            ui::button(c, r, label, ui::BUTTON);
+            c.shadow(r.x, r.y, r.w, r.h, 4);
+            ui::button(c, r, label, 0x2f2f2f);
         }
     }
 

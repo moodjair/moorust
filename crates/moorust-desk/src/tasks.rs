@@ -166,7 +166,7 @@ impl App for Tasks {
         for (row, p) in self.list.iter().skip(self.top).take(SHOWN).enumerate() {
             let y = TOP + row as i32 * ROW;
             if p.pid == self.selected {
-                c.fill(8, y, W - 16, ROW, 0x35567f);
+                c.fill(8, y, W - 16, ROW, ui::SELECT);
             }
             let user = users.iter().find(|u| u.uid == p.uid).map_or_else(|| p.uid.to_string(), |u| u.name.clone());
             let line = format!("{:>5}  {:<9} {:>5.1}% {:>5} MB  {}", p.pid, ui::clip(&user, 9), p.cpu, p.memory_kb / 1024, p.name);
@@ -177,7 +177,7 @@ impl App for Tasks {
             ui::button(c, r, label, if on { ui::ACCENT } else { ui::BUTTON });
         }
         let note = if self.message.is_empty() && !admin::am_root() && !self.password.is_empty() { "password typed".to_string() } else { self.message.clone() };
-        c.text(12, H - 28, &ui::clip(&note, ((W - 24) / glyph_w()) as usize), 0xe8c070);
+        c.text(12, H - 28, &ui::clip(&note, ((W - 24) / glyph_w()) as usize), ui::NOTE);
     }
 
     fn key(&mut self, p: Press) {

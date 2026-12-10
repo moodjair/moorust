@@ -118,7 +118,7 @@ impl App for Store {
             c.fill(f.x, f.y, f.w, f.h, ui::FIELD);
             c.text(f.x + 6, f.y + 4, &format!("{}_", "*".repeat(self.password.chars().count().min(32))), ui::TEXT);
         }
-        c.text(16, H - 28, &ui::clip(&self.message, ((W - 24) / glyph_w()) as usize), 0xe8c070);
+        c.text(16, H - 28, &ui::clip(&self.message, ((W - 24) / glyph_w()) as usize), ui::NOTE);
     }
 
     fn key(&mut self, p: Press) {

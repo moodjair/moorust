@@ -17,7 +17,7 @@ const LEFT: i32 = SIDE + 16;
 const PAGES: [&str; 9] = ["About", "Time", "Screen", "Network", "Sound", "Users", "Update", "Backup", "Power"];
 /// For everybody; each user's own choice is in `~/.desk.conf`.
 pub const CONFIG: &str = "/etc/desk.conf";
-pub const BACKGROUNDS: [(&str, u32); 5] = [("Blue", 0x1d2b3a), ("Green", 0x1c3326), ("Purple", 0x2c2140), ("Red", 0x3a1d22), ("Grey", 0x2a2c30)];
+pub const BACKGROUNDS: [(&str, u32); 5] = [("Mint", 0x1f2b24), ("Blue", 0x1d2b3a), ("Purple", 0x2c2140), ("Grey", 0x2a2a2a), ("Red", 0x3a1d22)];
 
 /// The text fields, by number.
 const MINE: usize = 0;
@@ -494,7 +494,7 @@ impl App for Settings {
                 }
             }
         }
-        c.text(LEFT, H - 28, &ui::clip(&self.message, ((W - LEFT - 8) / glyph_w()) as usize), 0xe8c070);
+        c.text(LEFT, H - 28, &ui::clip(&self.message, ((W - LEFT - 8) / glyph_w()) as usize), ui::NOTE);
     }
 
     fn key(&mut self, p: Press) {

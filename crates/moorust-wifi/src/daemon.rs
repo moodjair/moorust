@@ -154,7 +154,11 @@ pub fn run() -> Result<(), String> {
         while held() {
             thread::sleep(Duration::from_millis(300));
         }
-        let _ = fs::remove_file(RELOAD);
+        // A reload is someone's choice (`wifi prefer`, a new login): the first network
+        // must then be tried even if it was silent before.
+        if fs::remove_file(RELOAD).is_ok() {
+            avoid = None;
+        }
         // A broken file is reported, not fatal: init would only start us again.
         let config = match Config::load() {
             Ok(c) => c,

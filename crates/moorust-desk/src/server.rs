@@ -83,6 +83,8 @@ enum Popup {
     Calendar(i32, u32),
     /// Level and muted, as last read or set.
     Volume(u32, bool),
+    /// What `State::wifi` holds.
+    Network,
     /// Where the right click was.
     Desktop(i32, i32),
 }
@@ -90,6 +92,15 @@ const QUICK_W: i32 = 34;
 /// Room at the right end of the panel for the network and the clock.
 const LINK_W: i32 = 116;
 const SOUND_W: i32 = 56;
+/// Rows of the panel's popups, tall enough for a finger.
+const POP_ROW: i32 = 32;
+const NET_W: i32 = 360;
+/// Networks shown at once in the network popup; the wheel scrolls the rest.
+const NET_ROWS: i32 = 6;
+/// The network popup from its top: status lines, the list's heading, the list, two actions.
+const NET_HEAD: i32 = 96;
+const NET_LIST: i32 = NET_HEAD + POP_ROW;
+const NET_ACTIONS: i32 = NET_LIST + NET_ROWS * POP_ROW + 6;
 const ICON_W: i32 = 84;
 const ICON_H: i32 = 76;
 
@@ -202,8 +213,14 @@ struct State {
     snap: Option<u8>,
     clicked_icon: Option<(usize, Instant)>,
     media: Media,
-    /// What the panel says about the network.
-    link: &'static str,
+    /// What the panel says about the network, and the WiFi signal when known.
+    link: panel::Link,
+    signal: Option<i32>,
+    /// The network popup's contents and its background `wifi` commands.
+    wifi: panel::WifiView,
+    /// A finger or button is dragging the volume slider; when the level was last sent.
+    sliding: bool,
+    slid: Instant,
     /// The screen is locked: the greeter is shown over a session that goes on.
     screen_locked: bool,
     last_input: Instant,
@@ -359,7 +376,11 @@ impl State {
         let top = h - PANEL_H;
         match p {
             Popup::Calendar(..) => ui::Rect { x: w - 274, y: top - 270, w: 268, h: 264 },
-            Popup::Volume(..) => ui::Rect { x: (w - LINK_W - SOUND_W - 110).max(0), y: top - 108, w: 240, h: 102 },
+            Popup::Volume(..) => ui::Rect { x: (w - LINK_W - SOUND_W - 110).max(0), y: top - 140, w: 260, h: 134 },
+            Popup::Network => {
+                let h = NET_ACTIONS + 2 * POP_ROW + 6;
+                ui::Rect { x: (w - NET_W - 6).max(0), y: (top - h - 6).max(0), w: NET_W, h }
+            }
             Popup::Desktop(x, y) => {
                 let (mw, mh) = (220, DESKTOP_MENU.len() as i32 * ITEM_H + 8);
                 ui::Rect { x: x.min(w - mw - 2), y: y.min(top - mh - 2), w: mw, h: mh }
@@ -382,14 +403,43 @@ impl State {
                 self.popup = Some(Popup::Calendar(year, month));
             }
             Popup::Volume(level, muted) => {
-                let (tx, tw) = (r.x + 16, r.w - 32);
-                if y >= r.y + 34 && y < r.y + 66 {
-                    let level = ((x - tx) * 100 / tw).clamp(0, 100) as u32;
-                    self.set_volume(level, muted);
-                } else if y >= r.y + 68 && x < r.x + 120 {
+                self.popup = Some(p);
+                // The track with room above and below it: a finger is not a pixel.
+                if y >= r.y + 36 && y < r.y + 84 {
+                    let level = panel::slider_level(x, r.x + 20, r.w - 40);
+                    self.popup = Some(Popup::Volume(level, muted));
+                    // Following the finger until it lifts; the level is kept then.
+                    self.sliding = true;
+                    self.send_level(level);
+                } else if mute_rect(r).has(x, y) {
                     self.set_volume(level, !muted);
-                } else {
-                    self.popup = Some(p);
+                }
+            }
+            Popup::Network => {
+                self.popup = Some(p);
+                if y >= r.y + NET_HEAD && y < r.y + NET_LIST {
+                    if x >= r.x + r.w - 120 {
+                        self.wifi.start_scan();
+                    }
+                } else if y >= r.y + NET_LIST && y < r.y + NET_LIST + NET_ROWS * POP_ROW {
+                    let row = ((y - r.y - NET_LIST) / POP_ROW) as usize;
+                    let Some(name) = self.wifi.found.get(self.wifi.top + row).map(|f| f.name.clone()) else { return };
+                    if self.wifi.current().as_deref() == Some(name.as_str()) {
+                        self.wifi.message = format!("Already connected to {}", name);
+                    } else if self.wifi.saved.contains(&name) {
+                        self.wifi.prefer(&name);
+                    } else {
+                        // A new network needs its password typed: the Network application asks.
+                        self.popup = None;
+                        self.launch(&["network"]);
+                    }
+                } else if y >= r.y + NET_ACTIONS && y < r.y + NET_ACTIONS + 2 * POP_ROW {
+                    self.popup = None;
+                    if y < r.y + NET_ACTIONS + POP_ROW {
+                        self.launch(&["network"]);
+                    } else {
+                        self.launch(&["settings", "Network"]);
+                    }
                 }
             }
             Popup::Desktop(..) => match (y - r.y - 4) / ITEM_H {
@@ -400,11 +450,77 @@ impl State {
                 }
                 2 | 3 => self.launch(&["settings", "Screen"]),
                 _ => {
-                    self.link = link();
+                    (self.link, self.signal) = panel::link();
                     self.battery = panel::battery();
                 }
             },
         }
+    }
+
+    /// Set the level while the slider is dragged: not saved yet, and at most every 60 ms
+    /// so that a drag does not start a crowd of `sound` processes.
+    fn send_level(&mut self, level: u32) {
+        self.slid = Instant::now();
+        let level = level.to_string();
+        if let Ok(child) = Command::new("/bin/sound").args(["volume", &level]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn() {
+            self.children.push(child);
+        }
+    }
+
+    /// The pointer moved while the volume slider is held.
+    fn slide(&mut self) {
+        let Some(Popup::Volume(old, muted)) = self.popup else {
+            // Closed meanwhile (Esc): nothing to follow.
+            self.sliding = false;
+            return;
+        };
+        let r = self.popup_rect(Popup::Volume(old, muted));
+        let level = panel::slider_level(self.pointer.0, r.x + 20, r.w - 40);
+        self.popup = Some(Popup::Volume(level, muted));
+        if level != old && self.slid.elapsed().as_millis() >= 60 {
+            self.send_level(level);
+        }
+    }
+
+    /// The slider let go: the level it ends on is set and kept.
+    fn slide_end(&mut self) {
+        self.sliding = false;
+        if let Some(Popup::Volume(level, muted)) = self.popup {
+            self.set_volume(level, muted);
+        }
+    }
+
+    /// Open the network popup: what is quick to read now, the scan in the background.
+    fn open_network(&mut self) {
+        self.wifi.message.clear();
+        self.wifi.top = 0;
+        self.wifi.look();
+        self.wifi.start_scan();
+        self.popup = Some(Popup::Network);
+    }
+
+    /// The wheel over the panel's popups and its sound icon; false when it is for a window.
+    fn panel_wheel(&mut self, steps: i32) -> bool {
+        if self.greeting() {
+            return false;
+        }
+        let (x, y) = self.pointer;
+        let (w, top) = (self.screen.0, self.screen.1 - PANEL_H);
+        let step = |level: u32| (level as i32 - steps * 5).clamp(0, 100) as u32;
+        match self.popup {
+            Some(Popup::Volume(level, muted)) => self.set_volume(step(level), muted),
+            Some(Popup::Network) if self.popup_rect(Popup::Network).has(x, y) => {
+                let most = self.wifi.found.len().saturating_sub(NET_ROWS as usize) as i64;
+                self.wifi.top = (self.wifi.top as i64 + steps as i64).clamp(0, most) as usize;
+            }
+            // Over the speaker: read the level once; the popup it opens then keeps it.
+            _ if y >= top && x >= w - LINK_W - SOUND_W - 6 && x < w - LINK_W - 6 => {
+                let (level, muted) = panel::volume().unwrap_or((0, false));
+                self.set_volume(step(level), muted);
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// Change the volume from the panel and keep it as the user's choice.
@@ -603,6 +719,10 @@ impl State {
     fn pointer_moved(&mut self) {
         let (x, y) = self.pointer;
         self.dirty = true;
+        if self.sliding {
+            self.slide();
+            return;
+        }
         if let Some((surface, dx, dy)) = &self.drag {
             let (surface, dx, dy) = (surface.clone(), *dx, *dy);
             let limit = self.screen.1 - PANEL_H;
@@ -688,6 +808,10 @@ impl State {
             return;
         }
         if !down {
+            if self.sliding {
+                self.slide_end();
+                return;
+            }
             if let (Some((surface, ..)), Some(side)) = (self.drag.take(), self.snap.take()) {
                 if let Some(i) = self.windows.iter().position(|w| w.surface == surface) {
                     self.snap_window(i, side);
@@ -751,7 +875,9 @@ impl State {
                     return;
                 }
                 if x >= w - LINK_W - 6 {
-                    self.launch(&["network"]);
+                    if !opened(Popup::Network) {
+                        self.open_network();
+                    }
                     return;
                 }
                 if x >= w - LINK_W - SOUND_W - 6 {
@@ -1019,8 +1145,7 @@ impl State {
                 }
             }
             Event::Wheel(steps) => {
-                if let Some(Popup::Volume(level, muted)) = self.popup {
-                    self.set_volume((level as i32 - steps * 5).clamp(0, 100) as u32, muted);
+                if self.panel_wheel(steps) {
                     self.dirty = true;
                     return;
                 }
@@ -1151,8 +1276,13 @@ impl State {
         if hover(w - 50, w) {
             c.round(w - 52, top + 4, 50, PANEL_H - 8, 4, 0x474747);
         }
-        if hover(w - LINK_W - SOUND_W - 6, w - LINK_W - 6) {
+        // The icon of an open popup stays lit, as it does under the pointer.
+        let open = |p: Popup| self.popup.is_some_and(|q| std::mem::discriminant(&q) == std::mem::discriminant(&p));
+        if hover(w - LINK_W - SOUND_W - 6, w - LINK_W - 6) || open(Popup::Volume(0, false)) {
             c.round(w - LINK_W - SOUND_W + 4, top + 4, SOUND_W - 12, PANEL_H - 8, 4, 0x474747);
+        }
+        if hover(w - LINK_W - 6, w - 50) || open(Popup::Network) {
+            c.round(w - LINK_W - 4, top + 4, LINK_W - 48, PANEL_H - 8, 4, 0x474747);
         }
         c.text(w - 10 - self.clock.len() as i32 * glyph_w(), top + 9, &self.clock, 0xdadada);
         if let Some((level, charging)) = self.battery {
@@ -1166,13 +1296,34 @@ impl State {
             let label = format!("{}%{}", level, if charging { "+" } else { "" });
             c.text(bx + 31, top + 9, &label, 0xdadada);
         }
-        // Network: bars, or a red mark when offline.
+        // Network: WiFi bars lit by the signal, or a wired plug; the warning colour when
+        // joined but the router does not answer, red when offline.
         let nx = w - LINK_W;
-        let online = self.link != "offline";
-        for b in 0..4 {
-            c.fill(nx + b * 5, top + 23 - b * 4, 3, 4 + b * 4, if online { 0xdadada } else { 0x5a5a5a });
+        let colour = match self.link {
+            panel::Link::Wifi | panel::Link::Wired => 0xdadada,
+            panel::Link::NoRouter => ui::NOTE,
+            panel::Link::Connecting => ui::DIM,
+            panel::Link::Offline => 0xd87878,
+        };
+        if self.link == panel::Link::Wired {
+            // Three boxes joined, as wired networks are drawn.
+            c.fill(nx + 6, top + 8, 9, 7, colour);
+            c.fill(nx + 10, top + 15, 1, 4, colour);
+            c.fill(nx + 2, top + 18, 17, 1, colour);
+            c.fill(nx + 2, top + 18, 1, 3, colour);
+            c.fill(nx + 18, top + 18, 1, 3, colour);
+            c.fill(nx, top + 21, 6, 5, colour);
+            c.fill(nx + 15, top + 21, 6, 5, colour);
+        } else {
+            let lit = match self.link {
+                panel::Link::Wifi | panel::Link::NoRouter => self.signal.map_or(4, panel::bars),
+                _ => 0,
+            };
+            for b in 0..4 {
+                c.fill(nx + b * 5, top + 23 - b * 4, 3, 4 + b * 4, if b < lit { colour } else { 0x5a5a5a });
+            }
         }
-        c.text(nx + 24, top + 9, self.link, if online { 0xdadada } else { 0xd87878 });
+        c.text(nx + 24, top + 9, self.link.label(), colour);
         // Sound: a speaker.
         let sx = w - LINK_W - SOUND_W + 14;
         c.fill(sx, top + 13, 4, 8, 0xdadada);
@@ -1281,18 +1432,20 @@ impl State {
             }
             Popup::Volume(level, muted) => {
                 c.text(r.x + 16, r.y + 12, "Volume", ui::TEXT);
-                let value = if muted { "muted".to_string() } else { format!("{}%", level) };
+                let value = if muted { format!("{}% muted", level) } else { format!("{}%", level) };
                 c.text(r.x + r.w - 16 - value.len() as i32 * glyph_w(), r.y + 12, &value, ui::DIM);
-                // The slider: a track, the part up to the level, and a knob.
-                let (tx, tw, ty) = (r.x + 16, r.w - 32, r.y + 48);
+                // The slider: a track, the part up to the level, and a knob big enough to see
+                // under a finger.
+                let (tx, tw, ty) = (r.x + 20, r.w - 40, r.y + 57);
                 c.round(tx, ty, tw, 6, 3, 0x474747);
                 let filled = tw * level as i32 / 100;
                 c.round(tx, ty, filled.max(6), 6, 3, if muted { 0x6a6a6a } else { ui::ACCENT });
-                c.circle(tx + filled, ty + 3, 8, 0xdadada);
-                let mute = ui::Rect { x: r.x + 16, y: r.y + 70, w: 96, h: 24 };
+                c.circle(tx + filled, ty + 3, 10, if self.sliding { 0xffffff } else { 0xdadada });
+                let mute = mute_rect(r);
                 ui::button(c, mute, if muted { "Unmute" } else { "Mute" }, if hover(mute.x, mute.y, mute.w, mute.h) { 0x5a5a5a } else { ui::BUTTON });
-                c.text(r.x + 124, r.y + 74, "scroll: +/-5", ui::DIM);
+                c.text(mute.x + mute.w + 14, mute.y + 8, "wheel: +/-5", ui::DIM);
             }
+            Popup::Network => self.draw_network(c, r),
             Popup::Desktop(..) => {
                 for (k, label) in DESKTOP_MENU.iter().enumerate() {
                     let y = r.y + 4 + k as i32 * ITEM_H;
@@ -1304,6 +1457,77 @@ impl State {
                     c.text(r.x + 40, y + (ITEM_H - GLYPH_H) / 2, label, ui::TEXT);
                 }
             }
+        }
+    }
+
+    /// The network popup: the daemon's status, signal and addresses, the networks in range,
+    /// and the ways on to the Network application and Settings.
+    fn draw_network(&self, c: &mut Canvas, r: ui::Rect) {
+        let v = &self.wifi;
+        let hover = |x: i32, y: i32, w: i32, h: i32| self.pointer.0 >= x && self.pointer.0 < x + w && self.pointer.1 >= y && self.pointer.1 < y + h;
+        let room = |px: i32| (px / glyph_w()).max(0) as usize;
+        let warn = self.link == panel::Link::NoRouter;
+        c.text(r.x + 16, r.y + 12, &ui::clip(&v.status, room(r.w - 32)), if warn { ui::NOTE } else { ui::TEXT });
+        // Below it, signal and addresses; the last thing asked takes the last line.
+        let message = (!v.message.is_empty()).then_some((v.message.as_str(), ui::NOTE));
+        let shown = v.info.iter().take(if message.is_some() { 2 } else { 3 }).map(|l| (l.as_str(), ui::DIM)).chain(message);
+        for (k, (line, colour)) in shown.enumerate() {
+            c.text(r.x + 16, r.y + 34 + k as i32 * 20, &ui::clip(line, room(r.w - 32)), colour);
+        }
+        c.fill(r.x + 10, r.y + NET_HEAD - 3, r.w - 20, 1, 0x454545);
+        let hy = r.y + NET_HEAD;
+        c.text(r.x + 16, hy + 8, "Networks", ui::TEXT);
+        let again = ui::Rect { x: r.x + r.w - 116, y: hy + 3, w: 104, h: POP_ROW - 6 };
+        if v.scanning() {
+            c.text(again.x + 4, hy + 8, "Scanning...", ui::DIM);
+        } else {
+            ui::button(c, again, "Rescan", if hover(again.x, again.y, again.w, again.h) { 0x5a5a5a } else { ui::BUTTON });
+        }
+        let ly = r.y + NET_LIST;
+        if v.found.is_empty() {
+            c.text(r.x + 16, ly + 8, if v.scanning() { "Looking for networks..." } else { "No networks to show" }, ui::DIM);
+        }
+        let current = v.current();
+        for (k, f) in v.found.iter().skip(v.top).take(NET_ROWS as usize).enumerate() {
+            let y = ly + k as i32 * POP_ROW;
+            let here = current.as_deref() == Some(f.name.as_str());
+            if hover(r.x, y, r.w, POP_ROW) {
+                c.round(r.x + 4, y + 1, r.w - 8, POP_ROW - 2, 4, ui::SELECT);
+            } else if here {
+                c.round(r.x + 4, y + 1, r.w - 8, POP_ROW - 2, 4, 0x3d4a35);
+            }
+            for b in 0..4 {
+                let lit = b < panel::bars(f.signal);
+                c.fill(r.x + 14 + b * 5, y + 22 - b * 4, 3, 4 + b * 4, if lit { ui::TEXT } else { 0x5a5a5a });
+            }
+            // What clicking does shows on the right: in use, saved (joins), or its security
+            // (opens the Network application to type the password).
+            let (mark, mark_colour) = if here {
+                ("connected", 0xa6be8d)
+            } else if v.saved.contains(&f.name) {
+                ("saved", ui::TEXT)
+            } else {
+                (f.security.as_str(), ui::DIM)
+            };
+            let mark_w = mark.chars().count() as i32 * glyph_w();
+            c.text(r.x + r.w - 16 - mark_w, y + 8, mark, mark_colour);
+            c.text(r.x + 44, y + 8, &ui::clip(&f.name, room(r.w - 44 - 26 - mark_w)), ui::TEXT);
+        }
+        // Where the rows shown are among all of them.
+        let all = v.found.len() as i32;
+        if all > NET_ROWS {
+            let track = NET_ROWS * POP_ROW;
+            c.fill(r.x + r.w - 5, ly + track * v.top as i32 / all, 3, track * NET_ROWS / all, 0x5a5a5a);
+        }
+        let ay = r.y + NET_ACTIONS;
+        c.fill(r.x + 10, ay - 3, r.w - 20, 1, 0x454545);
+        for (k, (label, kind)) in [("Other network...", "network"), ("Network settings", "settings")].into_iter().enumerate() {
+            let y = ay + k as i32 * POP_ROW;
+            if hover(r.x, y, r.w, POP_ROW) {
+                c.round(r.x + 4, y + 1, r.w - 8, POP_ROW - 2, 4, ui::SELECT);
+            }
+            ui::icon(c, kind, r.x + 12, y + 6, 20);
+            c.text(r.x + 44, y + 8, label, ui::TEXT);
         }
     }
 
@@ -1339,6 +1563,11 @@ impl State {
     }
 }
 
+/// The mute button of the volume popup `r`.
+fn mute_rect(r: ui::Rect) -> ui::Rect {
+    ui::Rect { x: r.x + 16, y: r.y + 92, w: 110, h: POP_ROW }
+}
+
 fn frame(p: &wl_pointer::WlPointer) {
     if p.version() >= 5 {
         p.frame();
@@ -1352,23 +1581,6 @@ fn clock() -> String {
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default()
-}
-
-/// "WiFi" or "LAN" when an interface of that kind is up.
-fn link() -> &'static str {
-    let mut found = "offline";
-    for e in std::fs::read_dir("/sys/class/net").into_iter().flatten().flatten() {
-        let path = e.path();
-        // Real devices only: no loopback, bridges or container links.
-        if !path.join("device").exists() || !std::fs::read_to_string(path.join("operstate")).is_ok_and(|s| s.trim() == "up") {
-            continue;
-        }
-        if path.join("wireless").exists() || path.join("phy80211").exists() {
-            return "WiFi";
-        }
-        found = "LAN";
-    }
-    found
 }
 
 /// A `key=value` line of the user's own settings, else of those for everybody.
@@ -1725,7 +1937,11 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
         snap: None,
         clicked_icon: None,
         media: Media::default(),
-        link: link(),
+        link: panel::Link::Offline,
+        signal: None,
+        wifi: panel::WifiView::default(),
+        sliding: false,
+        slid: Instant::now(),
         screen_locked: false,
         last_input: Instant::now(),
         selecting: None,
@@ -1754,6 +1970,7 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
     let mut asked = Instant::now();
     let mut scanned = Instant::now();
     state.clock = clock();
+    (state.link, state.signal) = panel::link();
     let mut events = Vec::new();
     while !state.quit {
         let mut fds: Vec<libc::pollfd> = [listener.as_raw_fd(), display.backend().poll_fd().as_raw_fd()]
@@ -1823,13 +2040,20 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
         state.pointers.retain(|p| p.is_alive());
         state.keyboards.retain(|k| k.is_alive());
         state.children.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
+        // The network popup's scan ends on its own time; the loop wakes at least each second.
+        if state.wifi.poll() {
+            state.dirty = true;
+        }
         if asked.elapsed().as_secs() >= 5 {
             asked = Instant::now();
             let now = clock();
             // Also picks up a new background.
             state.dirty = true;
             state.clock = now;
-            state.link = link();
+            (state.link, state.signal) = panel::link();
+            if state.popup == Some(Popup::Network) {
+                state.wifi.look();
+            }
             state.battery = panel::battery();
             let home = state.session.as_ref().map(|s| s.user.home.clone());
             let value = |key| setting(home.as_deref(), key).unwrap_or_default();

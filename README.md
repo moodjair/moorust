@@ -80,6 +80,7 @@ wifi scan | status
 wifi connect "Name"       WPA2 or WPA3 password network
 wifi connect "Name" --identity user@example.com --domain example.com [--ca file.pem]
 wifi forget "Name"
+wifi prefer "Name"        join a saved network now (it is tried first from then on)
 ```
 
 - **Supported:** open, WPA2-Personal (also with protected management frames),
@@ -392,8 +393,8 @@ Compositor Wayland sendiri (`crates/moorust-desk`, Rust, tanpa libwayland/xkbcom
 - **Screenshot**: PrintScreen (seluruh layar), Shift+PrintScreen (pilih area); tersimpan di `~/Pictures`.
 - **Task manager** (`desk tasks`): CPU, memori, disk, daftar proses; End / Force quit (proses milik akun lain meminta kata sandi administrator).
 - **Flashdisk**: otomatis dipasang di `/media/NAMA` (FAT, exFAT, NTFS, ext4; tanpa izin eksekusi), muncul di File explorer, dilepas lewat tanda eject.
-- **Jaringan**: indikator di panel (LAN/WiFi/offline); klik untuk jendela Network (`desk network`: pindai, sambung, lupakan; WPA2/WPA3/PEAP).
-- **Suara**: "Sound" di panel, tombol volume keyboard, Settings → Sound. Di konsol: `sound volume [N|+N|-N]`, `sound mute|unmute`, `sound play FILE.wav`. **Halaman web belum bersuara.** Di mesin Intel dipakai driver HDA biasa; audio lewat HDMI belum ada (butuh driver grafis `i915`).
+- **Jaringan**: indikator di panel (WiFi dengan bar sinyal, LAN, kuning bila router tidak menjawab, offline). Klik membuka popup: status `wifi`, sinyal, alamat tiap interface, daftar jaringan hasil pindai (di latar belakang); klik jaringan tersimpan untuk pindah (`wifi prefer`), jaringan baru/"Other network..." membuka jendela Network (`desk network`: pindai, sambung, lupakan; WPA2/WPA3/PEAP), "Network settings" membuka Settings → Network.
+- **Suara**: ikon speaker di panel (klik: popup dengan slider 0–100 yang bisa digeser dengan mouse atau jari, tombol Mute; roda mouse di atas ikon: ±5), tombol volume keyboard, Settings → Sound. Di konsol: `sound volume [N|+N|-N]`, `sound mute|unmute`, `sound play FILE.wav`. **Halaman web belum bersuara.** Di mesin Intel dipakai driver HDA biasa; audio lewat HDMI belum ada (butuh driver grafis `i915`).
 - **Layar** (Settings → Screen): resolusi, skala 200% (layar lebar), layout keyboard US/Dvorak/Colemak.
 
 ## Backup dan update

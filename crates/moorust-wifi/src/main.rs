@@ -30,6 +30,7 @@ const USAGE: &str = "usage:
   wifi connect NAME --identity USER --domain DOMAIN [--ca FILE]    WPA2 Enterprise
   wifi connect NAME --identity USER --pin SHA256
   wifi forget NAME
+  wifi prefer NAME              join this saved network (it is tried first from now on)
   wifi usb-eject VENDOR:PRODUCT   switch an adapter that shows up as a CD";
 
 pub fn random(buf: &mut [u8]) -> Result<(), String> {
@@ -131,6 +132,18 @@ pub fn forget(ssid: &str) -> Result<bool, String> {
         let _ = fs::write(daemon::RELOAD, "");
     }
     Ok(known)
+}
+
+/// Make a saved network the first one the daemon tries, and have it start over now.
+fn prefer(ssid: &str) -> Result<(), String> {
+    let mut config = Config::load()?;
+    if !config.prefer(ssid) {
+        return Err(format!("'{}' is not saved (join it once with: wifi connect)", ssid));
+    }
+    config.save()?;
+    let _ = fs::write(daemon::RELOAD, "");
+    println!("wifi: {} comes first now; connecting", ssid);
+    Ok(())
 }
 
 pub fn enterprise(identity: &str, password: &str, trust: Trust) -> Login {
@@ -243,6 +256,7 @@ fn main() {
                 Err(format!("'{}' is not saved", s))
             }
         }),
+        Some("prefer") => rest.first().ok_or_else(|| USAGE.to_string()).and_then(|s| prefer(s)),
         Some("daemon") => daemon::run(),
         // For adapters stuck in "CD" mode under another ID (see: wifi, "devices seen").
         Some("usb-eject") => match rest.first().and_then(|id| id.split_once(':')) {

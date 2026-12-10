@@ -171,6 +171,15 @@ impl Config {
         self.profiles.insert(0, p);
     }
 
+    /// Put a saved network first: the daemon joins the first one in range, so this is how
+    /// another program (the panel) picks a network without a password. False if not saved.
+    pub fn prefer(&mut self, ssid: &str) -> bool {
+        let Some(i) = self.profiles.iter().position(|p| p.ssid == ssid) else { return false };
+        let p = self.profiles.remove(i);
+        self.profiles.insert(0, p);
+        true
+    }
+
     pub fn forget(&mut self, ssid: &str) -> bool {
         let before = self.profiles.len();
         self.profiles.retain(|p| p.ssid != ssid);
@@ -203,6 +212,25 @@ mod tests {
         assert_eq!(back.profiles[2].ssid, "Jaringan Sulit ");
         assert!(matches!(&back.profiles[1].login, Login::Sae(p) if p == "sandi dengan spasi"));
         assert!(back.clone().forget("Kantor"));
+    }
+
+    #[test]
+    fn prefer_moves_to_the_front() {
+        let mut c = Config::default();
+        for name in ["Satu", "Dua", "Tiga"] {
+            c.remember(Profile { ssid: name.into(), login: Login::Open });
+        }
+        let names = |c: &Config| c.profiles.iter().map(|p| p.ssid.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&c), ["Tiga", "Dua", "Satu"]);
+        assert!(c.prefer("Satu"));
+        assert_eq!(names(&c), ["Satu", "Tiga", "Dua"]);
+        assert!(c.prefer("Satu"));
+        assert_eq!(names(&c), ["Satu", "Tiga", "Dua"]);
+        assert!(!c.prefer("Empat"));
+        assert_eq!(names(&c), ["Satu", "Tiga", "Dua"]);
+        // The order is what is saved.
+        let back = Config::parse(&c.render()).unwrap();
+        assert_eq!(names(&back), ["Satu", "Tiga", "Dua"]);
     }
 
     #[test]

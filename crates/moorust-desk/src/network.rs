@@ -22,15 +22,16 @@ const IDENTITY: usize = 2;
 const DOMAIN: usize = 3;
 
 #[derive(Debug, PartialEq)]
-struct Found {
-    name: String,
+pub struct Found {
+    pub name: String,
     /// dBm, closer to zero is better.
-    signal: i32,
-    security: String,
+    pub signal: i32,
+    pub security: String,
 }
 
-/// The table `wifi scan` prints: the name fills the first 32 columns.
-fn parse(table: &str) -> Vec<Found> {
+/// The table `wifi scan` prints: the name fills the first 32 columns. The panel's
+/// network popup reads it too.
+pub fn parse(table: &str) -> Vec<Found> {
     let mut list: Vec<Found> = table
         .lines()
         .skip_while(|l| !l.starts_with("NAME"))

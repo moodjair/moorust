@@ -20,6 +20,7 @@ use crate::input::{self, Event};
 use crate::keys::bytes_for;
 use crate::media::Media;
 use crate::output::Output;
+use crate::panel;
 use crate::session::{Choice, Greeter, Session, APPS, SOCKET};
 use crate::settings;
 use crate::ui;
@@ -52,14 +53,32 @@ const MENU: [(&str, &[&str]); 14] = [
     ("Log out", &["logout"]),
 ];
 /// Shortcuts on the panel, and the icons on the desktop.
-const QUICK: [(&str, &str); 3] = [("files", "F"), ("browser", "W"), ("term", ">")];
-const ICONS: [(&str, &[&str], &str); 5] = [
+const QUICK: [(&str, &str); 4] = [("files", "folder"), ("browser", "browser"), ("term", "term"), ("edit", "edit")];
+const ICONS: [(&str, &[&str], &str); 6] = [
     ("Computer", &["files", "/"], "computer"),
     ("Home", &["files"], "home"),
     ("Browser", &["browser"], "browser"),
     ("Terminal", &["term"], "term"),
     ("Trash", &["files", "trash"], "trash"),
+    ("Editor", &["edit"], "edit"),
 ];
+/// The right-click menu of the desktop itself.
+const DESKTOP_MENU: [&str; 5] = ["Open Terminal Here", "New Folder", "Change Background...", "Display Settings", "Refresh"];
+/// Room on the panel for the battery, when there is one.
+const BATTERY_W: i32 = 70;
+/// Above the menu's entries: the user's name and the search field.
+const MENU_HEAD: i32 = 66;
+
+/// What a click on the panel (or the desktop) has opened over everything.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Popup {
+    /// The month shown.
+    Calendar(i32, u32),
+    /// Level and muted, as last read or set.
+    Volume(u32, bool),
+    /// Where the right click was.
+    Desktop(i32, i32),
+}
 const QUICK_W: i32 = 34;
 /// Room at the right end of the panel for the network and the clock.
 const LINK_W: i32 = 116;
@@ -179,6 +198,10 @@ struct State {
     selecting: Option<Option<(i32, i32)>>,
     /// Save this part of the next picture drawn.
     shot: Option<ui::Rect>,
+    popup: Option<Popup>,
+    /// Typed into the open menu to find an entry.
+    search: String,
+    battery: Option<(u32, bool)>,
 }
 
 struct Quiet;
@@ -300,7 +323,83 @@ impl State {
     }
 
     fn task_width(&self) -> i32 {
-        TASK_W.min((self.screen.0 - self.tasks_left() - LINK_W - SOUND_W - 10) / (self.windows.len() as i32).max(1))
+        TASK_W.min((self.screen.0 - self.tasks_left() - self.right_w() - 10) / (self.windows.len() as i32).max(1))
+    }
+
+    /// The status area at the right end of the panel.
+    fn right_w(&self) -> i32 {
+        LINK_W + SOUND_W + if self.battery.is_some() { BATTERY_W } else { 0 }
+    }
+
+    /// The menu's entries that match what was typed.
+    fn menu_items(&self) -> Vec<usize> {
+        let labels: Vec<&str> = MENU.iter().map(|m| m.0).collect();
+        panel::filter(&labels, &self.search)
+    }
+
+    fn popup_rect(&self, p: Popup) -> ui::Rect {
+        let (w, h) = self.screen;
+        let top = h - PANEL_H;
+        match p {
+            Popup::Calendar(..) => ui::Rect { x: w - 274, y: top - 270, w: 268, h: 264 },
+            Popup::Volume(..) => ui::Rect { x: (w - LINK_W - SOUND_W - 110).max(0), y: top - 108, w: 240, h: 102 },
+            Popup::Desktop(x, y) => {
+                let (mw, mh) = (220, DESKTOP_MENU.len() as i32 * ITEM_H + 8);
+                ui::Rect { x: x.min(w - mw - 2), y: y.min(top - mh - 2), w: mw, h: mh }
+            }
+        }
+    }
+
+    /// A click inside an open popup.
+    fn popup_click(&mut self, p: Popup, x: i32, y: i32) {
+        let r = self.popup_rect(p);
+        match p {
+            Popup::Calendar(year, month) => {
+                // The arrows beside the month's name.
+                let step = if y < r.y + 66 && y >= r.y + 38 {
+                    if x < r.x + 40 { -1 } else if x >= r.x + r.w - 40 { 1 } else { 0 }
+                } else {
+                    0
+                };
+                let (year, month) = panel::next_month(year, month, step);
+                self.popup = Some(Popup::Calendar(year, month));
+            }
+            Popup::Volume(level, muted) => {
+                let (tx, tw) = (r.x + 16, r.w - 32);
+                if y >= r.y + 34 && y < r.y + 66 {
+                    let level = ((x - tx) * 100 / tw).clamp(0, 100) as u32;
+                    self.set_volume(level, muted);
+                } else if y >= r.y + 68 && x < r.x + 120 {
+                    self.set_volume(level, !muted);
+                } else {
+                    self.popup = Some(p);
+                }
+            }
+            Popup::Desktop(..) => match (y - r.y - 4) / ITEM_H {
+                0 => self.launch(&["term"]),
+                1 => {
+                    self.launch(&["new-folder"]);
+                    self.notify("New folder made in your home".into());
+                }
+                2 | 3 => self.launch(&["settings", "Screen"]),
+                _ => {
+                    self.link = link();
+                    self.battery = panel::battery();
+                }
+            },
+        }
+    }
+
+    /// Change the volume from the panel and keep it as the user's choice.
+    fn set_volume(&mut self, level: u32, muted: bool) {
+        let level_text = level.to_string();
+        for args in [vec!["volume", level_text.as_str()], vec![if muted { "mute" } else { "unmute" }]] {
+            if let Ok(child) = Command::new("/bin/sound").args(&args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn() {
+                self.children.push(child);
+            }
+        }
+        self.launch(&["set-setting", "volume", &level_text]);
+        self.popup = Some(Popup::Volume(level, muted));
     }
 
     fn tasks_left(&self) -> i32 {
@@ -475,7 +574,7 @@ impl State {
     }
 
     fn menu_top(&self) -> i32 {
-        self.screen.1 - PANEL_H - ITEM_H * MENU.len() as i32
+        self.screen.1 - PANEL_H - ITEM_H * (self.menu_items().len() as i32).max(1)
     }
 
     fn pointer_moved(&mut self) {
@@ -575,18 +674,34 @@ impl State {
             }
             return;
         }
+        // A popup takes the click inside it; any click outside closes it, and a click on
+        // the panel button that opened it does nothing more.
+        let mut closed = None;
+        if let Some(p) = self.popup.take() {
+            if self.popup_rect(p).has(x, y) {
+                if code == 0x110 {
+                    self.popup_click(p, x, y);
+                } else {
+                    self.popup = Some(p);
+                }
+                return;
+            }
+            closed = Some(std::mem::discriminant(&p));
+        }
         if self.menu {
             self.menu = false;
             let top = self.menu_top();
             if x < MENU_W && y >= top && y < self.screen.1 - PANEL_H {
-                self.launch(MENU[((y - top) / ITEM_H) as usize].1);
+                if let Some(&i) = self.menu_items().get(((y - top) / ITEM_H) as usize) {
+                    self.launch(MENU[i].1);
+                }
                 return;
             }
             if x < BUTTON_W && y >= self.screen.1 - PANEL_H {
                 return;
             }
-            // The name at the top of the menu is not a button: keep it open.
-            if x < MENU_W && y >= top - 34 && y < top {
+            // The name and the search field at the top of the menu are not buttons.
+            if x < MENU_W && y >= top - MENU_HEAD && y < top {
                 self.menu = true;
                 return;
             }
@@ -594,13 +709,30 @@ impl State {
         if y >= self.screen.1 - PANEL_H {
             if x < BUTTON_W {
                 self.menu = true;
+                self.search.clear();
             } else {
-                if x >= self.screen.0 - LINK_W - SOUND_W - 6 && x < self.screen.0 - LINK_W - 6 {
-                    self.launch(&["settings", "Sound"]);
+                let w = self.screen.0;
+                let opened = |p: Popup| closed == Some(std::mem::discriminant(&p));
+                if x >= w - 50 {
+                    let (year, month, _) = panel::today();
+                    let p = Popup::Calendar(year, month);
+                    self.popup = (!opened(p)).then_some(p);
                     return;
                 }
-                if x >= self.screen.0 - LINK_W - 6 && x < self.screen.0 - 50 {
+                if x >= w - LINK_W - 6 {
                     self.launch(&["network"]);
+                    return;
+                }
+                if x >= w - LINK_W - SOUND_W - 6 {
+                    let p = Popup::Volume(0, false);
+                    if !opened(p) {
+                        let (level, muted) = panel::volume().unwrap_or((0, false));
+                        self.popup = Some(Popup::Volume(level, muted));
+                    }
+                    return;
+                }
+                if self.battery.is_some() && x >= w - self.right_w() - 6 {
+                    self.launch(&["settings", "Power"]);
                     return;
                 }
                 if x < self.tasks_left() {
@@ -623,6 +755,10 @@ impl State {
             return;
         }
         let Some((i, title)) = self.window_at(x, y) else {
+            if code == 0x111 {
+                self.popup = Some(Popup::Desktop(x, y));
+                return;
+            }
             // A double click on a desktop icon starts it.
             if let Some(k) = self.icon_at(x, y) {
                 if self.clicked_icon.is_some_and(|(j, t)| j == k && t.elapsed().as_millis() < 600) {
@@ -772,11 +908,39 @@ impl State {
             }
             if code == 125 {
                 self.menu = !self.menu;
+                self.search.clear();
+                self.popup = None;
                 self.dirty = true;
+                return;
+            }
+            if code == 1 && self.popup.is_some() {
+                (self.popup, self.dirty) = (None, true);
                 return;
             }
             if code == 1 && self.menu {
                 self.menu = false;
+                self.dirty = true;
+                return;
+            }
+            // Typing into the open menu finds an entry; Enter starts the first one found.
+            if self.menu && self.mods & 12 == 0 {
+                match code {
+                    14 => {
+                        self.search.pop();
+                    }
+                    28 | 96 => {
+                        if let Some(&i) = self.menu_items().first() {
+                            self.menu = false;
+                            self.launch(MENU[i].1);
+                        }
+                    }
+                    _ => {
+                        let typed = String::from_utf8_lossy(&bytes_for(code, self.mods, self.locked, false)).into_owned();
+                        if typed.chars().all(|c| !c.is_control()) && self.search.chars().count() < 24 {
+                            self.search.push_str(&typed);
+                        }
+                    }
+                }
                 self.dirty = true;
                 return;
             }
@@ -816,6 +980,11 @@ impl State {
                 }
             }
             Event::Wheel(steps) => {
+                if let Some(Popup::Volume(level, muted)) = self.popup {
+                    self.set_volume((level as i32 - steps * 5).clamp(0, 100) as u32, muted);
+                    self.dirty = true;
+                    return;
+                }
                 let time = self.time();
                 if let Some(s) = self.inside.as_ref().filter(|s| s.is_alive()) {
                     for p in self.pointers.iter().filter(|p| p.id().same_client_as(&s.id())) {
@@ -919,8 +1088,7 @@ impl State {
         c.fill(16, top + 12, 3, 11, 0xffffff);
         c.fill(16, top + 20, 9, 3, 0xffffff);
         c.text(34, top + 9, "Menu", 0xdadada);
-        let quick = [("files", "folder"), ("browser", "browser"), ("term", "term")];
-        for (k, (_, kind)) in quick.iter().enumerate() {
+        for (k, (_, kind)) in QUICK.iter().enumerate() {
             let x = BUTTON_W + 8 + k as i32 * QUICK_W;
             if self.pointer.1 >= top && self.pointer.0 >= x && self.pointer.0 < x + QUICK_W - 4 {
                 c.round(x, top + 4, QUICK_W - 4, PANEL_H - 8, 4, 0x474747);
@@ -941,7 +1109,25 @@ impl State {
             let title: String = win.title.chars().take(((task - 20) / glyph_w()).max(0) as usize).collect();
             c.text(x + 8, top + 9, &title, if win.minimized { 0x8a8a8a } else { 0xdadada });
         }
+        let hover = |from: i32, to: i32| self.pointer.1 >= top && self.pointer.0 >= from && self.pointer.0 < to;
+        if hover(w - 50, w) {
+            c.round(w - 52, top + 4, 50, PANEL_H - 8, 4, 0x474747);
+        }
+        if hover(w - LINK_W - SOUND_W - 6, w - LINK_W - 6) {
+            c.round(w - LINK_W - SOUND_W + 4, top + 4, SOUND_W - 12, PANEL_H - 8, 4, 0x474747);
+        }
         c.text(w - 10 - self.clock.len() as i32 * glyph_w(), top + 9, &self.clock, 0xdadada);
+        if let Some((level, charging)) = self.battery {
+            // A battery outline filled to its charge; red when low.
+            let bx = w - self.right_w() + 4;
+            let colour = if level <= 15 && !charging { 0xd25454 } else { 0xdadada };
+            c.round(bx, top + 10, 24, 14, 2, colour);
+            c.fill(bx + 2, top + 12, 20, 10, 0x2f2f2f);
+            c.fill(bx + 24, top + 14, 3, 6, colour);
+            c.fill(bx + 3, top + 13, (18 * level as i32 / 100).max(1), 8, if charging { ui::ACCENT } else { colour });
+            let label = format!("{}%{}", level, if charging { "+" } else { "" });
+            c.text(bx + 31, top + 9, &label, 0xdadada);
+        }
         // Network: bars, or a red mark when offline.
         let nx = w - LINK_W;
         let online = self.link != "offline";
@@ -959,19 +1145,40 @@ impl State {
         c.fill(sx + 17, top + 9, 2, 16, 0xdadada);
         if self.menu {
             let mt = self.menu_top();
-            c.shadow(0, mt - 34, MENU_W, top - mt + 34, 10);
-            c.round(0, mt - 34, MENU_W, top - mt + 40, 6, 0x2f2f2f);
+            c.shadow(0, mt - MENU_HEAD, MENU_W, top - mt + MENU_HEAD, 10);
+            c.round(0, mt - MENU_HEAD, MENU_W, top - mt + MENU_HEAD + 6, 6, 0x2f2f2f);
             let who = self.session.as_ref().map_or("", |s| s.user.name.as_str());
-            c.circle(18, mt - 17, 10, ui::ACCENT);
-            c.glyph(15, mt - 25, who.chars().next().unwrap_or('?').to_ascii_uppercase(), 0xffffff, true);
-            c.text(36, mt - 25, who, 0xdadada);
-            c.fill(8, mt - 2, MENU_W - 16, 1, 0x454545);
-            for (i, (label, args)) in MENU.iter().enumerate() {
-                let y = mt + i as i32 * ITEM_H;
-                if args.first() == Some(&"lock") {
+            let hy = mt - MENU_HEAD + 6;
+            c.circle(18, hy + 11, 10, ui::ACCENT);
+            c.glyph(15, hy + 3, who.chars().next().unwrap_or('?').to_ascii_uppercase(), 0xffffff, true);
+            c.text(36, hy + 3, who, 0xdadada);
+            // The search field: what was typed, or a hint.
+            let field = ui::Rect { x: 8, y: mt - 34, w: MENU_W - 16, h: 26 };
+            c.round(field.x, field.y, field.w, field.h, 4, if self.search.is_empty() { 0x454545 } else { ui::ACCENT });
+            c.round(field.x + 1, field.y + 1, field.w - 2, field.h - 2, 3, ui::FIELD);
+            // A magnifier.
+            c.circle(field.x + 13, field.y + 11, 5, 0x9d9d9d);
+            c.circle(field.x + 13, field.y + 11, 3, ui::FIELD);
+            for k in 0..4 {
+                c.fill(field.x + 16 + k, field.y + 15 + k, 2, 2, 0x9d9d9d);
+            }
+            if self.search.is_empty() {
+                c.text(field.x + 26, field.y + 5, "Type to search", ui::DIM);
+            } else {
+                c.text(field.x + 26, field.y + 5, &format!("{}_", self.search), ui::TEXT);
+            }
+            let items = self.menu_items();
+            if items.is_empty() {
+                c.text(14, mt + (ITEM_H - GLYPH_H) / 2, "Nothing found", ui::DIM);
+            }
+            for (row, &i) in items.iter().enumerate() {
+                let (label, args) = MENU[i];
+                let y = mt + row as i32 * ITEM_H;
+                let first_found = row == 0 && !self.search.is_empty();
+                if args.first() == Some(&"lock") && self.search.is_empty() {
                     c.fill(8, y, MENU_W - 16, 1, 0x454545);
                 }
-                if self.pointer.0 < MENU_W && self.pointer.1 >= y && self.pointer.1 < y + ITEM_H {
+                if first_found || (self.pointer.0 < MENU_W && self.pointer.1 >= y && self.pointer.1 < y + ITEM_H) {
                     c.round(4, y + 1, MENU_W - 8, ITEM_H - 2, 4, ui::SELECT);
                 }
                 let kind = match args {
@@ -984,6 +1191,9 @@ impl State {
                 c.text(40, y + (ITEM_H - GLYPH_H) / 2, label, 0xdadada);
             }
         }
+        if let Some(p) = self.popup {
+            self.draw_popup(c, p);
+        }
         if let Some(Some((sx, sy))) = self.selecting {
             let (x, y) = self.pointer;
             let (l, t, w, h) = (x.min(sx), y.min(sy), (x - sx).abs(), (y - sy).abs());
@@ -993,6 +1203,70 @@ impl State {
         }
         self.draw_notes(c);
         self.draw_pointer(c);
+    }
+
+    fn draw_popup(&self, c: &mut Canvas, p: Popup) {
+        let r = self.popup_rect(p);
+        c.shadow(r.x, r.y, r.w, r.h, 10);
+        c.round(r.x - 1, r.y - 1, r.w + 2, r.h + 2, 7, ui::BORDER);
+        c.round(r.x, r.y, r.w, r.h, 6, 0x2f2f2f);
+        let centre = |c: &mut Canvas, y: i32, text: &str, colour: u32| c.text(r.x + (r.w - text.chars().count() as i32 * glyph_w()) / 2, y, text, colour);
+        let hover = |x: i32, y: i32, w: i32, h: i32| self.pointer.0 >= x && self.pointer.0 < x + w && self.pointer.1 >= y && self.pointer.1 < y + h;
+        match p {
+            Popup::Calendar(year, month) => {
+                let (ty, tm, td) = panel::today();
+                centre(c, r.y + 12, &panel::long_date(ty, tm, td), ui::TEXT);
+                c.fill(r.x + 10, r.y + 34, r.w - 20, 1, 0x454545);
+                // The month, with arrows to the others.
+                for (ax, mark) in [(r.x + 10, '<'), (r.x + r.w - 34, '>')] {
+                    if hover(ax, r.y + 40, 24, 24) {
+                        c.round(ax, r.y + 40, 24, 24, 4, 0x474747);
+                    }
+                    c.glyph(ax + 8, r.y + 44, mark, ui::TEXT, true);
+                }
+                centre(c, r.y + 44, &format!("{} {}", panel::MONTHS[month as usize - 1], year), ui::TEXT);
+                let (cell_w, cell_h, gx, gy) = (34, 26, r.x + 15, r.y + 74);
+                for (k, d) in ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"].iter().enumerate() {
+                    c.text(gx + k as i32 * cell_w + 9, gy, d, if k >= 5 { 0xb07878 } else { ui::DIM });
+                }
+                for (k, day) in panel::month_grid(year, month).iter().enumerate() {
+                    let Some(day) = day else { continue };
+                    let (cx, cy) = (gx + (k % 7) as i32 * cell_w, gy + 22 + (k / 7) as i32 * cell_h);
+                    let today = (year, month, *day) == (ty, tm, td);
+                    if today {
+                        c.round(cx + 3, cy - 3, cell_w - 6, cell_h - 4, 4, ui::ACCENT);
+                    }
+                    let text = day.to_string();
+                    let colour = if today { 0xffffff } else if k % 7 >= 5 { 0xd0a0a0 } else { ui::TEXT };
+                    c.text(cx + (cell_w - text.len() as i32 * glyph_w()) / 2, cy + 2, &text, colour);
+                }
+            }
+            Popup::Volume(level, muted) => {
+                c.text(r.x + 16, r.y + 12, "Volume", ui::TEXT);
+                let value = if muted { "muted".to_string() } else { format!("{}%", level) };
+                c.text(r.x + r.w - 16 - value.len() as i32 * glyph_w(), r.y + 12, &value, ui::DIM);
+                // The slider: a track, the part up to the level, and a knob.
+                let (tx, tw, ty) = (r.x + 16, r.w - 32, r.y + 48);
+                c.round(tx, ty, tw, 6, 3, 0x474747);
+                let filled = tw * level as i32 / 100;
+                c.round(tx, ty, filled.max(6), 6, 3, if muted { 0x6a6a6a } else { ui::ACCENT });
+                c.circle(tx + filled, ty + 3, 8, 0xdadada);
+                let mute = ui::Rect { x: r.x + 16, y: r.y + 70, w: 96, h: 24 };
+                ui::button(c, mute, if muted { "Unmute" } else { "Mute" }, if hover(mute.x, mute.y, mute.w, mute.h) { 0x5a5a5a } else { ui::BUTTON });
+                c.text(r.x + 124, r.y + 74, "scroll: +/-5", ui::DIM);
+            }
+            Popup::Desktop(..) => {
+                for (k, label) in DESKTOP_MENU.iter().enumerate() {
+                    let y = r.y + 4 + k as i32 * ITEM_H;
+                    if hover(r.x, y, r.w, ITEM_H) {
+                        c.round(r.x + 4, y + 1, r.w - 8, ITEM_H - 2, 4, ui::SELECT);
+                    }
+                    let kind = ["term", "folder", "view", "monitor", "settings"][k];
+                    ui::icon(c, kind, r.x + 10, y + 4, 20);
+                    c.text(r.x + 40, y + (ITEM_H - GLYPH_H) / 2, label, ui::TEXT);
+                }
+            }
+        }
     }
 
     fn draw_notes(&self, c: &mut Canvas) {
@@ -1407,6 +1681,9 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
         last_input: Instant::now(),
         selecting: None,
         shot: None,
+        popup: None,
+        search: String::new(),
+        battery: panel::battery(),
     };
     // Typed at the console, it is the console's root. At boot, ask who is there, unless
     // there is only an open root account.
@@ -1496,6 +1773,7 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
             state.dirty = true;
             state.clock = now;
             state.link = link();
+            state.battery = panel::battery();
             let home = state.session.as_ref().map(|s| s.user.home.clone());
             let value = |key| setting(home.as_deref(), key).unwrap_or_default();
             crate::keys::set_layout(&value("keyboard="));

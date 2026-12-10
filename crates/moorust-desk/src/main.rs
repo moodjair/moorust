@@ -11,6 +11,7 @@ mod files;
 mod grid;
 mod input;
 mod output;
+mod panel;
 mod server;
 mod session;
 mod settings;
@@ -35,6 +36,9 @@ fn run() -> Result<(), String> {
         Some("tasks") => app::run(&mut tasks::Tasks::new()),
         Some("kill") => tasks::kill_command(&args[1..]),
         Some("screenshot") => ipc::screenshot(),
+        // Run for the user by the desktop: things it does from the panel and the desktop menu.
+        Some("set-setting") if args.len() == 3 => settings::save_setting(&args[1], &args[2]),
+        Some("new-folder") => files::new_folder_in_home(),
         Some("open") => ipc::open_remote(&args[1..]),
         Some("save-png") => screenshot::save(&args[1..]),
         Some("network") => app::run(&mut network::Network::new()),

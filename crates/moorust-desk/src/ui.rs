@@ -138,6 +138,11 @@ pub fn icon(c: &mut Canvas, kind: &str, x: i32, y: i32, s: i32) {
                     for k in [10, 15, 20, 25] {
                         c.fill(x + p(10), y + p(k), p(20), p(2).max(1), mark);
                     }
+                    // A pencil across the page.
+                    for k in 0..p(18) {
+                        c.fill(x + p(16) + k, y + p(32) - k, p(4).max(2), p(4).max(2), 0xd8a03a);
+                    }
+                    c.fill(x + p(15), y + p(33), p(3).max(1), p(3).max(1), 0x3a3a3a);
                 }
                 "view" => {
                     c.circle(x + p(25), y + p(12), p(4), mark);

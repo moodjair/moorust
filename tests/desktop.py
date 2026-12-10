@@ -137,7 +137,9 @@ def desktop():
         out = vm.send('rahasia123\r')
         check('account with a password', 'password updated' in out, out)
         vm.send('desk --boot 2>/tmp/desk.log &\r')
-        time.sleep(5)
+        # The login screen is up once the desktop has listed the screen's modes.
+        until(vm, 'ls /run/desk', 'modes', 60)
+        time.sleep(3)
 
         key('tab')
         type_text('salah\n', 4)

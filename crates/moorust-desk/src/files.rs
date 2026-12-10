@@ -15,6 +15,8 @@ use crate::keys::bytes_for;
 use crate::ui::{self, Rect};
 use crate::{clip, ipc};
 
+mod drag;
+
 const TOOL_H: i32 = 44;
 const TAB_H: i32 = 28;
 const SIDE: i32 = 176;
@@ -196,6 +198,8 @@ pub struct Files {
     deleting: Vec<PathBuf>,
     shown_sticks: Vec<String>,
     bookmarks: Vec<PathBuf>,
+    /// Drag and drop of files, in and out of the window.
+    drag: drag::DragState,
 }
 
 fn human(n: u64) -> String {
@@ -506,6 +510,7 @@ impl Files {
             properties: None,
             deleting: Vec::new(),
             shown_sticks: Self::sticks(),
+            drag: drag::DragState::default(),
         };
         f.reload();
         f
@@ -1180,6 +1185,7 @@ impl Files {
             self.chosen = [i].into();
         }
         self.tab_mut().cursor = i;
+        self.drag_press(x, y);
         if double && self.mods & 5 == 0 {
             self.open(i);
         }
@@ -1570,10 +1576,39 @@ impl App for Files {
             }
             c.text(r.x + 14, r.y + r.h - 24, "click or Esc to close", ui::DIM);
         }
+        self.draw_drop(c);
     }
 
     fn modifiers(&mut self, mods: u32) {
         self.mods = mods;
+    }
+
+    fn motion(&mut self, x: i32, y: i32) {
+        self.drag_motion(x, y);
+    }
+
+    fn release(&mut self, _x: i32, _y: i32) {
+        self.drag_release();
+    }
+
+    fn take_drag(&mut self) -> Option<Vec<(String, Vec<u8>)>> {
+        Files::take_drag(self)
+    }
+
+    fn drag_done(&mut self) {
+        Files::drag_done(self);
+    }
+
+    fn drag_over(&mut self, x: i32, y: i32, mimes: &[String]) -> Option<String> {
+        self.drop_over(x, y, mimes)
+    }
+
+    fn drag_left(&mut self) {
+        self.drop_left();
+    }
+
+    fn dropped(&mut self, x: i32, y: i32, _mime: &str, data: &[u8], moving: bool) {
+        self.drop_in(x, y, data, moving);
     }
 
     fn key(&mut self, p: Press) {

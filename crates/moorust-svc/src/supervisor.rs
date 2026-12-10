@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use crate::metrics;
 use crate::ntp;
+use crate::schedule;
 use crate::service::{self, Restart, Service, LOG_DIR, RUN_DIR};
 
 const LOG_LIMIT: u64 = 1 << 20;
@@ -70,6 +71,9 @@ struct Entry {
     stopping: Option<Instant>,
     /// Finished and not to be started again until asked.
     done: bool,
+    /// Timers: the next start (seconds since the epoch), and when the running one began.
+    next: Option<i64>,
+    began: i64,
 }
 
 impl Entry {
@@ -85,6 +89,8 @@ impl Entry {
             not_before: Instant::now(),
             stopping: None,
             done: false,
+            next: None,
+            began: 0,
         }
     }
 
@@ -114,18 +120,42 @@ impl Entry {
 
     fn spawn(&mut self, name: &str) {
         let Some(s) = &self.config else { return };
+        let account = s.user.as_deref().map(|u| (u, service::account(u)));
+        if let Some((u, None)) = account {
+            self.note(&format!("cannot start: no account named '{}'", u));
+            set_status(name, &format!("failed: no account named '{}'", u));
+            self.backoff();
+            return;
+        }
+        let (user, uid, gid, home) = match account {
+            Some((u, Some((uid, gid, home)))) => (u.to_string(), uid, gid, home),
+            _ => ("root".into(), 0, 0, "/root".into()),
+        };
         let mut cmd = Command::new("/bin/sh");
         cmd.arg("-c")
             .arg(&s.command)
             .env_clear()
-            .env("PATH", "/bin:/data/bin")
-            .env("HOME", "/root")
+            .env("PATH", "/bin:/usr/bin:/data/bin")
+            .env("HOME", &home)
+            .env("USER", &user)
+            .env("LOGNAME", &user)
             .envs(s.env.iter().map(|(k, v)| (k, v)))
-            .current_dir(s.directory.as_deref().unwrap_or("/"))
+            .current_dir(s.directory.as_deref().unwrap_or(if uid == 0 { "/" } else { &home }))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0);
+        if uid != 0 {
+            // SAFETY: only async-signal-safe calls between fork and exec.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::setgroups(0, std::ptr::null()) != 0 || libc::setgid(gid) != 0 || libc::setuid(uid) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
         match cmd.spawn() {
             Ok(mut child) => {
                 if let Some(o) = child.stdout.take() {
@@ -165,6 +195,19 @@ impl Entry {
         self.child = None;
         let how = status.to_string();
         self.note(&format!("exited: {}", how));
+        let timed = self.config.as_ref().is_some_and(|c| c.schedule.is_some());
+        if timed {
+            let took = schedule::now() - self.began;
+            let result = if self.stopping.take().is_some() {
+                "stopped".to_string()
+            } else if status.success() {
+                format!("ok ({}s)", took)
+            } else {
+                format!("failed: {} ({}s)", how, took)
+            };
+            schedule::record(name, self.began, &result);
+            return;
+        }
         if self.stopping.take().is_some() {
             set_status(name, "stopped");
             return;
@@ -186,7 +229,49 @@ impl Entry {
         }
     }
 
-    fn step(&mut self, name: &str) {
+    /// A timer: start it when its time comes (or when asked), never keep it up.
+    fn tick(&mut self, name: &str, offset: i64, changed: bool) {
+        let Some(when) = self.config.as_ref().and_then(Service::timer) else { return };
+        let now = schedule::now();
+        if fs::remove_file(service::run_path(name, "halt")).is_ok() && self.child.is_some() {
+            self.stopping = None;
+            self.stop();
+        }
+        if self.stopping.is_some() {
+            self.stop();
+        }
+        let enabled = service::wanted(name);
+        let asked = fs::remove_file(service::run_path(name, "now")).is_ok();
+        if changed || self.next.is_none() {
+            // From the last start: a time that passed while the machine was off comes now.
+            let last = schedule::last(name).map_or(now, |l| l.0);
+            self.next = when.next(last, offset).map(|t| t.max(now));
+        }
+        let due = self.next.is_some_and(|t| now >= t);
+        if self.child.is_none() && ((enabled && due) || asked) && Instant::now() >= self.not_before {
+            self.began = now;
+            schedule::record(name, now, "running");
+            self.spawn(name);
+            self.next = when.next(now, offset);
+        } else if due && self.child.is_some() {
+            self.note("skipped a run: the previous one is still going");
+            self.next = when.next(now, offset);
+        }
+        let shown = self.next.map(|t| t.to_string()).unwrap_or_default();
+        let _ = fs::write(service::run_path(name, "next"), shown);
+        if self.child.is_none() {
+            let last = schedule::last(name).map(|l| l.1).filter(|r| r != "added" && r != "running");
+            let last = last.map_or(String::new(), |r| format!("; last run {}", r));
+            let text = match (enabled, self.next) {
+                (false, _) => format!("disabled{}", last),
+                (true, Some(t)) => format!("waiting (next {}{})", schedule::show(t, offset), last),
+                (true, None) => format!("waiting (no time left{})", last),
+            };
+            set_status(name, &text);
+        }
+    }
+
+    fn step(&mut self, name: &str, offset: i64) {
         self.reap(name);
         let restart = fs::remove_file(service::run_path(name, "restart")).is_ok();
         let loaded = fs::read_to_string(service::conf_path(name))
@@ -203,6 +288,11 @@ impl Entry {
         };
         let changed = config != self.config;
         self.config = config;
+        if self.config.as_ref().is_some_and(|c| c.schedule.is_some()) {
+            self.reap(name);
+            self.tick(name, offset, changed);
+            return;
+        }
         if changed || restart {
             self.done = false;
             self.delay = Duration::from_secs(1);
@@ -244,13 +334,18 @@ pub fn run() -> Result<(), String> {
     thread::spawn(metrics::serve);
 
     let mut entries: HashMap<String, Entry> = HashMap::new();
+    let (mut offset, mut offset_read) = (schedule::zone_offset(), Instant::now());
     while !QUIT.load(Ordering::SeqCst) {
+        // The zone may change (`timezone`, summer time): look again every minute.
+        if offset_read.elapsed() > Duration::from_secs(60) {
+            (offset, offset_read) = (schedule::zone_offset(), Instant::now());
+        }
         let names = service::names();
         for name in &names {
             entries
                 .entry(name.clone())
                 .or_insert_with(|| Entry::new(name))
-                .step(name);
+                .step(name, offset);
         }
         // Removed definitions: stop the process, then forget it.
         entries.retain(|name, e| {

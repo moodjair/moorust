@@ -14,7 +14,7 @@ const W: i32 = 660;
 const H: i32 = 480;
 const SIDE: i32 = 130;
 const LEFT: i32 = SIDE + 16;
-const PAGES: [&str; 9] = ["About", "Time", "Screen", "Network", "Sound", "Users", "Update", "Backup", "Power"];
+const PAGES: [&str; 10] = ["About", "Time", "Screen", "Network", "Sound", "Users", "Timers", "Update", "Backup", "Power"];
 /// For everybody; each user's own choice is in `~/.desk.conf`.
 pub const CONFIG: &str = "/etc/desk.conf";
 pub const BACKGROUNDS: [(&str, u32); 5] = [("Mint", 0x1f2b24), ("Blue", 0x1d2b3a), ("Purple", 0x2c2140), ("Grey", 0x2a2a2a), ("Red", 0x3a1d22)];
@@ -30,7 +30,10 @@ const CHANGE: usize = 6;
 const CHANGE_AGAIN: usize = 7;
 const SOURCE: usize = 8;
 const FILE: usize = 9;
-const FIELDS: usize = 10;
+const TIMER_NAME: usize = 10;
+const TIMER_WHEN: usize = 11;
+const TIMER_COMMAND: usize = 12;
+const FIELDS: usize = 13;
 
 /// Change one `key=value` of the user's settings, keeping the others.
 pub fn save_setting(key: &str, value: &str) -> Result<(), String> {
@@ -64,6 +67,44 @@ enum Do {
     Backup,
     Restore,
     Power(&'static str),
+    PickTimer(String),
+    TimerNow,
+    TimerToggle,
+    TimerRemove,
+    TimerLogs,
+    AddTimer,
+}
+
+/// A timed service, as the service manager keeps it (all readable without root).
+struct Timer {
+    name: String,
+    when: String,
+    status: String,
+    disabled: bool,
+}
+
+fn timers() -> Vec<Timer> {
+    let mut out: Vec<Timer> = fs::read_dir("/etc/services")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().strip_suffix(".conf")?.to_string();
+            let conf = fs::read_to_string(e.path()).ok()?;
+            let when = conf.lines().find_map(|l| l.strip_prefix("schedule "))?.trim().to_string();
+            let status = fs::read_to_string(format!("/run/services/{}.status", name)).unwrap_or_default().trim().to_string();
+            let disabled = fs::metadata(format!("/etc/services/{}.disabled", name)).is_ok();
+            Some(Timer { name, when, status, disabled })
+        })
+        .collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+/// `every 30m`, `at 02:00,14:30` or `cron */5 * * * *` as `service add` options.
+fn when_options(text: &str) -> Option<(String, String)> {
+    let (kind, rest) = text.trim().split_once(char::is_whitespace)?;
+    matches!(kind, "every" | "at" | "cron").then(|| (format!("--{}", kind), rest.trim().to_string()))
 }
 
 enum Widget {
@@ -87,6 +128,7 @@ pub struct Settings {
     new_admin: bool,
     /// A dangerous button pressed once.
     armed: Option<String>,
+    timer: String,
 }
 
 fn side(i: usize) -> Rect {
@@ -253,6 +295,32 @@ impl Settings {
                 field(&mut out, 250, "Once more", CHANGE_AGAIN, true);
                 button(&mut out, LEFT + 156, 280, 180, "Change password", Do::ChangePassword, ui::BUTTON);
             }
+            "Timers" => {
+                text(&mut out, 8, "Commands that run at set times (like cron).".into());
+                let list = timers();
+                if list.is_empty() {
+                    text(&mut out, 34, "None yet: add one below.".into());
+                }
+                for (i, t) in list.iter().take(6).enumerate() {
+                    let y = 30 + i as i32 * 26;
+                    let picked = t.name == self.timer;
+                    button(&mut out, LEFT, y, 120, &t.name, Do::PickTimer(t.name.clone()), if picked { ui::ACCENT } else { ui::BUTTON });
+                    let state = if t.disabled { "off".to_string() } else { t.status.replace("waiting ", "") };
+                    out.push((Rect { x: LEFT + 128, y: y + 4, w: width - 128, h: GLYPH_H }, Widget::Text(format!("{}  {}", t.when, state))));
+                }
+                if let Some(t) = list.iter().find(|t| t.name == self.timer) {
+                    button(&mut out, LEFT, 192, 100, "Run now", Do::TimerNow, ui::BUTTON);
+                    button(&mut out, LEFT + 106, 192, 100, if t.disabled { "Turn on" } else { "Turn off" }, Do::TimerToggle, ui::BUTTON);
+                    button(&mut out, LEFT + 212, 192, 100, "Output", Do::TimerLogs, ui::BUTTON);
+                    button(&mut out, LEFT + 318, 192, 100, "Remove", Do::TimerRemove, colour(self.armed.as_deref() == Some("timer")));
+                }
+                text(&mut out, 228, format!("New timer (runs as {})", admin::me()));
+                field(&mut out, 248, "Name", TIMER_NAME, false);
+                field(&mut out, 278, "When", TIMER_WHEN, false);
+                field(&mut out, 308, "Command", TIMER_COMMAND, false);
+                button(&mut out, LEFT + 156, 338, 120, "Add timer", Do::AddTimer, ui::ACCENT);
+                text(&mut out, 372, "When: every 30m | at 02:00,14:30 | cron */5 * * * *".into());
+            }
             "Sound" => {
                 text(&mut out, 16, self.lines.first().cloned().unwrap_or_default());
                 for (i, (label, what)) in [("Quieter", "-10"), ("Louder", "+10"), ("Mute", "mute"), ("Unmute", "unmute"), ("Test tone", "test")].into_iter().enumerate() {
@@ -286,7 +354,7 @@ impl Settings {
             }
         }
         // Changing the system takes an administrator's own password.
-        if !admin::am_root() && matches!(PAGES[self.page], "Time" | "Network" | "Users") {
+        if !admin::am_root() && matches!(PAGES[self.page], "Time" | "Network" | "Users" | "Timers") {
             field(&mut out, H - 72, "Your password", MINE, true);
         }
         out
@@ -320,7 +388,7 @@ impl Settings {
 
     fn act(&mut self, what: Do) {
         let mine = self.fields[MINE].clone();
-        if !matches!(what, Do::DeleteUser | Do::Power(_) | Do::Restore) {
+        if !matches!(what, Do::DeleteUser | Do::Power(_) | Do::Restore | Do::TimerRemove) {
             self.armed = None;
         }
         match what {
@@ -447,6 +515,58 @@ impl Settings {
                 self.in_terminal("restore", FILE);
             }
             Do::Update => self.in_terminal("update", SOURCE),
+            Do::PickTimer(name) => self.timer = name,
+            Do::TimerNow => {
+                let r = as_root(&mine, &["/bin/service", "start", &self.timer], "");
+                self.report(r, "started");
+            }
+            Do::TimerToggle => {
+                let off = fs::metadata(format!("/etc/services/{}.disabled", self.timer)).is_ok();
+                let r = as_root(&mine, &["/bin/service", if off { "enable" } else { "disable" }, &self.timer], "");
+                self.report(r, "done");
+            }
+            Do::TimerLogs => {
+                let command = format!("service logs -n 200 {}; echo; echo Press Enter to close; read answer", self.timer);
+                if let Err(e) = ipc::open(&["term", &command]) {
+                    self.message = e;
+                }
+            }
+            Do::TimerRemove => {
+                if self.armed.as_deref() != Some("timer") {
+                    self.armed = Some("timer".into());
+                    self.message = format!("press again to remove {}", self.timer);
+                    return;
+                }
+                self.armed = None;
+                let r = as_root(&mine, &["/bin/service", "remove", &self.timer], "");
+                self.timer.clear();
+                self.report(r, "removed");
+            }
+            Do::AddTimer => {
+                let (name, when, command) = (self.fields[TIMER_NAME].trim().to_string(), self.fields[TIMER_WHEN].clone(), self.fields[TIMER_COMMAND].trim().to_string());
+                let Some((option, value)) = when_options(&when) else {
+                    self.message = "When: every 30m, at 02:00 or cron */5 * * * *".into();
+                    return;
+                };
+                if name.is_empty() || command.is_empty() {
+                    self.message = "give a name and a command".into();
+                    return;
+                }
+                let me = admin::me();
+                let mut args = vec!["/bin/service", "add", &name, &option, &value];
+                if me != "root" {
+                    args.extend(["--user", &me]);
+                }
+                args.extend(["--", &command]);
+                let r = as_root(&mine, &args, "");
+                if r.is_ok() {
+                    for i in [TIMER_NAME, TIMER_WHEN, TIMER_COMMAND] {
+                        self.fields[i].clear();
+                    }
+                    self.timer = name;
+                }
+                self.report(r, "added");
+            }
             Do::Power(how) => {
                 if self.armed.as_deref() != Some(how) {
                     self.armed = Some(how.into());

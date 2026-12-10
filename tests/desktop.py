@@ -247,6 +247,20 @@ def desktop():
         screen('users')
         click(696, 312, 6)                 # Add user
         expect(vm, 'settings: add a user', 'grep -c ^siti: /etc/passwd; ls /etc/ssh', 'password.siti')
+        click(220, 357)                    # Timers
+        click(556, 404, 0.5)
+        type_text('gui')
+        click(556, 434, 0.5)
+        type_text('every 1h')
+        click(556, 464, 0.5)
+        type_text('id -un > /tmp/from-gui')
+        click(556, 564, 0.5)
+        type_text('rahasia123')
+        click(518, 494, 6)                 # Add timer
+        expect(vm, 'settings: add a timer, as the user', 'cat /etc/services/gui.conf', 'user budi')
+        click(352, 348, 6)                 # Run now
+        expect(vm, 'settings: run a timer now', 'cat /tmp/from-gui', 'budi')
+        screen('timers')
         key('alt-f4')
 
         type_text('desk store &\n', 4)  # window 4

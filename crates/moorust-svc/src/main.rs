@@ -2,6 +2,7 @@
 
 mod metrics;
 mod ntp;
+mod schedule;
 mod service;
 mod supervisor;
 

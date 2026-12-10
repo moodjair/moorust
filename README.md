@@ -113,6 +113,19 @@ service logs -f api
 
 A service that exits is restarted (`--restart always|on-failure|never`), with a growing delay. Definitions are in `/etc/services/`. The clock is set by SNTP from `pool.ntp.org`; `/etc/ntp.conf` holds `server NAME` lines (`server none` turns it off), and `ntp status` shows the result. SSH logins are recorded in `/var/log/sshd.log`. Limits and TCP settings (65536 open files, BBR) come from `/etc/sysctl.conf`.
 
+### Timers (cron)
+
+```bash
+service add backup  --every 1h            -- /data/bin/backup.sh
+service add laporan --at 02:00,14:30      -- python3 /data/laporan.py
+service add bersih  --cron '*/5 * * * *'  -- /data/bin/bersih.sh
+service add catat   --user budi --cron '0 9 * * mon-fri' -- /data/home/budi/catat.sh
+service timers                            # schedule, next run, last run and its result
+service start backup                      # run it once now; stop ends a run in progress
+```
+
+A service with a schedule runs at those times (local time, see `timezone`) instead of all the time; its output goes to `/var/log/NAME.log`. Crontab lines take `*`, `*/n`, ranges, lists, names and `@hourly`/`@daily`/`@weekly`/`@monthly`. A run missed while the machine was off comes once at boot (the last run is kept in `/var/log/timers/`), and a run still going when the next is due makes it skip that one. `--user` runs it as that account, in its home. Settings → Timers on the desktop shows, adds, runs, turns off and removes them.
+
 ### Containers
 
 Programs that need a normal distribution run in `box`, from a root filesystem tarball:

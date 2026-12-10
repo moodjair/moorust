@@ -399,6 +399,23 @@ def server():
         vm.run('sleep 3')
         out = vm.run('service logs once; service list | grep once')
         check('restart never runs once', out.count('sekali-saja') == 1 and 'finished' in out, out)
+        # Timers.
+        out = vm.run("service add tick --every 10s -- 'echo tik >> /data/tick'", 30)
+        check('a timer waits for its time', 'waiting (next' in out, out)
+        out = vm.run('sleep 25; wc -l < /data/tick; service list | grep tick', 60)
+        check('every 10s runs it repeatedly', out.split()[0].isdigit() and int(out.split()[0]) >= 2 and 'last run ok' in out, out)
+        vm.run('adduser budi', 30)
+        out = vm.run("service add who --user budi --at 23:59 -- 'id -u > /tmp/who-timer; pwd >> /tmp/who-timer'", 30)
+        out = vm.run('service start who; sleep 1; cat /tmp/who-timer', 30)
+        check('start runs a timer now, as its user, in its home', '1000' in out and '/data/home/budi' in out, out)
+        vm.run("service add menit --cron '*/15 * * * *' -- true", 30)
+        out = vm.run('service timers')
+        check('service timers lists schedules and runs',
+              all(w in out for w in ('tick', 'every 10s', 'who', 'at 23:59', 'menit', 'cron */15')) and 'ok (' in out, out)
+        out = vm.run("service add bad --cron '61 * * * *' -- true", 30)
+        check('a bad schedule is refused', 'bad crontab field' in out and 'bad' not in vm.run('service list | cut -c1-20'), out)
+        # Accounts other than root bring a login prompt at boot; this group wants the console.
+        vm.run('service remove who; deluser budi; service remove menit; service disable tick', 30)
         out = vm.run('ntp sync 10.0.2.2:%d; date +%%Y' % ntp.port)
         check('ntp sets the clock', 'synchronised' in out and out.split()[-1] == '2031', out)
         check('poweroff with services running', vm.poweroff())
@@ -415,6 +432,13 @@ def server():
         out = vm.run('sleep 2; service list; grep -c started /var/log/app.log')
         check('service starts by itself and old logs are kept',
               'running' in out and int(out.split()[-1]) >= 2, out)
+        # A run missed while the machine was off (here: last run two hours ago) comes at once.
+        vm.run("mkdir -p /var/log/timers; echo $(( $(date +%s) - 7200 )) ok > /var/log/timers/late.last;"
+               " printf 'command echo nachgeholt >> /data/late\\nschedule every 1h\\n' > /etc/services/late.conf")
+        out = vm.run('sleep 3; cat /data/late; service list | grep late', 30)
+        check('a missed run is made up', 'nachgeholt' in out and 'waiting (next' in out, out)
+        out = vm.run('cat /var/log/timers/tick.last; service list | grep tick')
+        check('timer history survives a reboot, disabled stays off', 'ok (' in out and 'disabled' in out, out)
         vm.run('service disable app', 30)
         out = vm.run('service remove once; service list')
         check('disable and remove', 'disabled' in out and 'once' not in out.split('NAME')[-1], out)

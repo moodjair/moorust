@@ -5,15 +5,23 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::schedule::{self, Schedule};
+
 pub const CONF_DIR: &str = "/etc/services";
 pub const RUN_DIR: &str = "/run/services";
 pub const LOG_DIR: &str = "/var/log";
 
 const USAGE: &str = "usage:
-  service add NAME [--restart always|on-failure|never] [--dir DIR] [--env K=V]... -- COMMAND...
-  service list | status NAME
+  service add NAME [--restart always|on-failure|never] [--dir DIR] [--env K=V]...
+                   [--user USER] [--every 1h | --at 02:00[,14:30] | --cron 'M H DOM MON DOW']
+                   -- COMMAND...
+  service list | timers | status NAME
   service start | stop | restart | enable | disable | remove NAME
-  service logs [-f] [-n LINES] NAME";
+  service logs [-f] [-n LINES] NAME
+
+A service with --every, --at or --cron is a timer: it runs at those times (local time,
+see `timezone`) instead of all the time; `service start` runs it once now, and a run
+missed while the machine was off is made up when it is back.";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Restart {
@@ -28,6 +36,10 @@ pub struct Service {
     pub directory: Option<String>,
     pub env: Vec<(String, String)>,
     pub restart: Restart,
+    /// `every 1h`, `at 02:00` or `cron */5 * * * *`: a timer, not a long-running service.
+    pub schedule: Option<String>,
+    /// Runs as this account instead of root.
+    pub user: Option<String>,
 }
 
 /// Names become file names, so keep them plain.
@@ -41,13 +53,16 @@ pub fn valid_name(name: &str) -> bool {
 }
 
 impl Service {
+    pub fn new() -> Service {
+        Service { command: String::new(), directory: None, env: Vec::new(), restart: Restart::Always, schedule: None, user: None }
+    }
+
+    pub fn timer(&self) -> Option<Schedule> {
+        self.schedule.as_deref().and_then(|t| Schedule::parse(t).ok())
+    }
+
     pub fn parse(text: &str) -> Result<Service, String> {
-        let mut s = Service {
-            command: String::new(),
-            directory: None,
-            env: Vec::new(),
-            restart: Restart::Always,
-        };
+        let mut s = Service::new();
         for line in text.lines().map(str::trim) {
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -64,6 +79,11 @@ impl Service {
                     s.env.push((k.to_string(), v.to_string()));
                 }
                 "restart" => s.restart = restart_policy(value)?,
+                "schedule" => {
+                    Schedule::parse(value)?;
+                    s.schedule = Some(value.to_string());
+                }
+                "user" => s.user = Some(value.to_string()),
                 _ => return Err(format!("unknown setting '{}'", key)),
             }
         }
@@ -86,6 +106,12 @@ impl Service {
             Restart::OnFailure => "restart on-failure\n",
             Restart::Never => "restart never\n",
         });
+        if let Some(t) = &self.schedule {
+            out.push_str(&format!("schedule {}\n", t));
+        }
+        if let Some(u) = &self.user {
+            out.push_str(&format!("user {}\n", u));
+        }
         out
     }
 }
@@ -175,12 +201,7 @@ fn add(args: &[String]) -> Result<(), String> {
     if fs::metadata(conf_path(name)).is_ok() {
         return Err(format!("'{}' already exists (service remove {})", name, name));
     }
-    let mut s = Service {
-        command: String::new(),
-        directory: None,
-        env: Vec::new(),
-        restart: Restart::Always,
-    };
+    let mut s = Service::new();
     let mut it = args[1..].iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -194,6 +215,21 @@ fn add(args: &[String]) -> Result<(), String> {
                 let (k, v) = it.next().and_then(|v| v.split_once('=')).ok_or(USAGE)?;
                 s.env.push((k.into(), v.into()));
             }
+            "--every" | "--at" | "--cron" => {
+                if s.schedule.is_some() {
+                    return Err("give one of --every, --at and --cron".into());
+                }
+                let text = format!("{} {}", &a[2..], it.next().ok_or(USAGE)?);
+                Schedule::parse(&text)?;
+                s.schedule = Some(text);
+            }
+            "--user" => {
+                let u = it.next().ok_or(USAGE)?;
+                if account(u).is_none() {
+                    return Err(format!("no account named '{}'", u));
+                }
+                s.user = Some(u.clone());
+            }
             _ => return Err(USAGE.into()),
         }
     }
@@ -201,8 +237,51 @@ fn add(args: &[String]) -> Result<(), String> {
         return Err(USAGE.into());
     }
     fs::create_dir_all(CONF_DIR).map_err(|e| e.to_string())?;
+    if s.schedule.is_some() {
+        // Nothing was missed before the timer existed.
+        schedule::record(name, schedule::now(), "added");
+    }
     fs::write(conf_path(name), s.render()).map_err(|e| e.to_string())?;
+    if s.schedule.is_some() {
+        thread::sleep(Duration::from_millis(600));
+        println!("{}: {}", name, status_of(name));
+        return Ok(());
+    }
     settle(name, true)
+}
+
+/// uid, gid and home of an account in /etc/passwd.
+pub fn account(name: &str) -> Option<(u32, u32, String)> {
+    if name == "root" {
+        return Some((0, 0, "/root".into()));
+    }
+    fs::read_to_string("/etc/passwd").ok()?.lines().find_map(|l| {
+        let f: Vec<&str> = l.split(':').collect();
+        (f.first() == Some(&name)).then(|| Some((f.get(2)?.parse().ok()?, f.get(3)?.parse().ok()?, f.get(5)?.to_string())))?
+    })
+}
+
+fn is_timer(name: &str) -> bool {
+    fs::read_to_string(conf_path(name)).ok().and_then(|t| Service::parse(&t).ok()).is_some_and(|s| s.schedule.is_some())
+}
+
+/// The timers, their next and last runs.
+fn timers() -> Result<(), String> {
+    let offset = schedule::zone_offset();
+    println!("{:<16} {:<22} {:<17} {:<17} LAST RESULT", "NAME", "SCHEDULE", "NEXT", "LAST");
+    for n in names() {
+        let Some(s) = fs::read_to_string(conf_path(&n)).ok().and_then(|t| Service::parse(&t).ok()) else { continue };
+        let Some(text) = &s.schedule else { continue };
+        let next = fs::read_to_string(run_path(&n, "next")).ok().and_then(|t| t.trim().parse::<i64>().ok());
+        let next = if fs::metadata(disabled_path(&n)).is_ok() {
+            "disabled".to_string()
+        } else {
+            next.map_or("-".into(), |t| schedule::show(t, offset))
+        };
+        let (last, result) = schedule::last(&n).map_or(("-".into(), String::new()), |(t, r)| (schedule::show(t, offset), r));
+        println!("{:<16} {:<22} {:<17} {:<17} {}", n, text, next, last, result);
+    }
+    Ok(())
 }
 
 /// Turn argv back into one shell line. A single argument is taken as a shell line already.
@@ -268,6 +347,7 @@ pub fn command(args: &[String]) -> Result<(), String> {
     let rest = args.get(1..).unwrap_or(&[]);
     match verb {
         "add" => add(rest),
+        "timers" => timers(),
         "logs" => logs(rest),
         "list" => {
             println!("{:<20} {:<9} STATE", "NAME", "AT BOOT");
@@ -289,11 +369,29 @@ pub fn command(args: &[String]) -> Result<(), String> {
         }
         "start" => {
             let n = existing(rest.first())?;
+            if is_timer(n) {
+                // Run once now; the schedule goes on as before.
+                fs::create_dir_all(RUN_DIR).map_err(|e| e.to_string())?;
+                let asked = schedule::now();
+                fs::write(run_path(n, "now"), "").map_err(|e| e.to_string())?;
+                // Until it has started (and perhaps already finished).
+                let end = Instant::now() + Duration::from_secs(8);
+                while Instant::now() < end && !schedule::last(n).is_some_and(|l| l.0 >= asked && l.1 != "running") && !status_of(n).starts_with("running") {
+                    thread::sleep(Duration::from_millis(100));
+                }
+                println!("{}: {}", n, status_of(n));
+                return Ok(());
+            }
             want(n, "up")?;
             settle(n, true)
         }
         "stop" => {
             let n = existing(rest.first())?;
+            if is_timer(n) {
+                // End the run in progress, if any; later runs still happen.
+                fs::write(run_path(n, "halt"), "").map_err(|e| e.to_string())?;
+                return settle(n, false);
+            }
             want(n, "down")?;
             settle(n, false)
         }
@@ -321,6 +419,7 @@ pub fn command(args: &[String]) -> Result<(), String> {
             fs::remove_file(conf_path(n)).map_err(|e| e.to_string())?;
             let _ = fs::remove_file(disabled_path(n));
             let _ = fs::remove_file(run_path(n, "want"));
+            let _ = fs::remove_file(schedule::last_path(n));
             println!("{}: removed", n);
             Ok(())
         }
@@ -339,6 +438,11 @@ mod tests {
         assert_eq!(Service::parse(&s.render()).unwrap(), s);
         assert!(Service::parse("restart always\n").is_err());
         assert!(Service::parse("command x\nbogus 1\n").is_err());
+        let t = Service::parse("command /bin/x\nschedule cron */5 * * * *\nuser budi\n").unwrap();
+        assert_eq!(t.user.as_deref(), Some("budi"));
+        assert!(t.timer().is_some());
+        assert_eq!(Service::parse(&t.render()).unwrap(), t);
+        assert!(Service::parse("command x\nschedule cron 99 * * * *\n").is_err());
     }
 
     #[test]

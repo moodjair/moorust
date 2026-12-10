@@ -120,6 +120,10 @@ ln -sf sshd "$ROOTFS_DIR/bin/passwd"
 ln -sf sshd "$ROOTFS_DIR/bin/login"
 ln -sf sshd "$ROOTFS_DIR/bin/adduser"
 ln -sf sshd "$ROOTFS_DIR/bin/deluser"
+# File copies: scp (client, and the far end of `scp -O` via -t/-f), sftp, the SFTP subsystem.
+ln -sf sshd "$ROOTFS_DIR/bin/scp"
+ln -sf sshd "$ROOTFS_DIR/bin/sftp"
+ln -sf sshd "$ROOTFS_DIR/bin/sftp-server"
 
 # su and sudo are their own small program: it alone runs with root's rights for others.
 cp "$BIN_DIR/su" "$ROOTFS_DIR/bin/su"

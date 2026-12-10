@@ -120,7 +120,7 @@ service list                      # also: status, start, stop, restart, enable, 
 service logs -f api
 ```
 
-A service that exits is restarted (`--restart always|on-failure|never`), with a growing delay. Definitions are in `/etc/services/`. The clock is set by SNTP from `pool.ntp.org`; `/etc/ntp.conf` holds `server NAME` lines (`server none` turns it off), and `ntp status` shows the result. SSH logins are recorded in `/var/log/sshd.log`. Limits and TCP settings (65536 open files, BBR) come from `/etc/sysctl.conf`.
+A service that exits is restarted (`--restart always|on-failure|never`), with a growing delay. Definitions are in `/etc/services/`. The clock is set by SNTP from `pool.ntp.org`; `/etc/ntp.conf` holds `server NAME` lines (`server none` turns it off), and `ntp status` shows the result. SSH logins are recorded in `/var/log/sshd.log`, together with file transfers (who wrote, removed or renamed which file). Files are copied with any SFTP or scp client (OpenSSH `sftp`/`scp`, also `scp -O`, WinSCP, FileZilla): the SFTP subsystem and the legacy `scp -t`/`-f` run as the logged-in user, in their home directory. From MooRust itself: `scp [-rpq] [-P port] [-i key] src... dst` and `sftp [-P port] [-i key] [-b file] [user@]host`. Limits and TCP settings (65536 open files, BBR) come from `/etc/sysctl.conf`.
 
 ### Timers (cron)
 

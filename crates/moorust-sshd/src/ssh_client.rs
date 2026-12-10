@@ -20,7 +20,7 @@ use tokio::sync::mpsc;
 /// Checks the server's key against `~/.ssh/known_hosts`. A new host is asked about on the
 /// terminal (or refused when a program drives us, unless MOORUST_SSH_ACCEPT_NEW is set);
 /// a key that differs from the recorded one is always refused.
-struct ClientHandler {
+pub struct ClientHandler {
     id: String,
     batch: bool,
 }
@@ -203,6 +203,131 @@ pub fn run_ssh_keygen(args: &[String]) -> i32 {
     0
 }
 
+/// Connect to `[user@]host` (a nickname from ~/.ssh/config works too) and log in, with a
+/// key first and then a password. Shared by `ssh`, `scp` and `sftp`.
+/// Returns the session, the user name and the host, or the exit code to give up with.
+pub async fn connect(
+    target: &str,
+    port_opt: Option<u16>,
+    login_opt: Option<String>,
+    identity: Option<String>,
+    password_opt: Option<String>,
+) -> Result<(russh::client::Handle<ClientHandler>, String, String), i32> {
+    let (user_given, nickname) = match target.split_once('@') {
+        Some((u, h)) => (Some(u.to_string()), h.to_string()),
+        None => (login_opt, target.to_string()),
+    };
+    // ~/.ssh/config: nicknames, users, ports and keys (the command line wins).
+    let conf = crate::ssh_config::lookup(&nickname);
+    let user = user_given.or(conf.user.clone()).unwrap_or_else(|| "root".to_string());
+    let host = conf.hostname.clone().unwrap_or(nickname);
+    let port: u16 = port_opt.or(conf.port).unwrap_or(22);
+
+    let config = Arc::new(russh::client::Config {
+        inactivity_timeout: Some(Duration::from_secs(3600)),
+        ..Default::default()
+    });
+
+    let mut session = match russh::client::connect(
+        config,
+        (host.as_str(), port),
+        ClientHandler {
+            id: if port == 22 { host.clone() } else { format!("[{}]:{}", host, port) },
+            batch: env::var_os("MOORUST_SSH_BATCH").is_some(),
+        },
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("ssh: connect to {}:{} failed: {}", host, port, e);
+            return Err(255);
+        }
+    };
+
+    // 1. Try public-key authentication first if key exists
+    let mut authed = false;
+    let mut key_candidates = Vec::new();
+    if let Some(id) = identity {
+        key_candidates.push(id);
+    } else {
+        key_candidates.extend(conf.identities.iter().cloned());
+        // The user's own key, then root's and the machine's (as before).
+        if let Ok(home) = env::var("HOME") {
+            key_candidates.push(format!("{}/.ssh/id_ed25519", home));
+        }
+        key_candidates.push("/root/.ssh/id_ed25519".to_string());
+        key_candidates.push("/etc/ssh/id_ed25519".to_string());
+    }
+
+    for kp in key_candidates {
+        if let Ok(pem) = fs::read_to_string(&kp) {
+            if let Ok(priv_key) = PrivateKey::from_openssh(&pem) {
+                let key_with_alg = PrivateKeyWithHashAlg::new(Arc::new(priv_key), None);
+                if let Ok(AuthResult::Success) =
+                    session.authenticate_publickey(&user, key_with_alg).await
+                {
+                    authed = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    // 2. Fallback to password authentication (never when a program drives us: MOORUST_SSH_BATCH)
+    let batch = env::var_os("MOORUST_SSH_BATCH").is_some();
+    if !authed && batch && password_opt.is_none() {
+        eprintln!("{}@{}: Permission denied (password needed).", user, host);
+        return Err(255);
+    }
+    if !authed {
+        for attempt in 0..3 {
+            let pw = if attempt == 0 {
+                if let Some(ref preset) = password_opt {
+                    preset.clone()
+                } else {
+                    match read_password_prompt(&format!("{}@{}'s password: ", user, host)) {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    }
+                }
+            } else {
+                if password_opt.is_some() {
+                    break;
+                }
+                match read_password_prompt(&format!("{}@{}'s password: ", user, host)) {
+                    Ok(p) => p,
+                    Err(_) => break,
+                }
+            };
+
+            match session.authenticate_password(&user, pw).await {
+                Ok(AuthResult::Success) => {
+                    authed = true;
+                    break;
+                }
+                Ok(_) => {
+                    if attempt == 2 || password_opt.is_some() {
+                        break;
+                    }
+                    eprintln!("Permission denied, please try again.");
+                }
+                Err(e) => {
+                    eprintln!("ssh: authentication error: {}", e);
+                    return Err(255);
+                }
+            }
+        }
+    }
+
+    if !authed {
+        eprintln!("{}@{}: Permission denied.", user, host);
+        return Err(255);
+    }
+
+    Ok((session, user, host))
+}
+
 pub async fn run_ssh_client(args: &[String]) -> i32 {
     let mut port_opt: Option<u16> = None;
     let mut identity: Option<String> = None;
@@ -277,114 +402,10 @@ pub async fn run_ssh_client(args: &[String]) -> i32 {
         eprintln!("Usage: ssh [-p port] [-i keyfile] [user@]host [command...]");
         return 1;
     };
-
-    let (user_given, nickname) = match target.split_once('@') {
-        Some((u, h)) => (Some(u.to_string()), h.to_string()),
-        None => (login_opt, target),
-    };
-    // ~/.ssh/config: nicknames, users, ports and keys (the command line wins).
-    let conf = crate::ssh_config::lookup(&nickname);
-    let user = user_given.or(conf.user.clone()).unwrap_or_else(|| "root".to_string());
-    let host = conf.hostname.clone().unwrap_or(nickname);
-    let port: u16 = port_opt.or(conf.port).unwrap_or(22);
-
-    let config = Arc::new(russh::client::Config {
-        inactivity_timeout: Some(Duration::from_secs(3600)),
-        ..Default::default()
-    });
-
-    let mut session = match russh::client::connect(
-        config,
-        (host.as_str(), port),
-        ClientHandler {
-            id: if port == 22 { host.clone() } else { format!("[{}]:{}", host, port) },
-            batch: env::var_os("MOORUST_SSH_BATCH").is_some(),
-        },
-    )
-    .await
-    {
+    let (session, _, _) = match connect(&target, port_opt, login_opt, identity, password_opt).await {
         Ok(s) => s,
-        Err(e) => {
-            eprintln!("ssh: connect to {}:{} failed: {}", host, port, e);
-            return 255;
-        }
+        Err(code) => return code,
     };
-
-    // 1. Try public-key authentication first if key exists
-    let mut authed = false;
-    let mut key_candidates = Vec::new();
-    if let Some(id) = identity {
-        key_candidates.push(id);
-    } else {
-        key_candidates.extend(conf.identities.iter().cloned());
-        key_candidates.push("/root/.ssh/id_ed25519".to_string());
-        key_candidates.push("/etc/ssh/id_ed25519".to_string());
-    }
-
-    for kp in key_candidates {
-        if let Ok(pem) = fs::read_to_string(&kp) {
-            if let Ok(priv_key) = PrivateKey::from_openssh(&pem) {
-                let key_with_alg = PrivateKeyWithHashAlg::new(Arc::new(priv_key), None);
-                if let Ok(AuthResult::Success) =
-                    session.authenticate_publickey(&user, key_with_alg).await
-                {
-                    authed = true;
-                    break;
-                }
-            }
-        }
-    }
-
-    // 2. Fallback to password authentication (never when a program drives us: MOORUST_SSH_BATCH)
-    let batch = env::var_os("MOORUST_SSH_BATCH").is_some();
-    if !authed && batch && password_opt.is_none() {
-        eprintln!("{}@{}: Permission denied (password needed).", user, host);
-        return 255;
-    }
-    if !authed {
-        for attempt in 0..3 {
-            let pw = if attempt == 0 {
-                if let Some(ref preset) = password_opt {
-                    preset.clone()
-                } else {
-                    match read_password_prompt(&format!("{}@{}'s password: ", user, host)) {
-                        Ok(p) => p,
-                        Err(_) => break,
-                    }
-                }
-            } else {
-                if password_opt.is_some() {
-                    break;
-                }
-                match read_password_prompt(&format!("{}@{}'s password: ", user, host)) {
-                    Ok(p) => p,
-                    Err(_) => break,
-                }
-            };
-
-            match session.authenticate_password(&user, pw).await {
-                Ok(AuthResult::Success) => {
-                    authed = true;
-                    break;
-                }
-                Ok(_) => {
-                    if attempt == 2 || password_opt.is_some() {
-                        break;
-                    }
-                    eprintln!("Permission denied, please try again.");
-                }
-                Err(e) => {
-                    eprintln!("ssh: authentication error: {}", e);
-                    return 255;
-                }
-            }
-        }
-    }
-
-    if !authed {
-        eprintln!("{}@{}: Permission denied.", user, host);
-        return 255;
-    }
 
     let mut channel = match session.channel_open_session().await {
         Ok(c) => c,

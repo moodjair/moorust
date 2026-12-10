@@ -55,6 +55,59 @@ def ssh_run(port, command, key=None, password=None, data=None):
     return r
 
 
+def copy_tool(tool, port, key, *args, data=None):
+    """Run the host's OpenSSH scp or sftp against the VM's sshd with our test key."""
+    port_flag = '-P'
+    opts = [port_flag, str(port), '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null',
+            '-o', 'LogLevel=ERROR', '-o', 'ConnectTimeout=20', '-F', '/dev/null', '-o', 'IdentityAgent=none',
+            '-i', key, '-o', 'IdentitiesOnly=yes', '-o', 'PasswordAuthentication=no']
+    feed = {'stdin': subprocess.DEVNULL} if data is None else {'input': data}
+    return subprocess.run([tool] + opts + list(args), capture_output=True, text=True, timeout=120, **feed)
+
+
+def file_copies(port, key):
+    """scp (SFTP and legacy -O), sftp -b and the transfer log, with the host's OpenSSH."""
+    blob = WORK + '/blob.bin'
+    with open(blob, 'wb') as f:
+        f.write(os.urandom(5 << 20))
+    digest = hashlib.sha256(open(blob, 'rb').read()).hexdigest()
+    tree = WORK + '/tree'
+    os.makedirs(tree + '/deep', exist_ok=True)
+    with open(tree + '/deep/note.txt', 'w') as f:
+        f.write('isi catatan\n')
+    r = copy_tool('scp', port, key, blob, 'root@127.0.0.1:/root/blob-sftp')
+    out = ssh_run(port, 'sha256sum /root/blob-sftp', key=key).stdout
+    check('scp (SFTP mode) uploads a file intact', r.returncode == 0 and digest in out, r.stderr + out)
+    r = copy_tool('scp', port, key, '-O', blob, 'root@127.0.0.1:/root/blob-legacy')
+    out = ssh_run(port, 'sha256sum /root/blob-legacy', key=key).stdout
+    check('scp -O (legacy protocol) uploads a file intact', r.returncode == 0 and digest in out, r.stderr + out)
+    back = WORK + '/back.bin'
+    for legacy in (False, True):
+        r = copy_tool('scp', port, key, *(['-O'] if legacy else []), 'root@127.0.0.1:/root/blob-sftp', back)
+        ok = r.returncode == 0 and hashlib.sha256(open(back, 'rb').read()).hexdigest() == digest
+        check('scp%s downloads a file intact' % (' -O' if legacy else ''), ok, r.stderr)
+        os.remove(back)
+    for legacy in (False, True):
+        name = 'tree-legacy' if legacy else 'tree-sftp'
+        r = copy_tool('scp', port, key, *(['-O'] if legacy else []), '-r', tree, 'root@127.0.0.1:/root/' + name)
+        out = ssh_run(port, 'cat /root/%s/deep/note.txt' % name, key=key).stdout
+        check('scp%s -r copies a directory' % (' -O' if legacy else ''), 'isi catatan' in out, r.stderr + out)
+    batch = 'mkdir /root/sf\ncd /root/sf\nput %s b.bin\nrename b.bin c.bin\nls -l\nget c.bin %s\nrm c.bin\ncd ..\nrmdir sf\n' % (blob, back)
+    r = copy_tool('sftp', port, key, '-b', '-', 'root@127.0.0.1', data=batch)
+    ok = r.returncode == 0 and 'c.bin' in r.stdout and os.path.exists(back) and \
+        hashlib.sha256(open(back, 'rb').read()).hexdigest() == digest
+    check('sftp -b: mkdir, put, rename, ls, get, rm, rmdir', ok, r.stdout + r.stderr)
+    out = vm_log = ssh_run(port, 'cat /var/log/sshd.log', key=key).stdout
+    check('transfers are logged', 'sftp session for "root"' in out and 'open write "/root/sf/b.bin"' in out
+          and 'rename "/root/sf/b.bin" -> "/root/sf/c.bin"' in out and 'scp -t' in out, vm_log[-3000:])
+    # Copies made inside MooRust with its own scp and sftp clients, to itself.
+    out = ssh_run(port, 'cd /tmp && MOORUST_SSH_ACCEPT_NEW=1 scp -i /root/.ssh/k /root/blob-sftp root@127.0.0.1:/tmp/own'
+                  ' && scp -i /root/.ssh/k root@127.0.0.1:/tmp/own /tmp/own2 && sha256sum /tmp/own2', key=key)
+    check("MooRust's own scp copies both ways", digest in out.stdout, out.stdout + out.stderr)
+    out = ssh_run(port, 'printf "cd /tmp\\nls\\nmkdir sd\\nrmdir sd\\n" | sftp -i /root/.ssh/k root@127.0.0.1', key=key)
+    check("MooRust's own sftp lists and makes directories", 'own2' in out.stdout, out.stdout + out.stderr)
+
+
 def basic():
     """Boot, applications, network, SSH and shutdown."""
     key = WORK + '/id'
@@ -120,6 +173,9 @@ def basic():
 
         r = ssh_run(port, 'uname -s', key=key)
         check('SSH with an authorised key', r.stdout.strip() == 'Linux', r.stderr)
+        # A key for MooRust's own clients to log in to itself.
+        vm.run('mkdir -p /root/.ssh; ssh-keygen /root/.ssh/k > /dev/null; cat /root/.ssh/k.pub >> /etc/ssh/authorized_keys')
+        file_copies(port, key)
         r = ssh_run(port, 'true', password='moorust')
         check('the old default password is rejected', r.returncode != 0)
         vm.send('passwd\r', 10, r'password for root: ')

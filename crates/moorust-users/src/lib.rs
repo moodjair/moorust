@@ -23,7 +23,8 @@ pub struct User {
     pub home: String,
 }
 
-fn parse(text: &str) -> Vec<User> {
+/// The accounts in a passwd-style text (root is always there).
+pub fn parse(text: &str) -> Vec<User> {
     let mut users: Vec<User> = text
         .lines()
         .filter_map(|l| {

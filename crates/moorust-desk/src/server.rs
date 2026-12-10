@@ -17,6 +17,7 @@ use wayland_server::{Client, DataInit, Dispatch, Display, DisplayHandle, GlobalD
 
 mod primary;
 mod proto;
+mod touch;
 
 use crate::canvas::{glyph_w, Canvas, GLYPH_H};
 use crate::input::{self, Event};
@@ -37,7 +38,6 @@ const BUTTON_W: i32 = 84;
 const TASK_W: i32 = 170;
 const MIN_W: i32 = 360;
 const MIN_H: i32 = 200;
-const GRIP: i32 = 14;
 /// Menu entries: label and the arguments `desk` is started with.
 const MENU: [(&str, &[&str]); 18] = [
     ("Web browser", &["browser"]),
@@ -118,6 +118,17 @@ struct Window {
     fixed: bool,
 }
 
+/// A window being resized: by which edges, from where the pointer started, the window's
+/// place and size then (x, y, w, h), and the size last asked for.
+#[derive(Clone)]
+struct Resize {
+    surface: wl_surface::WlSurface,
+    edges: u8,
+    from: (i32, i32),
+    start: (i32, i32, i32, i32),
+    asked: (i32, i32),
+}
+
 #[derive(Default)]
 struct Pending {
     buffer: Option<Option<wl_buffer::WlBuffer>>,
@@ -189,8 +200,17 @@ struct State {
     inside: Option<wl_surface::WlSurface>,
     focus: Option<wl_surface::WlSurface>,
     drag: Option<(wl_surface::WlSurface, i32, i32)>,
-    /// A window being resized by its corner: the size last asked for.
-    resize: Option<(wl_surface::WlSurface, i32, i32)>,
+    resize: Option<Resize>,
+    /// A resize just ended: the application may still be catching up with the last size,
+    /// and a window resized from the left or top has to follow it.
+    settle: Option<(Resize, Instant)>,
+    /// The last press or move came from a touch screen: wider edges, and gestures.
+    touch: bool,
+    /// A finger down on contents or the desktop, until it is known what it means.
+    press: Option<touch::Press>,
+    /// A maximized window taken by the title with a finger: it is given its old size back
+    /// only once the finger really moves (else a double tap would restore it twice).
+    tear: Option<(i32, i32)>,
     /// A button went down in a window's contents: it keeps the pointer until released.
     held: bool,
     menu: bool,
@@ -294,6 +314,51 @@ impl State {
         })
     }
 
+    /// The window whose edges a point takes hold of, and which edges. Windows above hide
+    /// the ones below; fixed and maximized windows have no edges.
+    fn edge_hit(&self, x: i32, y: i32) -> Option<(usize, u8)> {
+        if self.greeting() || self.menu || self.selecting.is_some() || self.popup.is_some() || !self.ext.popups.is_empty() || y >= self.screen.1 - PANEL_H {
+            return None;
+        }
+        let band = if self.touch { touch::TOUCH_BAND } else { touch::BAND };
+        for (i, w) in self.windows.iter().enumerate().rev() {
+            let (ww, wh) = Self::size_of(&w.surface);
+            if w.minimized || ww <= 0 {
+                continue;
+            }
+            let frame = touch::Frame { x: w.x, y: w.y - TITLE_H, w: ww, h: wh + TITLE_H, title: TITLE_H };
+            let edges = touch::edge_at(x, y, frame, band);
+            if edges != 0 && !w.fixed && w.restore.is_none() {
+                return Some((i, edges));
+            }
+            if frame.has(x, y) {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Keep the edges opposite to the ones being dragged where they were, whatever size
+    /// the application has taken so far.
+    fn follow_resize(&mut self) {
+        if self.settle.as_ref().is_some_and(|(_, t)| t.elapsed().as_millis() > 1000) {
+            self.settle = None;
+        }
+        let Some(r) = self.resize.as_ref().or(self.settle.as_ref().map(|s| &s.0)) else { return };
+        if r.edges & (touch::LEFT | touch::TOP) == 0 {
+            return;
+        }
+        let (edges, start) = (r.edges, r.start);
+        if let Some(w) = self.windows.iter_mut().find(|w| w.surface == r.surface) {
+            let (ww, wh) = Self::size_of(&w.surface);
+            let place = touch::anchored(edges, start, (ww, wh));
+            if ww > 0 && (w.x, w.y) != place {
+                (w.x, w.y) = place;
+                self.dirty = true;
+            }
+        }
+    }
+
     fn ask_size(&mut self, i: usize, w: i32, h: i32) {
         let serial = self.serial();
         let win = &self.windows[i];
@@ -305,6 +370,8 @@ impl State {
         if self.windows[i].fixed {
             return;
         }
+        // A resize that just ended must not pull the window back afterwards.
+        self.settle = None;
         let (ww, wh) = Self::size_of(&self.windows[i].surface);
         let screen = self.screen;
         let w = &mut self.windows[i];
@@ -724,7 +791,21 @@ impl State {
             return;
         }
         if let Some((surface, dx, dy)) = &self.drag {
-            let (surface, dx, dy) = (surface.clone(), *dx, *dy);
+            let (surface, mut dx, dy) = (surface.clone(), *dx, *dy);
+            if let Some((tx, ty)) = self.tear {
+                if (x - tx).abs() <= touch::SLOP && (y - ty).abs() <= touch::SLOP {
+                    return;
+                }
+                // Moved for real: now the maximized window gets its old size back.
+                self.tear = None;
+                if let Some(i) = self.windows.iter().position(|w| w.surface == surface) {
+                    if let Some((_, _, width, height)) = self.windows[i].restore.take() {
+                        dx = width / 2;
+                        self.drag = Some((surface.clone(), dx, dy));
+                        self.ask_size(i, width, height);
+                    }
+                }
+            }
             let limit = self.screen.1 - PANEL_H;
             self.snap = match (x, y) {
                 (x, _) if x <= 2 => Some(0),
@@ -740,15 +821,13 @@ impl State {
             }
             return;
         }
-        if let Some((surface, last_w, last_h)) = self.resize.clone() {
-            if let Some(i) = self.windows.iter().position(|w| w.surface == surface) {
-                let win = &self.windows[i];
-                let (w, h) = ((x - win.x).max(MIN_W), (y - win.y).clamp(MIN_H, self.screen.1 - PANEL_H));
-                // In steps, so that the application is not flooded.
-                let (w, h) = (w / 8 * 8, h / 8 * 8);
-                if (w, h) != (last_w, last_h) {
-                    self.resize = Some((surface, w, h));
-                    self.ask_size(i, w, h);
+        if let Some(r) = self.resize.clone() {
+            if let Some(i) = self.windows.iter().position(|w| w.surface == r.surface) {
+                let (dx, dy) = (x - r.from.0, y - r.from.1);
+                let size = touch::resized(r.edges, r.start, dx, dy, (MIN_W, MIN_H), self.screen.1 - PANEL_H, TITLE_H);
+                if size != r.asked {
+                    self.resize = Some(Resize { asked: size, ..r });
+                    self.ask_size(i, size.0, size.1);
                 }
             }
             return;
@@ -818,7 +897,10 @@ impl State {
                 }
             }
             self.drag = None;
-            self.resize = None;
+            self.tear = None;
+            if let Some(r) = self.resize.take() {
+                self.settle = Some((r, Instant::now()));
+            }
             if self.held {
                 self.held = false;
                 self.send_button(code, false);
@@ -911,6 +993,14 @@ impl State {
             }
             return;
         }
+        self.settle = None;
+        if let Some((i, edges)) = self.edge_hit(x, y) {
+            self.raise(i);
+            let w = &self.windows[self.windows.len() - 1];
+            let (ww, wh) = Self::size_of(&w.surface);
+            self.resize = Some(Resize { surface: w.surface.clone(), edges, from: (x, y), start: (w.x, w.y, ww, wh), asked: (ww, wh) });
+            return;
+        }
         let Some((i, title)) = self.window_at(x, y) else {
             if code == 0x111 {
                 self.popup = Some(Popup::Desktop(x, y));
@@ -929,7 +1019,7 @@ impl State {
         };
         self.raise(i);
         let top = self.windows.len() - 1;
-        let (ww, wh) = Self::size_of(&self.windows[top].surface);
+        let (ww, _) = Self::size_of(&self.windows[top].surface);
         let w = &self.windows[top];
         if title {
             // Close, maximize and minimize, from the right.
@@ -946,7 +1036,11 @@ impl State {
                     } else {
                         let w = &mut self.windows[top];
                         let mut grab = (x - w.x, y - w.y);
-                        if let Some((_, _, width, height)) = w.restore.take() {
+                        if self.touch && w.restore.is_some() {
+                            // A finger waits to see whether this is a drag at all.
+                            self.drag = Some((w.surface.clone(), grab.0, grab.1));
+                            self.tear = Some((x, y));
+                        } else if let Some((_, _, width, height)) = w.restore.take() {
                             // Dragging a maximized window gives it its old size back.
                             grab.0 = width / 2;
                             self.drag = Some((w.surface.clone(), grab.0, grab.1));
@@ -957,10 +1051,6 @@ impl State {
                     }
                 }
             }
-            return;
-        }
-        if !w.fixed && w.restore.is_none() && x >= w.x + ww - GRIP && y >= w.y + wh - GRIP {
-            self.resize = Some((w.surface.clone(), ww, wh));
             return;
         }
         self.pointer_moved();
@@ -1125,19 +1215,32 @@ impl State {
         let (w, h) = self.screen;
         match event {
             Event::Move { dx, dy } => {
+                self.touch = false;
                 self.pointer = ((self.pointer.0 + dx).clamp(0, w - 1), (self.pointer.1 + dy).clamp(0, h - 1));
                 self.pointer_moved();
             }
-            Event::Place { x, y } => {
+            Event::Place { x, y, touch } => {
+                self.touch = touch;
                 if let Some(x) = x {
                     self.pointer.0 = (x * (w - 1) as f64) as i32;
                 }
                 if let Some(y) = y {
                     self.pointer.1 = (y * (h - 1) as f64) as i32;
                 }
-                self.pointer_moved();
+                if self.press.is_some() {
+                    self.finger_moved();
+                } else {
+                    self.pointer_moved();
+                }
             }
-            Event::Button { code, down } => self.button(code, down),
+            Event::Button { code, down, touch } => {
+                self.touch = touch;
+                if touch && code == 0x110 {
+                    self.finger(down);
+                } else {
+                    self.button(code, down);
+                }
+            }
             // Clients repeat held keys themselves.
             Event::Key { code, down, repeat } => {
                 if !repeat {
@@ -1145,18 +1248,122 @@ impl State {
                 }
             }
             Event::Wheel(steps) => {
-                if self.panel_wheel(steps) {
-                    self.dirty = true;
+                self.touch = false;
+                self.wheel(steps);
+            }
+        }
+    }
+
+    fn wheel(&mut self, steps: i32) {
+        // Over the speaker or an open popup, the wheel belongs to the panel.
+        if self.panel_wheel(steps) {
+            self.dirty = true;
+            return;
+        }
+        let time = self.time();
+        if let Some(s) = self.inside.as_ref().filter(|s| s.is_alive()) {
+            for p in self.pointers.iter().filter(|p| p.id().same_client_as(&s.id())) {
+                p.axis(time, wl_pointer::Axis::VerticalScroll, (steps * 15) as f64);
+                frame(p);
+            }
+        }
+    }
+
+    /// A finger touched or left the screen. On a title bar, an edge, the panel or a menu
+    /// it acts at once, as a mouse button; on a window's contents or the desktop it waits
+    /// to become a tap, a scroll, a drag or a long press.
+    fn finger(&mut self, down: bool) {
+        let (x, y) = self.pointer;
+        if !down {
+            let Some(p) = self.press.take() else { return self.button(0x110, false) };
+            match p.gesture {
+                touch::Gesture::Pending => self.click_at(p.at, 0x110),
+                touch::Gesture::Drag => self.button(0x110, false),
+                touch::Gesture::Scroll | touch::Gesture::Long => {}
+            }
+            return;
+        }
+        let waits = !self.greeting()
+            && self.selecting.is_none()
+            && !self.menu
+            && self.popup.is_none()
+            && y < self.screen.1 - PANEL_H
+            && self.edge_hit(x, y).is_none()
+            && self.window_at(x, y).is_none_or(|(_, title)| !title);
+        if !waits {
+            return self.button(0x110, true);
+        }
+        // Tell the window where the finger is, so that a scroll goes to it.
+        self.pointer_moved();
+        self.press = Some(touch::Press::new((x, y)));
+    }
+
+    /// A press and a release of a button at a place, as a finger's tap or long press.
+    fn click_at(&mut self, at: (i32, i32), code: u32) {
+        self.pointer = at;
+        self.pointer_moved();
+        self.button(code, true);
+        self.button(code, false);
+    }
+
+    /// The finger moved while it was not yet known what it means, or while it scrolls.
+    fn finger_moved(&mut self) {
+        let (x, y) = self.pointer;
+        let Some(p) = self.press.as_mut() else { return };
+        if p.gesture == touch::Gesture::Pending {
+            p.gesture = touch::classify(x - p.at.0, y - p.at.1, p.when.elapsed().as_millis());
+            match p.gesture {
+                touch::Gesture::Drag => {
+                    // A drag sideways is a mouse drag: press where the finger went down.
+                    let at = p.at;
+                    self.pointer = at;
+                    self.pointer_moved();
+                    self.button(0x110, true);
+                    self.pointer = (x, y);
+                }
+                touch::Gesture::Long => {
+                    let at = p.at;
+                    self.click_at(at, 0x111);
                     return;
                 }
-                let time = self.time();
-                if let Some(s) = self.inside.as_ref().filter(|s| s.is_alive()) {
-                    for p in self.pointers.iter().filter(|p| p.id().same_client_as(&s.id())) {
-                        p.axis(time, wl_pointer::Axis::VerticalScroll, (steps * 15) as f64);
-                        frame(p);
-                    }
+                _ => {}
+            }
+        }
+        let Some(p) = self.press.as_mut() else { return };
+        match p.gesture {
+            touch::Gesture::Scroll => {
+                p.travel += y - p.last;
+                p.last = y;
+                let (steps, rest) = touch::wheel_steps(p.travel);
+                p.travel = rest;
+                // The pointer stays with the window being scrolled, as the finger does.
+                self.dirty = true;
+                if steps != 0 {
+                    self.wheel(steps);
                 }
             }
+            touch::Gesture::Drag => self.pointer_moved(),
+            _ => self.dirty = true,
+        }
+    }
+
+    /// A finger held still long enough: a right click where it is.
+    fn tick(&mut self) {
+        if let Some(p) = self.press.as_mut().filter(|p| p.gesture == touch::Gesture::Pending) {
+            if p.when.elapsed().as_millis() >= touch::LONG_MS {
+                p.gesture = touch::Gesture::Long;
+                let at = p.at;
+                self.click_at(at, 0x111);
+            }
+        }
+        self.follow_resize();
+    }
+
+    /// How long the main loop may sleep: less while a finger may become a long press.
+    fn wait_ms(&self) -> i32 {
+        match &self.press {
+            Some(p) if p.gesture == touch::Gesture::Pending => (touch::LONG_MS.saturating_sub(p.when.elapsed().as_millis()) as i32).clamp(1, 1000),
+            _ => 1000,
         }
     }
 
@@ -1544,11 +1751,22 @@ impl State {
     }
 
     fn draw_pointer(&self, c: &mut Canvas) {
+        let (px, py) = self.pointer;
+        // Over a window's edge, or resizing: a double arrow.
+        let edges = match &self.resize {
+            Some(r) => Some(r.edges),
+            None if !self.held && self.drag.is_none() && self.press.is_none() => self.edge_hit(px, py).map(|e| e.1),
+            None => None,
+        };
+        if let Some(e) = edges {
+            if proto::draw_shape(c, px, py, touch::shape(e)) {
+                return;
+            }
+        }
         if self.draw_cursor(c) {
             return;
         }
         // The mouse pointer: an arrow with a dark edge.
-        let (px, py) = self.pointer;
         for row in 0..17 {
             let width = if row < 12 { row + 1 } else { 17 - row };
             c.fill(px, py + row, width, 1, 0x000000);
@@ -1841,8 +2059,8 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
                     state.dirty = true;
                 }
             }
-            xdg_toplevel::Request::Move { .. } => state.client_move(toplevel, false),
-            xdg_toplevel::Request::Resize { .. } => state.client_move(toplevel, true),
+            xdg_toplevel::Request::Move { .. } => state.client_move(toplevel, None),
+            xdg_toplevel::Request::Resize { edges, .. } => state.client_move(toplevel, Some(u32::from(edges) as u8 & 15)),
             xdg_toplevel::Request::SetMaximized | xdg_toplevel::Request::UnsetMaximized | xdg_toplevel::Request::SetFullscreen { .. } | xdg_toplevel::Request::UnsetFullscreen => {
                 if let Some(i) = state.windows.iter().position(|w| &w.toplevel == toplevel) {
                     state.toggle_maximized(i);
@@ -1917,6 +2135,10 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
         focus: None,
         drag: None,
         resize: None,
+        settle: None,
+        touch: false,
+        press: None,
+        tear: None,
         held: false,
         menu: false,
         dirty: true,
@@ -1980,7 +2202,7 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
             .map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 })
             .collect();
         // SAFETY: a valid array of pollfd of the given length.
-        unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, 1000) };
+        unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, state.wait_ms()) };
         while let Ok((stream, _)) = listener.accept() {
             let _ = dh.insert_client(stream, Arc::new(Quiet));
         }
@@ -2037,6 +2259,7 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
             state.dirty = true;
         }
         display.dispatch_clients(&mut state).map_err(|e| e.to_string())?;
+        state.tick();
         state.pointers.retain(|p| p.is_alive());
         state.keyboards.retain(|k| k.is_alive());
         state.children.retain_mut(|c| matches!(c.try_wait(), Ok(None)));

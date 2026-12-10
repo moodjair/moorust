@@ -61,7 +61,7 @@ pub fn clip(text: &str, room: usize) -> String {
 
 /// A small picture for an application or place, `s` pixels square, by name:
 /// folder, home, computer, browser, term, trash, settings, edit, view, calc, store,
-/// tasks, network, lock, logout, monitor, mc.
+/// tasks, network, logs, lock, logout, monitor, mc.
 pub fn icon(c: &mut Canvas, kind: &str, x: i32, y: i32, s: i32) {
     let p = |v: i32| v * s / 40;
     let folder = |c: &mut Canvas| {
@@ -187,6 +187,13 @@ pub fn icon(c: &mut Canvas, kind: &str, x: i32, y: i32, s: i32) {
             c.round(x + p(6), y + p(12), p(28), p(18), p(3), 0x8a8a8a);
             c.circle(x + p(28), y + p(25), p(2).max(1), 0x8fd16f);
             c.fill(x + p(9), y + p(16), p(14), p(2).max(1), 0x5a5a5a);
+        }
+        "logs" => {
+            // A page of lines, one of them red: something to read through.
+            c.round(x + p(7), y + p(3), p(26), p(34), p(3), 0xf0f0f0);
+            for (k, colour) in [(9, 0x8a8a8a), (14, 0x8a8a8a), (19, 0xd25454), (24, 0x8a8a8a), (29, 0x6f8f57)] {
+                c.fill(x + p(11), y + p(k), p(18), p(2).max(1), colour);
+            }
         }
         "lock" => {
             c.round(x + p(13), y + p(6), p(14), p(18), p(7), 0xb5b5b5);

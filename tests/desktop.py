@@ -324,7 +324,7 @@ def desktop():
         type_text('rm .desk.conf\n', 8)
         check('and changes back', screen('large')[0] == 1280)
 
-        for name in ('tasks', 'network'):
+        for name in ('tasks', 'network', 'logs'):
             type_text('desk %s &\n' % name, 5)
             screen(name)
             key('alt-f4')

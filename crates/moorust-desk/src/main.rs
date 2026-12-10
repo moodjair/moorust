@@ -9,6 +9,7 @@ mod media;
 mod network;
 mod editor;
 mod files;
+mod logs;
 mod grid;
 mod input;
 mod output;
@@ -50,10 +51,11 @@ fn run() -> Result<(), String> {
         Some("pdf") => app::run(&mut pdf::PdfViewer::new(args.get(1).map(String::as_str))),
         Some("view") => app::run(&mut viewer::Viewer::new(args.get(1).map(String::as_str))),
         Some("disks") => app::run(&mut disks::Disks::new()),
+        Some("logs") => app::run(&mut logs::Logs::new(args.get(1).map(String::as_str))),
         Some("settings") => app::run(&mut settings::Settings::new(args.get(1).map(String::as_str))),
         Some("browser") => browser::run(args.get(1).map(String::as_str), args.get(2).map(String::as_str)),
         Some("-h" | "--help") => {
-            println!("usage: desk [COMMAND...]   start the desktop, with a terminal window per COMMAND\n       desk files|edit|calc|settings|browser [PATH or URL]  open an application on it\n       desk term [COMMAND]  open a terminal window on a running desktop\nLeave with the menu or Ctrl+Alt+Backspace.");
+            println!("usage: desk [COMMAND...]   start the desktop, with a terminal window per COMMAND\n       desk files|edit|calc|settings|browser [PATH or URL]  open an application on it\n       desk logs [NAME]  read the system logs (wifi, kernel, sshd, timers, a service...)\n       desk term [COMMAND]  open a terminal window on a running desktop\nLeave with the menu or Ctrl+Alt+Backspace.");
             Ok(())
         }
         _ => {

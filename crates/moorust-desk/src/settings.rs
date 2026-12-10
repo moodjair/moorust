@@ -58,6 +58,7 @@ enum Do {
     Static,
     SetDns,
     Wifi,
+    Logs,
     Select(String),
     AdminBox,
     AddUser,
@@ -224,6 +225,8 @@ impl Settings {
                 for (i, l) in self.lines.iter().enumerate() {
                     text(&mut out, 16 + i as i32 * 20, l.clone());
                 }
+                // When something misbehaves, the logs are the first place to look.
+                button(&mut out, LEFT, 32 + self.lines.len() as i32 * 20, 180, "Open system logs", Do::Logs, ui::BUTTON);
             }
             "Time" => {
                 text(&mut out, 16, self.lines.first().cloned().unwrap_or_default());
@@ -446,6 +449,11 @@ impl Settings {
             }
             Do::Wifi => {
                 if let Err(e) = ipc::open(&["network"]) {
+                    self.message = e;
+                }
+            }
+            Do::Logs => {
+                if let Err(e) = ipc::open(&["logs"]) {
                     self.message = e;
                 }
             }

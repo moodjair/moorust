@@ -39,7 +39,7 @@ const MIN_W: i32 = 360;
 const MIN_H: i32 = 200;
 const GRIP: i32 = 14;
 /// Menu entries: label and the arguments `desk` is started with.
-const MENU: [(&str, &[&str]); 17] = [
+const MENU: [(&str, &[&str]); 18] = [
     ("Web browser", &["browser"]),
     ("File explorer", &["files"]),
     ("Text editor", &["edit"]),
@@ -52,6 +52,7 @@ const MENU: [(&str, &[&str]); 17] = [
     ("Software", &["store"]),
     ("Task manager", &["tasks"]),
     ("Disks", &["disks"]),
+    ("System logs", &["logs"]),
     ("Settings", &["settings"]),
     ("System monitor", &["term", "top"]),
     ("Midnight Commander", &["term", "mc"]),

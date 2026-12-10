@@ -7,13 +7,16 @@ use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use wayland_protocols::xdg::shell::server::{xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base};
+use wayland_protocols::xdg::shell::server::{xdg_surface, xdg_toplevel, xdg_wm_base};
 use wayland_server::backend::{ClientData, ClientId, DisconnectReason};
 use wayland_server::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_region, wl_seat, wl_shm,
     wl_shm_pool, wl_surface,
 };
 use wayland_server::{Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, New, Resource};
+
+mod primary;
+mod proto;
 
 use crate::canvas::{glyph_w, Canvas, GLYPH_H};
 use crate::input::{self, Event};
@@ -92,6 +95,11 @@ struct Pending {
 pub struct SurfaceData {
     pending: Mutex<Pending>,
     image: Mutex<(i32, i32, Vec<u32>)>,
+    /// The picture has an alpha channel (premultiplied ARGB).
+    alpha: std::sync::atomic::AtomicBool,
+    /// The window geometry inside the buffer: what is the window, without its shadow.
+    geometry: Mutex<Option<(i32, i32, i32, i32)>>,
+    xdg: Mutex<Option<xdg_surface::XdgSurface>>,
 }
 
 struct Pool {
@@ -134,6 +142,7 @@ struct BufferData {
     width: i32,
     height: i32,
     stride: i32,
+    alpha: bool,
 }
 
 struct State {
@@ -179,6 +188,8 @@ struct State {
     selecting: Option<Option<(i32, i32)>>,
     /// Save this part of the next picture drawn.
     shot: Option<ui::Rect>,
+    /// Subsurfaces, popups, cursors and the clipboard of outside applications.
+    ext: proto::Extra,
 }
 
 struct Quiet;
@@ -198,7 +209,7 @@ impl State {
     }
 
     fn size_of(surface: &wl_surface::WlSurface) -> (i32, i32) {
-        surface.data::<SurfaceData>().and_then(|d| d.image.lock().ok().map(|i| (i.0, i.1))).unwrap_or((0, 0))
+        Self::visible_size(surface)
     }
 
     fn focus_on(&mut self, surface: Option<wl_surface::WlSurface>) {
@@ -219,6 +230,8 @@ impl State {
         }
         self.focus = surface;
         self.dirty = true;
+        self.offer_selection();
+        self.offer_primary();
     }
 
     fn raise(&mut self, i: usize) {
@@ -513,9 +526,9 @@ impl State {
         } else if self.menu || y >= self.screen.1 - PANEL_H {
             None
         } else {
-            self.window_at(x, y).filter(|(_, title)| !title).map(|(i, _)| self.windows[i].surface.clone())
+            self.hit(x, y).map(|h| h.0)
         };
-        let origin = |s: &wl_surface::WlSurface| self.windows.iter().find(|w| &w.surface == s).map(|w| (w.x, w.y));
+        let origin = |s: &wl_surface::WlSurface| self.surface_origin(s);
         let time = self.time();
         let entered = target != self.inside;
         let at = target.as_ref().and_then(origin).map(|(wx, wy)| ((x - wx) as f64, (y - wy) as f64));
@@ -529,6 +542,7 @@ impl State {
                 }
             }
             self.inside = target.clone();
+            self.pointer_left();
         }
         if let (Some(s), Some((sx, sy))) = (&target, at) {
             for p in self.pointers.iter().filter(|p| p.id().same_client_as(&s.id())) {
@@ -573,6 +587,9 @@ impl State {
                 self.held = false;
                 self.send_button(code, false);
             }
+            return;
+        }
+        if self.popup_click() {
             return;
         }
         if self.menu {
@@ -711,6 +728,9 @@ impl State {
                 self.mods &= 1;
             }
             return;
+        }
+        if down && bit == 0 {
+            self.refresh_selection();
         }
         if down {
             self.mods |= bit;
@@ -854,9 +874,7 @@ impl State {
             c.text(lx, y + 49, label, 0xffffff);
         }
         for win in self.windows.iter().filter(|w| !w.minimized) {
-            let Some(data) = win.surface.data::<SurfaceData>() else { continue };
-            let Ok(image) = data.image.lock() else { continue };
-            let (iw, ih, px) = (image.0, image.1, &image.2);
+            let (iw, ih) = Self::size_of(&win.surface);
             if iw == 0 {
                 continue;
             }
@@ -899,7 +917,7 @@ impl State {
                     c.fill(cx - 4, cy + 2, 9, 2, mark);
                 }
             }
-            c.blit(win.x, win.y, px, iw, ih);
+            self.draw_window(c, &win.surface, win.x, win.y);
             if !win.fixed && win.restore.is_none() {
                 for k in 0..3 {
                     c.fill(win.x + iw - 4 - k * 4, win.y + ih - 3, 2, 2, 0x7a7a7a);
@@ -907,6 +925,7 @@ impl State {
                 }
             }
         }
+        self.draw_popups(c);
         let top = h - PANEL_H;
         c.fill(0, top, w, PANEL_H, 0x2f2f2f);
         c.fill(0, top, w, 1, 0x454545);
@@ -1008,6 +1027,9 @@ impl State {
     }
 
     fn draw_pointer(&self, c: &mut Canvas) {
+        if self.draw_cursor(c) {
+            return;
+        }
         // The mouse pointer: an arrow with a dark edge.
         let (px, py) = self.pointer;
         for row in 0..17 {
@@ -1020,14 +1042,7 @@ impl State {
     }
 
     fn send_frames(&mut self) {
-        let time = self.time();
-        for w in &self.windows {
-            if let Some(Ok(mut p)) = w.surface.data::<SurfaceData>().map(|d| d.pending.lock()) {
-                for f in p.frames.drain(..) {
-                    f.done(time);
-                }
-            }
-        }
+        self.all_frames();
     }
 }
 
@@ -1124,17 +1139,18 @@ macro_rules! ignore {
         }
     )*};
 }
-ignore!(wl_region::WlRegion, wl_output::WlOutput, wl_keyboard::WlKeyboard, wl_pointer::WlPointer, xdg_positioner::XdgPositioner, xdg_popup::XdgPopup);
+ignore!(wl_region::WlRegion, wl_output::WlOutput, wl_keyboard::WlKeyboard);
 
 impl Dispatch<wl_callback::WlCallback, ()> for State {
     fn request(_: &mut Self, _: &Client, _: &wl_callback::WlCallback, _: wl_callback::Request, _: &(), _: &DisplayHandle, _: &mut DataInit<'_, Self>) {}
 }
 
 impl Dispatch<wl_compositor::WlCompositor, ()> for State {
-    fn request(_: &mut Self, _: &Client, _: &wl_compositor::WlCompositor, request: wl_compositor::Request, _: &(), _: &DisplayHandle, init: &mut DataInit<'_, Self>) {
+    fn request(_state: &mut Self, _: &Client, _: &wl_compositor::WlCompositor, request: wl_compositor::Request, _: &(), _: &DisplayHandle, init: &mut DataInit<'_, Self>) {
         match request {
             wl_compositor::Request::CreateSurface { id } => {
-                init.init(id, SurfaceData::default());
+                let s = init.init(id, SurfaceData::default());
+                _state.ext.surfaces.push(s);
             }
             wl_compositor::Request::CreateRegion { id } => {
                 init.init(id, ());
@@ -1155,6 +1171,8 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for State {
                 drop(pending);
                 if let Some(buffer) = attached {
                     let image = buffer.as_ref().and_then(copy_buffer).unwrap_or_default();
+                    let alpha = buffer.as_ref().and_then(|b| b.data::<BufferData>()).is_some_and(|b| b.alpha);
+                    data.alpha.store(alpha, std::sync::atomic::Ordering::Relaxed);
                     let first = Self::size_of(surface).0 == 0 && image.0 > 0;
                     if let Ok(mut i) = data.image.lock() {
                         *i = image;
@@ -1214,8 +1232,9 @@ impl Dispatch<wl_shm::WlShm, ()> for State {
 impl Dispatch<wl_shm_pool::WlShmPool, Arc<Pool>> for State {
     fn request(_: &mut Self, _: &Client, _: &wl_shm_pool::WlShmPool, request: wl_shm_pool::Request, pool: &Arc<Pool>, _: &DisplayHandle, init: &mut DataInit<'_, Self>) {
         match request {
-            wl_shm_pool::Request::CreateBuffer { id, offset, width, height, stride, .. } => {
-                init.init(id, BufferData { pool: pool.clone(), offset, width, height, stride });
+            wl_shm_pool::Request::CreateBuffer { id, offset, width, height, stride, format } => {
+                let alpha = matches!(format, wayland_server::WEnum::Value(wl_shm::Format::Argb8888));
+                init.init(id, BufferData { pool: pool.clone(), offset, width, height, stride, alpha });
             }
             wl_shm_pool::Request::Resize { size } => {
                 let Ok(mut m) = pool.map.lock() else { return };
@@ -1272,10 +1291,13 @@ impl Dispatch<xdg_wm_base::XdgWmBase, ()> for State {
     fn request(_: &mut Self, _: &Client, _: &xdg_wm_base::XdgWmBase, request: xdg_wm_base::Request, _: &(), _: &DisplayHandle, init: &mut DataInit<'_, Self>) {
         match request {
             xdg_wm_base::Request::GetXdgSurface { id, surface } => {
-                init.init(id, surface);
+                let xdg = init.init(id, surface.clone());
+                if let Some(Ok(mut x)) = surface.data::<SurfaceData>().map(|d| d.xdg.lock()) {
+                    *x = Some(xdg);
+                }
             }
             xdg_wm_base::Request::CreatePositioner { id } => {
-                init.init(id, ());
+                init.init(id, Mutex::new(proto::Positioner::default()));
             }
             _ => {}
         }
@@ -1294,8 +1316,11 @@ impl Dispatch<xdg_surface::XdgSurface, wl_surface::WlSurface> for State {
                 xdg.configure(state.serial());
                 state.windows.push(Window { toplevel, xdg: xdg.clone(), surface: surface.clone(), title: "Window".into(), x: 60 + step * 32, y: 60 + step * 28, minimized: false, restore: None, fixed: false });
             }
-            xdg_surface::Request::GetPopup { id, .. } => {
-                init.init(id, ()).popup_done();
+            xdg_surface::Request::GetPopup { id, parent, positioner } => {
+                state.get_popup(xdg, surface, id, parent, &positioner, init);
+            }
+            xdg_surface::Request::SetWindowGeometry { x, y, width, height } => {
+                state.window_geometry(surface, (x, y, width, height));
             }
             _ => {}
         }
@@ -1311,7 +1336,9 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
                     state.dirty = true;
                 }
             }
-            xdg_toplevel::Request::SetMaximized | xdg_toplevel::Request::UnsetMaximized => {
+            xdg_toplevel::Request::Move { .. } => state.client_move(toplevel, false),
+            xdg_toplevel::Request::Resize { .. } => state.client_move(toplevel, true),
+            xdg_toplevel::Request::SetMaximized | xdg_toplevel::Request::UnsetMaximized | xdg_toplevel::Request::SetFullscreen { .. } | xdg_toplevel::Request::UnsetFullscreen => {
                 if let Some(i) = state.windows.iter().position(|w| &w.toplevel == toplevel) {
                     state.toggle_maximized(i);
                 }
@@ -1370,7 +1397,8 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
     dh.create_global::<State, wl_shm::WlShm, _>(1, ());
     dh.create_global::<State, wl_output::WlOutput, _>(2, ());
     dh.create_global::<State, wl_seat::WlSeat, _>(5, ());
-    dh.create_global::<State, xdg_wm_base::XdgWmBase, _>(1, ());
+    dh.create_global::<State, xdg_wm_base::XdgWmBase, _>(3, ());
+    proto::globals(&dh);
 
     let mut screen = (output.width, output.height);
     let mut state = State {
@@ -1407,6 +1435,7 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
         last_input: Instant::now(),
         selecting: None,
         shot: None,
+        ext: proto::Extra::default(),
     };
     // Typed at the console, it is the console's root. At boot, ask who is there, unless
     // there is only an open root account.

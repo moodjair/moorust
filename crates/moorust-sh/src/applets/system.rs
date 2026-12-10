@@ -18,6 +18,7 @@ pub fn run(name: &str, args: &[String]) -> Option<Res> {
     let strs: Vec<&str> = args.iter().map(String::as_str).collect();
     Some(match name {
         "nano" | "edit" => Ok(crate::nano::run_nano_args(&strs)),
+        "vi" | "vim" => Ok(crate::vi::run_vi_args(&strs)),
         "mc" => Ok(crate::mc::run_mc_args(&strs)),
         "fbview" => crate::fbview::run(args),
         "top" | "htop" => Ok(crate::top::run_top_args(&strs)),

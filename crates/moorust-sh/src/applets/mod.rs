@@ -21,6 +21,7 @@ pub const APPLETS: &[&str] = &[
     "reboot", "rm", "rmdir", "rmmod", "sed", "seq", "sha256sum", "sleep", "sort", "stat",
     "sync", "tail", "tee", "test", "timezone", "top", "touch", "tr", "true", "umount", "uname", "uniq",
     "uptime", "wc", "which", "whoami", "xargs", "yes",
+    "vi", "vim",
 ];
 
 pub fn is_applet(name: &str) -> bool {

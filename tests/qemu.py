@@ -93,6 +93,13 @@ def basic():
         vm.send('\x18')
         out = vm.run('cat /tmp/z.sh')
         check('nano saves a file', 'echo "isi" # catatan' in out, out)
+        vm.keys('vi /tmp/v.conf\r', 3)
+        vm.keys('ihalo = vi', 1)
+        vm.keys('\x1b', 1)
+        vm.keys('yyp', 1)
+        vm.send(':wq\r')
+        out = vm.run('cat /tmp/v.conf')
+        check('vi saves a file', out.count('halo = vi') == 2, out)
 
         r = ssh_run(port, 'uname -s', key=key)
         check('SSH with an authorised key', r.stdout.strip() == 'Linux', r.stderr)

@@ -61,7 +61,8 @@ for applet in '[' basename cat chmod chown clear cp cut date df dirname dmesg \
     pwd readlink realpath reboot rm rmdir rmmod sed seq sha256sum sleep sort \
     cksum diff fbview gunzip gzip patch tar zcat timezone \
     stat sync tail tee test top touch tr true umount uname uniq uptime wc \
-    which whoami xargs yes; do
+    which whoami xargs yes \
+    vi vim; do
     ln -sf sh "$ROOTFS_DIR/bin/$applet"
 done
 

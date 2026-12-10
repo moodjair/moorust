@@ -2,6 +2,7 @@ mod bootlog;
 mod storage;
 mod tune;
 
+use std::ffi::CStr;
 use std::fs;
 use std::time::Instant;
 use std::os::unix::process::CommandExt;
@@ -121,6 +122,45 @@ fn print_banner() {
     println!();
 }
 
+/// How readily the kernel may kill a program when memory runs out: -1000 never, 0 as usual.
+/// A browser eating all memory must not take SSH or the service manager with it, so those
+/// are protected. Children inherit the value of whoever starts them, so every program init
+/// starts gets its value set explicitly (otherwise all would inherit init's -1000).
+const OOM_NORMAL: &CStr = c"0";
+/// Remote access and the service manager: what you need to fix a machine in trouble.
+const OOM_ESSENTIAL: &CStr = c"-900";
+/// Helpers the network and new hardware depend on; small, so rarely chosen anyway.
+const OOM_HELPER: &CStr = c"-500";
+
+fn set_oom_score(score: &CStr) {
+    // SAFETY: async-signal-safe calls with a constant path and a valid buffer.
+    unsafe {
+        let fd = libc::open(c"/proc/self/oom_score_adj".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+        if fd >= 0 {
+            libc::write(fd, score.as_ptr().cast(), score.to_bytes().len());
+            libc::close(fd);
+        }
+    }
+}
+
+/// Run the child with this OOM score (set between fork and exec).
+fn oom_score<'a>(cmd: &'a mut Command, score: &'static CStr) -> &'a mut Command {
+    // SAFETY: only open/write/close run between fork and exec.
+    unsafe {
+        cmd.pre_exec(move || {
+            set_oom_score(score);
+            Ok(())
+        })
+    }
+}
+
+/// A program started the ordinary way: normal OOM score.
+fn command(path: &str) -> Command {
+    let mut cmd = Command::new(path);
+    oom_score(&mut cmd, OOM_NORMAL);
+    cmd
+}
+
 /// Start the program that loads drivers for the hardware present and plugged in later,
 /// and wait until those present now are in (disks must exist before they are mounted).
 fn load_kernel_modules() -> Option<Child> {
@@ -141,7 +181,7 @@ fn load_kernel_modules() -> Option<Child> {
 }
 
 fn spawn_watcher() -> Option<Child> {
-    quiet(Command::new("/bin/modprobe").arg("--watch").env("PATH", "/bin"), "modprobe")
+    quiet(oom_score(&mut command("/bin/modprobe"), OOM_HELPER).arg("--watch").env("PATH", "/bin"), "modprobe")
         .spawn()
         .map_err(|e| eprintln!("[init] failed to start modprobe: {}", e))
         .ok()
@@ -151,14 +191,14 @@ fn spawn_watcher() -> Option<Child> {
 fn load_listed_modules() {
     let list = fs::read_to_string("/etc/modules").unwrap_or_default();
     for name in list.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
-        if let Err(e) = Command::new("/bin/modprobe").arg(name).status() {
+        if let Err(e) = command("/bin/modprobe").arg(name).status() {
             eprintln!("[init] modprobe {}: {}", name, e);
         }
     }
 }
 
 fn init_network() {
-    match Command::new("/bin/netctl").arg("init").status() {
+    match command("/bin/netctl").arg("init").status() {
         Ok(status) if status.success() => {}
         Ok(status) => eprintln!("[init] netctl exited with {}", status),
         Err(err) => eprintln!("[init] failed to run /bin/netctl: {}", err),
@@ -179,7 +219,11 @@ fn quiet<'a>(cmd: &'a mut Command, name: &str) -> &'a mut Command {
 
 fn spawn_service(path: &str) -> Option<Child> {
     let name = path.rsplit('/').next().unwrap_or("service");
-    match quiet(Command::new(path).env("PATH", "/bin"), name).spawn() {
+    let mut cmd = command(path);
+    if matches!(name, "sshd" | "svcd") {
+        oom_score(&mut cmd, OOM_ESSENTIAL);
+    }
+    match quiet(cmd.env("PATH", "/bin"), name).spawn() {
         Ok(child) => Some(child),
         Err(err) => {
             eprintln!("[init] failed to spawn {}: {}", path, err);
@@ -250,7 +294,8 @@ fn spawn_console_shell() -> Option<Child> {
     };
     // Only on a real screen: a serial console has none to draw on.
     let desktop = term == "linux" && desktop_wanted();
-    let mut cmd = Command::new(if desktop { "/bin/desk" } else { "/bin/login" });
+    // The desktop raises its own protection; what it starts is normal again.
+    let mut cmd = command(if desktop { "/bin/desk" } else { "/bin/login" });
     if desktop {
         cmd.arg("--boot");
     }
@@ -284,12 +329,22 @@ extern "C" fn request_shutdown(signal: libc::c_int) {
     SHUTDOWN.store(signal, Ordering::SeqCst);
 }
 
+/// True once no process other than init is left (init reaps them all).
+fn all_gone() -> bool {
+    reap_zombies();
+    matches!(waitpid(None::<Pid>, WaitOptions::NOHANG), Err(rustix::io::Errno::CHILD))
+}
+
 fn shutdown(signal: i32) -> ! {
     println!("[init] stopping processes...");
+    rustix::fs::sync();
     // SAFETY: from PID 1, -1 means every other process.
     unsafe { libc::kill(-1, libc::SIGTERM) };
-    for _ in 0..20 {
-        reap_zombies();
+    // Up to 5 seconds, so services (and svcd, which stops them) can finish writing.
+    for _ in 0..100 {
+        if all_gone() {
+            break;
+        }
         thread::sleep(Duration::from_millis(50));
     }
     // SAFETY: as above.
@@ -316,7 +371,7 @@ fn shutdown(signal: i32) -> ! {
 const ROUTER_CONF: &str = "/etc/router.conf";
 
 fn spawn_router() -> Option<Child> {
-    quiet(Command::new("/bin/netctl").args(["router", "daemon"]).env("PATH", "/bin"), "router")
+    quiet(oom_score(&mut command("/bin/netctl"), OOM_HELPER).args(["router", "daemon"]).env("PATH", "/bin"), "router")
         .spawn()
         .map_err(|e| eprintln!("[init] failed to start router: {}", e))
         .ok()
@@ -324,12 +379,12 @@ fn spawn_router() -> Option<Child> {
 
 fn supervise_forever(mut bootlog: bootlog::BootLog) -> ! {
     // Firewalls must be in place before anything starts listening.
-    match Command::new("/bin/netctl").args(["firewall", "apply"]).status() {
+    match command("/bin/netctl").args(["firewall", "apply"]).status() {
         Ok(s) if s.success() => {}
         _ => eprintln!("[init] WARNING: the firewall is not active"),
     }
     if fs::metadata(ROUTER_CONF).is_ok() {
-        match Command::new("/bin/netctl").args(["router", "firewall"]).status() {
+        match command("/bin/netctl").args(["router", "firewall"]).status() {
             Ok(s) if s.success() => {}
             _ => eprintln!("[init] WARNING: router firewall is not active"),
         }
@@ -373,7 +428,7 @@ fn supervise_forever(mut bootlog: bootlog::BootLog) -> ! {
 
         // `wifi` saves networks here; the daemon connects while the file exists.
         if wireless.is_none() && fs::metadata("/etc/wifi.conf").is_ok() {
-            wireless = quiet(Command::new("/bin/wifi").arg("daemon").env("PATH", "/bin"), "wifi")
+            wireless = quiet(oom_score(&mut command("/bin/wifi"), OOM_HELPER).arg("daemon").env("PATH", "/bin"), "wifi")
                 .spawn()
                 .map_err(|e| eprintln!("[init] failed to start wifi: {}", e))
                 .ok();
@@ -384,7 +439,7 @@ fn supervise_forever(mut bootlog: bootlog::BootLog) -> ! {
         // Keep or give up a freshly installed update (does nothing otherwise).
         if !confirming {
             confirming = true;
-            if let Err(e) = Command::new("/bin/moorust").arg("confirm").env("PATH", "/bin").spawn() {
+            if let Err(e) = command("/bin/moorust").arg("confirm").env("PATH", "/bin").spawn() {
                 eprintln!("[init] failed to run /bin/moorust: {}", e);
             }
         }
@@ -404,6 +459,8 @@ fn supervise_forever(mut bootlog: bootlog::BootLog) -> ! {
 }
 
 fn main() {
+    // The kernel never kills PID 1 for memory; say so explicitly all the same.
+    set_oom_score(c"-1000");
     mount_filesystems();
     let _ = sethostname(b"moorust");
     let _ = fs::create_dir_all("/root");
@@ -423,11 +480,20 @@ fn main() {
         let _ = sethostname(name.trim().as_bytes());
     }
     tune::apply();
+    // After the sysctl settings (swappiness) and before services start using memory.
+    let swap = moorust_health::swap::boot();
     init_network();
     print_banner();
     match disk {
-        Some(device) => println!("Storage: {} keeps /etc, /root, /data and /var/log.\n", device),
-        None => println!("Storage: RAM only, changes are lost at reboot.\n"),
+        Some(device) => println!("Storage: {} keeps /etc, /root, /data and /var/log.", device),
+        None => println!("Storage: RAM only, changes are lost at reboot."),
+    }
+    if let Ok(warning) = fs::read_to_string(storage::FS_WARNING) {
+        println!("WARNING: {}", warning.trim());
+    }
+    match swap {
+        Some(s) => println!("Swap   : {} (moorust swap)\n", s),
+        None => println!("Swap   : off (moorust swap)\n"),
     }
     supervise_forever(bootlog);
 }

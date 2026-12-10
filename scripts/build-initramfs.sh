@@ -77,6 +77,8 @@ for applet in service svcd ntp; do
 done
 
 cp "$ROOT_DIR/scripts/sysctl.conf" "$ROOTFS_DIR/etc/sysctl.conf"
+mkdir -p "$ROOTFS_DIR/etc/moorust"
+cp "$ROOT_DIR/scripts/swap.conf" "$ROOTFS_DIR/etc/moorust/swap.conf"
 cp "$ROOT_DIR/scripts/motd" "$ROOTFS_DIR/etc/motd"
 cp "$ROOT_DIR/scripts/profile" "$ROOTFS_DIR/etc/profile"
 

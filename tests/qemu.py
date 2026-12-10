@@ -381,12 +381,49 @@ def server():
             return
         out = vm.run('cat /proc/mounts')
         check('/data and /var/log are on the disk', ' /data ext4' in out and ' /var/log ext4' in out, out)
+        # Swap: compressed in RAM by default, a swap file on the disk on request.
+        out = vm.run('cat /proc/swaps')
+        check('zram swap is active at boot', '/dev/zram0' in out, out + vm.log)
+        out = vm.run('moorust swap')
+        check('moorust swap shows zram and its compression',
+              '/dev/zram0' in out and 'zram:' in out and 'settings: zram 50%' in out, out)
+        out = vm.run('free')
+        check('free shows the swap', re.search(r'Swap:\s+[1-9]', out) is not None, out)
+        out = vm.run('cat /proc/sys/vm/swappiness')
+        check('swappiness suits zram', out == '100', out)
+        out = vm.run('moorust swap file 32M', 60)
+        check('moorust swap file creates and uses a swap file', '/data/swapfile' in out, out)
+        out = vm.run('cat /proc/swaps; ls -l /data/swapfile; cat /etc/moorust/swap.conf')
+        check('the swap file is in use, root-only, below zram, and saved',
+              re.search(r'/data/swapfile\s+file\s+\d+\s+\d+\s+10\b', out) is not None
+              and '-rw-------' in out and 'file /data/swapfile 32M' in out, out)
+        out = vm.run('moorust swap file 100G')
+        check('a swap file that would fill the disk is refused', 'not enough room' in out, out)
+        # The persistent disk's health, as found at boot and on demand.
+        out = vm.run('cat /var/log/boot-fs.log; ls /run/moorust')
+        check('boot records the filesystem state', 'no errors recorded' in out and 'fs-warning' not in out, out)
+        out = vm.run('moorust fsck /dev/vda; echo status=$?')
+        check('moorust fsck reads the superblock',
+              'MOOPERSIST' in out and 'no errors recorded' in out and 'journal is in use' in out
+              and 'status=0' in out, out)
+        out = vm.run('moorust fsck')
+        check('moorust fsck finds the persistent disk by itself', '/dev/vda' in out and 'MOOPERSIST' in out, out)
+        # Out of memory: the kernel spares init, SSH and svcd, not ordinary programs.
+        out = vm.run('cat /proc/1/oom_score_adj /proc/self/oom_score_adj')
+        check('init is protected, the console shell is not', out.split() == ['-1000', '0'], out)
+        procs = vm.run('ps')
+        pids = {name: line.split()[0] for line in procs.splitlines() for name in ('sshd', 'svcd')
+                if name in line and line.split()[0].isdigit()}
+        out = vm.run('cat /proc/%s/oom_score_adj /proc/%s/oom_score_adj' % (pids.get('sshd', 0), pids.get('svcd', 0)))
+        check('sshd and svcd are protected', out.split() == ['-900', '-900'], procs + out)
         vm.run('echo isi-data > /data/file')
         vm.run("printf 'echo mulai $GREETING\\nwhile true; do sleep 1; done\\n' > /data/app.sh")
         out = vm.run('service add app --env GREETING=halo -- sh /data/app.sh', 30)
         check('service add starts it', 'running' in out, out)
         out = vm.run('service logs app')
         check('output is logged, environment is passed', 'mulai halo' in out, out)
+        out = vm.run('cat /proc/$(service list | grep app | grep -o "pid [0-9]*" | cut -d" " -f2)/oom_score_adj')
+        check('services do not inherit svcd\'s OOM protection', out == '0', out)
         before = vm.run('service list | grep app')
         vm.run('kill -9 $(service list | grep app | grep -o "pid [0-9]*" | cut -d" " -f2); sleep 3')
         after = vm.run('service list | grep app')
@@ -442,6 +479,35 @@ def server():
         vm.run('service disable app', 30)
         out = vm.run('service remove once; service list')
         check('disable and remove', 'disabled' in out and 'once' not in out.split('NAME')[-1], out)
+        out = vm.run('cat /proc/swaps')
+        check('the swap file is used again after a reboot', '/data/swapfile' in out and '/dev/zram0' in out, out)
+        out = vm.run('moorust swap file off; cat /proc/swaps; ls /data', 60)
+        check('moorust swap file off removes it', 'swapfile' not in out.split('swap file is off')[-1], out)
+        # A full disk: a warning at 90 %, the biggest logs trimmed at 97 %, then all clear.
+        vm.run('yes ein-langer-protokolleintrag | head -c 3000000 > /var/log/big.log', 60)
+
+        def fill_to(percent, name):
+            line = [l for l in vm.run('df').splitlines() if l.endswith(' /persist')]
+            if not line:
+                return
+            used, avail = int(line[0].split()[3]), int(line[0].split()[4])
+            extra = max(0, int((used + avail) * percent / 100) - used)
+            vm.run('head -c %d /dev/zero > /data/%s' % (extra * 1024, name), 120)
+
+        fill_to(92, 'fill1')
+        out = vm.run('svc disk; cat /var/log/disk.log; cat /run/moorust/disk-warning')
+        check('a disk at 90 % is reported once, with a notice for the desktop',
+              'FULL' in out and 'almost full' in out and '\n90\n' in '\n' + out.split('disk.log')[-1] + '\n', out)
+        out = vm.run('svc disk; grep -c "almost full" /var/log/disk.log')
+        check('the same state is not logged again', out.split()[-1] == '1', out)
+        fill_to(99, 'fill2')
+        out = vm.run('svc disk; cat /var/log/disk.log; echo size=$(wc -c < /var/log/big.log)')
+        size = re.search(r'size=(\d+)', out)
+        check('at 97 % the biggest log is cut to its last 256 KB',
+              'trimmed' in out and size is not None and int(size.group(1)) <= 270000, out)
+        vm.run('rm /data/fill1 /data/fill2')
+        out = vm.run('svc disk; tail -n 1 /var/log/disk.log; ls /run/moorust')
+        check('freed space clears the warning', 'back to normal' in out and 'disk-warning' not in out, out)
         vm.poweroff()
     finally:
         vm.kill()

@@ -10,12 +10,14 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::disk;
 use crate::metrics;
 use crate::ntp;
 use crate::schedule;
 use crate::service::{self, Restart, Service, LOG_DIR, RUN_DIR};
 
-const LOG_LIMIT: u64 = 1 << 20;
+/// Service logs are kept to this size, with one older copy (NAME.log.1).
+pub const LOG_LIMIT: u64 = 1 << 20;
 const STOP_GRACE: Duration = Duration::from_secs(5);
 const MAX_DELAY: Duration = Duration::from_secs(30);
 
@@ -145,6 +147,19 @@ impl Entry {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0);
+        // svcd itself is protected from the OOM killer (init starts it so); the services
+        // it runs are ordinary programs again, or they would inherit that protection.
+        // SAFETY: only async-signal-safe calls (open, write, close) between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                let fd = libc::open(c"/proc/self/oom_score_adj".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+                if fd >= 0 {
+                    libc::write(fd, b"0".as_ptr().cast(), 1);
+                    libc::close(fd);
+                }
+                Ok(())
+            });
+        }
         if uid != 0 {
             // SAFETY: only async-signal-safe calls between fork and exec.
             unsafe {
@@ -332,6 +347,7 @@ pub fn run() -> Result<(), String> {
     }
     thread::spawn(ntp::keep_synchronised);
     thread::spawn(metrics::serve);
+    thread::spawn(disk::watch);
 
     let mut entries: HashMap<String, Entry> = HashMap::new();
     let (mut offset, mut offset_read) = (schedule::zone_offset(), Instant::now());

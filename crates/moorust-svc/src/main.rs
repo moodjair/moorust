@@ -1,5 +1,6 @@
 //! Multi-call binary: `service` (control), `svcd` (supervisor) and `ntp` (time sync).
 
+mod disk;
 mod metrics;
 mod ntp;
 mod schedule;
@@ -27,6 +28,8 @@ fn main() {
     let result = match tool.as_str() {
         "svcd" => supervisor::run(),
         "ntp" => ntp::command(&args),
+        // Check disk space now (svcd also does it every minute).
+        "disk" => disk::command(),
         "metrics" => {
             print!("{}", metrics::render_prometheus());
             Ok(())

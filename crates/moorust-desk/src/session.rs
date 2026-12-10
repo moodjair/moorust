@@ -61,6 +61,18 @@ impl Session {
             .env("LOGNAME", &u.name)
             .env("PATH", "/bin:/data/bin:/data/dev/bin:/usr/bin")
             .current_dir(&u.home);
+        // The desktop protects itself from the OOM killer; its applications are ordinary.
+        // SAFETY: only async-signal-safe calls (open, write, close) between fork and exec.
+        unsafe {
+            c.pre_exec(|| {
+                let fd = libc::open(c"/proc/self/oom_score_adj".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+                if fd >= 0 {
+                    libc::write(fd, b"0".as_ptr().cast(), 1);
+                    libc::close(fd);
+                }
+                Ok(())
+            });
+        }
         if args.first() == Some(&"browser") {
             c.env("DESK_UID", u.uid.to_string()).env("DESK_GID", u.gid.to_string());
         } else if u.uid != 0 {

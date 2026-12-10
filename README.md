@@ -67,6 +67,14 @@ systems, firewall, encryption) when first used. Module files stay compressed in 
 module that nothing asks for can be named in `/etc/modules`. In a 1 GiB VM an idle system
 uses about 160 MiB with the `lts` kernel.
 
+**Low memory.** Swap is compressed RAM (zram, zstd or lz4) by default: half the memory, at
+most 8 GB, so a program that grows too big slows the machine down instead of getting
+something killed. `moorust swap` shows it (with the compression ratio); `moorust swap zram
+25%|2G|off` changes it and `moorust swap file 2G` / `moorust swap file off` adds or removes a
+swap file on the persistent disk (`/data/swapfile`, used after zram). Settings live in
+`/etc/moorust/swap.conf`. If memory still runs out, the kernel spares init, `sshd`, `svcd`
+and the desktop, so the machine stays reachable over SSH.
+
 ## WiFi
 
 Run `wifi` for a full-screen list of networks: choose one, type the password, done. The
@@ -225,6 +233,17 @@ sudo mkfs.ext4 -L MOOPERSIST /dev/sdXN       # a real partition: this ERASES it
 ```
 
 Boot options: `moorust.wait=N` waits N seconds for a slow USB disk, `moorust.nopersist` ignores the disk (useful if a bad setting locks you out). Always use `poweroff` or `reboot`.
+
+**Power cuts and damage.** Before mounting, init reads the disk's ext4 superblock: an unclean
+shutdown is only noted (the kernel replays the journal), but errors the kernel has recorded
+put a warning on the console and on the desktop at login. What was found is in
+`/var/log/boot-fs.log`; `moorust fsck [DEVICE]` shows the same on demand (read-only; a full
+repair needs `e2fsck -f` from another system). At shutdown swap files are switched off and
+disks are unmounted, or made read-only if something still holds them.
+
+**Full disks.** svcd looks at `/persist` (with `/data`, `/var/log`) and `/` every minute: at
+90 % it writes `/var/log/disk.log` and the desktop shows a notice; at 97 % the biggest logs are
+cut to their last 256 KB. Logs are kept to about 1 MB with one `.1` copy. `svc disk` checks now.
 
 ---
 

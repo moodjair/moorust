@@ -18,6 +18,7 @@ const USAGE: &str = "usage:
   service list | timers | status NAME
   service start | stop | restart | enable | disable | remove NAME
   service logs [-f] [-n LINES] NAME
+  svc disk       disk space now (svcd looks every minute: /var/log/disk.log)
 
 A service with --every, --at or --cron is a timer: it runs at those times (local time,
 see `timezone`) instead of all the time; `service start` runs it once now, and a run

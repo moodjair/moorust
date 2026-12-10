@@ -1603,10 +1603,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "moorust-health"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "moorust-init"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "moorust-health",
  "rustix 0.38.44",
 ]
 
@@ -1632,6 +1640,7 @@ dependencies = [
  "flate2",
  "libc",
  "moorust-fetch",
+ "moorust-health",
  "rsa",
  "sha1 0.10.7",
  "sha2 0.10.9",

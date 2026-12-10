@@ -26,6 +26,7 @@ mod tasks;
 mod screenshot;
 mod term;
 mod viewer;
+mod warnings;
 
 use moorust_desk::{app, canvas, clip, dialog, ipc, keys, ui};
 
@@ -66,6 +67,9 @@ fn run() -> Result<(), String> {
                 let _ = Command::new("/bin/modprobe").arg(module).stderr(std::process::Stdio::null()).status();
             }
             std::thread::sleep(std::time::Duration::from_millis(500));
+            // Keep the desktop alive when an application eats all memory: the kernel then
+            // kills the application rather than the screen (applications start at 0 again).
+            let _ = std::fs::write("/proc/self/oom_score_adj", "-800");
             // `--boot` is how init starts the desktop: with the login screen.
             let boot = args.first().is_some_and(|a| a == "--boot");
             let console = Console::graphics();

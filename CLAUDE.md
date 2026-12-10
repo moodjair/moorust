@@ -28,10 +28,12 @@ v0.8.0 Complete (MooRust CLI): server features (`service`, `box`, logs, SNTP, co
   - `moorust-sshd` (`/bin/sshd` + symlinks `/bin/ssh`, `/bin/ssh-keygen`, `passwd`, `login`)
   - `moorust-svc` (`/bin/svc` + symlinks `service`, `svcd`, `ntp`)
   - `moorust-box` (`/bin/box`, containers)
-  - `moorust-os` (`/bin/moorust`: `install`, `update`, `status`, `rollback`, `confirm`)
+  - `moorust-os` (`/bin/moorust`: `install`, `update`, `status`, `rollback`, `confirm`, `swap`, `fsck`)
+  - `moorust-health` (library: zram/swap-file setup and the ext4 superblock check, shared by init and `moorust`)
   - `moorust-wifi` (`/bin/wifi`: TUI, nl80211, WPA2 and EAP-TTLS; test with `python3 tests/qemu.py wifi`, which needs the lts image)
 - Drivers: add new ones to `WANTED` in `scripts/fetch-kernel.sh`. They load on demand (`crates/moorust-sh/src/applets/modules.rs`); do not go back to loading everything. After touching it run the whole `tests/run.sh` (disks, USB, NICs and install depend on it).
 - WiFi: never add a way to skip server certificate verification, never reinstall keys on retransmitted handshake messages, and never retry a rejected password in a loop (accounts get locked).
+- Robustness: init gives every child an explicit `oom_score_adj` (init -1000, sshd/svcd -900, desk -800, ordinary programs 0; sshd, svcd and desk reset what they start to 0). Keep that when adding spawn sites, or children inherit the protection.
 - All 8 binaries are static-pie musl executables packed into `build/initramfs.cpio.gz`.
 - The update path must never brick a remote server: keep `init=/init panic=10`, the trial boot and `moorust confirm`, and run `python3 tests/qemu.py install` after touching them.
 - `scripts/fetch-kernel.sh` verifies the Alpine signature (`scripts/verify-apk.py`, key in `scripts/keys/`). Never skip that check.

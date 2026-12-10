@@ -2434,6 +2434,7 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
     let mut media_looked = Instant::now();
     let mut asked = Instant::now();
     let mut scanned = Instant::now();
+    let mut warnings = crate::warnings::Warnings::default();
     state.clock = clock();
     state.read_night_light();
     (state.link, state.signal) = panel::link();
@@ -2522,6 +2523,9 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
                 state.wifi.look();
             }
             state.battery = panel::battery();
+            for note in warnings.news(state.session.is_some() && !state.screen_locked) {
+                state.notify(note);
+            }
             let home = state.session.as_ref().map(|s| s.user.home.clone());
             let value = |key| setting(home.as_deref(), key).unwrap_or_default();
             crate::keys::set_layout(&value("keyboard="));

@@ -40,6 +40,7 @@ pub const APPLETS: &[&str] = &[
     "expr", "bc",
     "mktemp", "timeout", "nohup", "pgrep", "pkill", "watch",
     "cmp", "comm", "file",
+    "vi", "vim",
 ];
 
 pub fn is_applet(name: &str) -> bool {

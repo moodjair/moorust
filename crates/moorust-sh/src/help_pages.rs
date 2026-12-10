@@ -242,7 +242,7 @@ Show the language settings. MooRust always uses UTF-8 (LANG=C.UTF-8)."),
     ("nano edit", "nano [FILE]   (also: edit)
 Simple full-screen editor. ^O save, ^X leave, ^W search, ^K cut line, ^U paste,
 ^G or F1 help, Alt+X hide the help bar."),
-    ("vi", "vi [FILE]
+    ("vi vim", "vi [FILE]
 Modal editor. i insert, Esc back to command mode, :w save, :q quit, :wq both, :q! quit
 without saving, dd delete line, yy/p copy/paste line, /text search, u undo."),
     ("less more", "less FILE   |   COMMAND | less

@@ -77,6 +77,36 @@ def nano():
         check('binary file is refused and untouched', r.returncode != 0 and f.read() == b'\0\1\2')
 
 
+def vi():
+    print('vi')
+    d = folder('vi')
+    a = start(['vi', 'new.conf'], d, 60, 16)
+    check('vi opens a new file', '"new.conf" [New]' in a.screen(), a.screen())
+    a.key('i', 'server = 1', wait=0.2)
+    check('insert mode is shown', '-- INSERT --' in a.screen(), a.screen())
+    # Esc and the next key in one write (a fast typist over SSH) must still work.
+    a.key('\x1bo', 'timeout = 30\x1b', ':wq\r')
+    check('vi writes with :wq and exits', a.exited(), a.screen())
+    check('the file has the typed text', read(d + '/new.conf') == 'server = 1\ntimeout = 30\n',
+          repr(read(d + '/new.conf')))
+    a.kill()
+
+    write(d + '/old.conf', 'a=1\nb=2\nc=3')
+    os.chmod(d + '/old.conf', 0o640)
+    a = start(['vi', 'old.conf'], d, 60, 16)
+    check('noeol files are flagged', '[noeol]' in a.screen(), a.screen())
+    a.key('dd', ':q\r')
+    check('vi refuses to quit with changes', 'E37: No write since last change' in a.screen()
+          and not a.exited(1), a.screen())
+    a.key('u', ':%s/=/: /g\r', '/c\r', 'x', ':w\r')
+    check('vi substitutes, searches and saves',
+          read(d + '/old.conf') == 'a: 1\nb: 2\n: 3', repr(read(d + '/old.conf')))
+    check('permissions are kept', os.stat(d + '/old.conf').st_mode & 0o777 == 0o640)
+    a.key(':q\r')
+    check('vi quits after saving', a.exited(), a.screen())
+    a.kill()
+
+
 def mc():
     print('mc')
     d = folder('mc')
@@ -198,6 +228,7 @@ if __name__ == '__main__':
         shell()
         nano()
         nano_view()
+        vi()
         mc()
         subshell()
         top()

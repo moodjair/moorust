@@ -67,7 +67,8 @@ for applet in '[' basename cat chmod chown clear cp cut date df dirname dmesg \
     lsblk blkid lsusb lspci hwclock who w last logger man \
     which whoami xargs yes \
     zip unzip xz unxz xzcat bzip2 bunzip2 bzcat zstd unzstd zstdcat \
-    awk expr bc mktemp timeout nohup pgrep pkill watch cmp comm file; do
+    awk expr bc mktemp timeout nohup pgrep pkill watch cmp comm file \
+    vi vim; do
     ln -sf sh "$ROOTFS_DIR/bin/$applet"
 done
 

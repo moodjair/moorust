@@ -16,6 +16,7 @@ mod term;
 mod top;
 mod ui;
 mod unicode;
+mod vi;
 mod viewer;
 
 use std::env;

@@ -162,6 +162,13 @@ def basic():
         vm.send('\x18')
         out = vm.run('cat /tmp/z.sh')
         check('nano saves a file', 'echo "isi" # catatan' in out, out)
+        vm.keys('vi /tmp/v.conf\r', 3)
+        vm.keys('ihalo = vi', 1)
+        vm.keys('\x1b', 1)
+        vm.keys('yyp', 1)
+        vm.send(':wq\r')
+        out = vm.run('cat /tmp/v.conf')
+        check('vi saves a file', out.count('halo = vi') == 2, out)
 
         out = vm.run('mkdir -p /tmp/ar/d/s && echo satu > /tmp/ar/d/a.txt && seq 1 500 > /tmp/ar/d/s/n && '
                      'cd /tmp/ar && zip -rq t.zip d && mkdir u && unzip -q t.zip -d u && '

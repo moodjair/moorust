@@ -5,4 +5,6 @@ alias l='ls'
 alias ..='cd ..'
 alias ...='cd ../..'
 
-export PATH=/bin:/data/bin
+export PATH=/bin:/data/bin:/data/dev/bin:/usr/bin
+# Tools from `moorust dev` (Claude Code looks for bash).
+test -x /usr/bin/bash && export SHELL=/usr/bin/bash

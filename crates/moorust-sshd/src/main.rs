@@ -388,7 +388,7 @@ impl russh::server::Handler for SshHandler {
         let mut command = tokio::process::Command::new("/bin/sh");
         command
             .args(["-c", &cmd_str])
-            .env("PATH", "/bin:/data/bin")
+            .env("PATH", "/bin:/data/bin:/data/dev/bin:/usr/bin")
             .env("HOME", &account.home)
             .env("USER", &account.name)
             .env("LOGNAME", &account.name)

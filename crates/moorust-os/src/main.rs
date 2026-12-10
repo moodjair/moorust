@@ -1,6 +1,8 @@
 //! `moorust`: install the system to a disk, and update it with a way back.
 
+mod apk;
 mod backup;
+mod dev;
 mod disk;
 mod gpt;
 mod curl;
@@ -16,6 +18,7 @@ const USAGE: &str = "usage:
   moorust update BUNDLE|URL|- [--reboot] install a signed new version in the unused slot
   moorust usb-data [DISK] [--yes]        live USB: use the free space for persistent data
   moorust pkg list|install|remove|info  extra programs (rg, fd, bat, ...)
+  moorust dev install|claude|agy|status  Python, git, Node.js, Claude Code, Antigravity CLI
   moorust backup FILE.tar.gz             save accounts, settings and personal files
   moorust restore FILE.tar.gz            put them back
   moorust status
@@ -42,6 +45,7 @@ fn main() {
         Some("restore") => backup::restore(rest),
         Some("update") => slots::update(rest),
         Some("pkg") => pkg::run(rest),
+        Some("dev") => dev::run(rest),
         Some("curl") => curl::run(rest),
         Some("status") => slots::status(),
         Some("usb-data") => usb::run(rest),

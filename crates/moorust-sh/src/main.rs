@@ -38,6 +38,8 @@ pub fn print_help() {
     println!();
     println!("Network:  ifconfig ip route netstat ss arp ping traceroute nslookup wget");
     println!("          telnet nc ssh ssh-keygen  (see `netctl help`)");
+    println!("Develop:  moorust dev install (python3 pip git node npm bash)");
+    println!("          moorust dev claude (Claude Code)  moorust dev agy (Antigravity CLI)");
 }
 
 fn interactive(sh: &mut Shell) -> i32 {

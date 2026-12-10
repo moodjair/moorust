@@ -121,6 +121,27 @@ ln -sf su "$ROOTFS_DIR/bin/sudo"
 ln -sf su "$ROOTFS_DIR/bin/mypasswd"
 cp "$BIN_DIR/sound" "$ROOTFS_DIR/bin/sound"
 
+# Alpine's musl loader (for musl programs such as Claude Code and the packages of
+# `moorust dev`) and the CA certificates, both checked against Alpine's signing key.
+ALPINE_DIR="$BUILD_DIR/alpine"
+ALPINE_MIRROR="${ALPINE_MIRROR:-https://dl-cdn.alpinelinux.org/alpine/latest-stable/main/x86_64}"
+mkdir -p "$ALPINE_DIR"
+if [ ! -f "$ALPINE_DIR/musl.apk" ] || [ ! -f "$ALPINE_DIR/ca.apk" ]; then
+    curl -fsSL "$ALPINE_MIRROR/APKINDEX.tar.gz" -o "$ALPINE_DIR/APKINDEX.tar.gz"
+    for pair in musl:musl ca:ca-certificates-bundle; do
+        file="${pair%%:*}"; pkg="${pair#*:}"
+        ver="$(python3 "$ROOT_DIR/scripts/verify-apk.py" index "$ALPINE_DIR/APKINDEX.tar.gz" "$pkg")"
+        curl -fsSL "$ALPINE_MIRROR/$pkg-$ver.apk" -o "$ALPINE_DIR/$file.apk.part"
+        python3 "$ROOT_DIR/scripts/verify-apk.py" package "$ALPINE_DIR/APKINDEX.tar.gz" "$pkg" "$ALPINE_DIR/$file.apk.part"
+        mv "$ALPINE_DIR/$file.apk.part" "$ALPINE_DIR/$file.apk"
+    done
+fi
+mkdir -p "$ROOTFS_DIR/lib" "$ROOTFS_DIR/etc/ssl/certs"
+tar -xizf "$ALPINE_DIR/musl.apk" -C "$ROOTFS_DIR" lib/ld-musl-x86_64.so.1 2>/dev/null
+ln -sf ld-musl-x86_64.so.1 "$ROOTFS_DIR/lib/libc.musl-x86_64.so.1"
+tar -xizf "$ALPINE_DIR/ca.apk" -C "$ROOTFS_DIR" etc/ssl/certs/ca-certificates.crt 2>/dev/null
+ln -sf certs/ca-certificates.crt "$ROOTFS_DIR/etc/ssl/cert.pem"
+
 # With a signing key on this machine (scripts/make-bundle.sh makes it), the image only
 # accepts updates signed with it.
 UPDATE_KEY="${UPDATE_KEY:-$HOME/.config/moorust/update.key}"

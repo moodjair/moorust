@@ -41,7 +41,17 @@ impl Canvas<'_> {
             return;
         }
         let weight = if bold { FontWeight::Bold } else { FontWeight::Regular };
-        let Some(r) = get_raster(c, weight, RasterHeight::Size16).or_else(|| get_raster('?', weight, RasterHeight::Size16)) else {
+        // Marks that command line programs use, not in the font: the nearest plain character.
+        let near = match c {
+            '❯' | '›' | '▶' | '►' | '▸' | '➜' | '→' => '>',
+            '❮' | '‹' | '◀' | '◂' | '←' => '<',
+            '•' | '●' | '◉' | '⏺' | '∙' => '*',
+            '✓' | '✔' => 'v',
+            '✗' | '✘' | '✕' => 'x',
+            '…' => '~',
+            c => c,
+        };
+        let Some(r) = get_raster(c, weight, RasterHeight::Size16).or_else(|| get_raster(near, weight, RasterHeight::Size16)).or_else(|| get_raster('?', weight, RasterHeight::Size16)) else {
             return;
         };
         for (dy, line) in r.raster().iter().enumerate() {
@@ -159,8 +169,8 @@ pub fn mix(back: u32, front: u32, a: u32) -> u32 {
 /// Which sides of the cell a box drawing character reaches: up 1, down 2, left 4, right 8.
 fn box_sides(c: char) -> Option<u8> {
     Some(match c {
-        '─' | '━' | '═' => 12,
-        '│' | '┃' | '║' => 3,
+        '─' | '━' | '═' | '╌' | '╍' | '┄' | '┅' | '┈' | '┉' | '╴' | '╶' => 12,
+        '│' | '┃' | '║' | '╎' | '╏' | '┆' | '┇' | '┊' | '┋' => 3,
         '┌' | '╔' | '╒' | '╓' | '╭' => 10,
         '┐' | '╗' | '╕' | '╖' | '╮' => 6,
         '└' | '╚' | '╘' | '╙' | '╰' => 9,

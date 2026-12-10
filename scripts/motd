@@ -7,3 +7,4 @@ Perintah yang sering dipakai (ketik `help` untuk daftar lengkap):
   Server     service list     box list     firewall status
   Keamanan   passwd (kunci console & SSH)                 firewall on
   Disk       moorust usb-data (data permanen di USB)      moorust install /dev/sdX
+  Dev        moorust dev install (python, git, node)      moorust dev claude / agy

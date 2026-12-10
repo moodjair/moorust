@@ -59,7 +59,7 @@ impl Session {
             .env("HOME", &u.home)
             .env("USER", &u.name)
             .env("LOGNAME", &u.name)
-            .env("PATH", "/bin:/data/bin")
+            .env("PATH", "/bin:/data/bin:/data/dev/bin:/usr/bin")
             .current_dir(&u.home);
         if args.first() == Some(&"browser") {
             c.env("DESK_UID", u.uid.to_string()).env("DESK_GID", u.gid.to_string());

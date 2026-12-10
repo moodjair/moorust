@@ -333,6 +333,16 @@ Satu binary statis per program, diunduh dari rilis resminya dan **dicek SHA-256*
 Tambahan sendiri di `/etc/pkg.list`: `NAME VERSION SHA256 FILE-DI-ARSIP URL deskripsi`.
 Built-in baru: `tar`, `gzip`, `gunzip`, `zcat`, `diff -u`, `patch`, `cksum`, `curl` (HTTPS).
 
+## Alat pengembang: `moorust dev`
+
+Python, git, Node.js, Claude Code, dan Antigravity CLI, disimpan di `/data/dev` (permanen bila ada disk data):
+
+- `moorust dev install [PAKET...]`: Python 3 + pip, git, bash, Node.js + npm (± 140 MB) dari Alpine Linux latest-stable. Index Alpine diperiksa dengan kunci tanda tangan Alpine (`scripts/keys`), lalu setiap paket dicocokkan dengan index (SHA-1 kontrol, SHA-256 isi). Paket lain dari Alpine bisa ditambahkan sebagai argumen.
+- `moorust dev claude` / `moorust dev agy`: unduh biner resmi Claude Code (musl, SHA-256 dari manifest) dan Antigravity CLI (musl statis, SHA-512 dari manifest) ke `/data/dev/bin`. Login: jalankan `claude` atau `agy`, buka tautan yang ditampilkan di perangkat lain. Claude Code butuh prosesor dengan AVX2.
+- `moorust dev status`, `moorust dev remove`.
+
+Cara kerjanya: `/data/dev/usr` ditampilkan di `/usr` lewat overlay hanya-baca (dipasang oleh init saat boot), jadi path bawaan paket (`/usr/bin/python3`, `/usr/libexec/git-core`) benar, sementara sistem inti tetap Rust. Loader musl Alpine (`/lib/ld-musl-x86_64.so.1`) dan sertifikat CA (`/etc/ssl/certs/ca-certificates.crt`) ada di image dasar. PATH di `/etc/profile`: `/bin:/data/bin:/data/dev/bin:/usr/bin` (perintah MooRust menang); `SHELL=/usr/bin/bash` bila bash terpasang. `pip install` sistem tidak bisa (`/usr` hanya-baca): pakai `python3 -m venv` atau `pip install --user`.
+
 ## Jam dan zona waktu
 Jam disetel otomatis oleh SNTP (`ntp status`, `ntp sync`). Manual: `date -s '2026-12-09 14:30'`. Zona waktu: `timezone list`, `timezone Asia/Jakarta` (disimpan di `/etc/TZ`; nama tak dikenal boleh berupa aturan POSIX seperti `WIB-7`).
 

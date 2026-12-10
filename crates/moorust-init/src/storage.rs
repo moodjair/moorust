@@ -104,11 +104,19 @@ pub fn mount_persistent() -> Option<String> {
             eprintln!("[init] {}: {}", target, e);
         }
     }
+    // `moorust dev` tools: their /usr, shown read-only under the system's own.
+    if fs::metadata("/data/dev/usr").is_ok_and(|m| m.is_dir()) {
+        if let Err(e) = mount("overlay", "/usr", "overlay", MountFlags::RDONLY | MountFlags::NODEV, "lowerdir=/usr:/data/dev/usr") {
+            eprintln!("[init] /usr: {}", e);
+        }
+    }
     Some(device)
 }
 
 /// Detach everything so the disk is clean at power off. Callers have stopped all processes.
 pub fn unmount_persistent() {
+    // The `moorust dev` overlay holds files on the disk.
+    let _ = unmount("/usr", UnmountFlags::DETACH);
     for (_, target) in BOUND {
         let _ = unmount(target, UnmountFlags::empty());
     }

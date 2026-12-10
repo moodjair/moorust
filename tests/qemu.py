@@ -94,6 +94,14 @@ def basic():
         out = vm.run('cat /tmp/z.sh')
         check('nano saves a file', 'echo "isi" # catatan' in out, out)
 
+        out = vm.run('mkdir -p /tmp/ar/d/s && echo satu > /tmp/ar/d/a.txt && seq 1 500 > /tmp/ar/d/s/n && '
+                     'cd /tmp/ar && zip -rq t.zip d && mkdir u && unzip -q t.zip -d u && '
+                     'diff -r d u/d && unzip -l t.zip; echo rc=$?; cd /')
+        check('zip and unzip round trip', 'rc=0' in out and '4 files' in out, out)
+        out = vm.run('cd /tmp/ar && tar -cJf t.tar.xz d && cp t.tar.xz t.bin && mkdir x && tar -xf t.bin -C x && '
+                     'diff -r d x/d && xz -t t.tar.xz && bzip2 -k d/s/n && bzcat d/s/n.bz2 | wc -l; echo rc=$?; cd /')
+        check('tar -xf of an xz archive, bzip2', 'rc=0' in out and '500' in out, out)
+
         r = ssh_run(port, 'uname -s', key=key)
         check('SSH with an authorised key', r.stdout.strip() == 'Linux', r.stderr)
         r = ssh_run(port, 'true', password='moorust')

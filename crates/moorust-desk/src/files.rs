@@ -73,6 +73,7 @@ enum Do {
     Rename,
     Extract,
     Compress,
+    CompressZip,
     Trash,
     Restore,
     Delete,
@@ -103,6 +104,7 @@ impl Do {
             Do::Rename => "Rename...".into(),
             Do::Extract => "Extract Here".into(),
             Do::Compress => "Compress...".into(),
+            Do::CompressZip => "Compress as .zip".into(),
             Do::Trash => "Move to Trash".into(),
             Do::Restore => "Restore".into(),
             Do::Delete => "Delete Permanently".into(),
@@ -219,7 +221,7 @@ fn kind_of(name: &str, dir: bool) -> Kind {
         Kind::Folder
     } else if moorust_picture::is_image(&lower) {
         Kind::Picture
-    } else if ends(&[".tar", ".tar.gz", ".tgz"]) {
+    } else if ARCHIVES.iter().any(|x| lower.ends_with(x)) {
         Kind::Archive
     } else if ends(&[".txt", ".md", ".conf", ".sh", ".log", ".rs", ".py", ".json", ".toml", ".yml", ".yaml", ".csv", ".html", ".htm", ".xml", ".c", ".h", ".js", ".css", ".ini"]) || !lower.contains('.') {
         Kind::Text
@@ -375,13 +377,28 @@ pub fn new_folder_in_home() -> Result<(), String> {
     fs::create_dir(&to).map_err(|e| format!("{}: {}", to.display(), e))
 }
 
-/// "notes.tar.gz" for one item, "Archive.tar.gz" for several.
-fn archive_name(count: usize, first: &str) -> String {
+/// Names the Files app can unpack (what is inside is then told by its first bytes).
+const ARCHIVES: &[&str] = &[".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2", ".tbz", ".tar.zst", ".tzst", ".zip"];
+
+/// "notes.tar.gz" for one item, "Archive.tar.gz" for several (`ext` is "tar.gz" or "zip").
+fn archive_name(count: usize, first: &str, ext: &str) -> String {
     if count == 1 {
-        format!("{}.tar.gz", first.trim_end_matches('/'))
+        format!("{}.{}", first.trim_end_matches('/'), ext)
     } else {
-        "Archive.tar.gz".into()
+        format!("Archive.{}", ext)
     }
+}
+
+/// The folder an archive unpacks into: its name without the archive suffix.
+fn archive_stem(name: &str) -> &str {
+    let lower = name.to_ascii_lowercase();
+    ARCHIVES.iter().filter(|x| lower.ends_with(*x) && lower.len() > x.len()).map(|x| &name[..name.len() - x.len()]).min_by_key(|s| s.len()).unwrap_or(name)
+}
+
+/// A zip archive starts with a local file header (or, when empty, the end record).
+fn is_zip(path: &Path) -> bool {
+    let mut head = [0u8; 4];
+    fs::File::open(path).and_then(|mut f| io::Read::read_exact(&mut f, &mut head)).is_ok() && (head == *b"PK\x03\x04" || head == *b"PK\x05\x06")
 }
 
 fn free_name(folder: &Path, name: &str) -> PathBuf {
@@ -799,23 +816,40 @@ impl Files {
     /// Unpack into a new folder, so that nothing existing is overwritten.
     fn extract(&mut self, path: &Path) {
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let stem = name.trim_end_matches(".tar.gz").trim_end_matches(".tgz").trim_end_matches(".tar");
-        let to = free_name(&self.dir(), stem);
-        let flags = if name.ends_with(".tar") { "-xf" } else { "-xzf" };
-        let done = fs::create_dir(&to).is_ok()
-            && Command::new("/bin/tar").arg(flags).arg(path).arg("-C").arg(&to).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+        let to = free_name(&self.dir(), archive_stem(&name));
+        // Chosen by the first bytes: tar itself tells gzip, xz, bzip2 and zstd apart.
+        let mut cmd = if is_zip(path) {
+            let mut c = Command::new("/bin/unzip");
+            c.arg("-q").arg("-n").arg(path).arg("-d").arg(&to);
+            c
+        } else {
+            let mut c = Command::new("/bin/tar");
+            c.arg("-xf").arg(path).arg("-C").arg(&to);
+            c
+        };
+        let done = fs::create_dir(&to).is_ok() && cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
         self.reload();
         self.message = if done { format!("extracted into {}", to.display()) } else { "could not extract".into() };
     }
 
-    /// Pack the chosen items into a .tar.gz beside them, named after the first one.
-    fn compress(&mut self, paths: &[PathBuf]) {
+    /// Pack the chosen items into a .tar.gz (or a .zip) beside them, named after the first one.
+    fn compress(&mut self, paths: &[PathBuf], zip: bool) {
         let Some(first) = paths.first() else { return };
         let dir = self.dir();
-        let name = archive_name(paths.len(), &first.file_name().unwrap_or_default().to_string_lossy());
+        let name = archive_name(paths.len(), &first.file_name().unwrap_or_default().to_string_lossy(), if zip { "zip" } else { "tar.gz" });
         let to = free_name(&dir, &name);
         let names: Vec<String> = paths.iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
-        let done = Command::new("/bin/tar").arg("-czf").arg(&to).arg("-C").arg(&dir).args(&names).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+        let mut cmd = if zip {
+            // "./" keeps a name that starts with "-" from being read as an option.
+            let mut c = Command::new("/bin/zip");
+            c.current_dir(&dir).arg("-r").arg("-q").arg("-y").arg(&to).args(names.iter().map(|n| format!("./{}", n)));
+            c
+        } else {
+            let mut c = Command::new("/bin/tar");
+            c.arg("-czf").arg(&to).arg("-C").arg(&dir).args(&names);
+            c
+        };
+        let done = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
         self.reload();
         self.message = if done {
             format!("{} item(s) packed into {}", names.len(), to.file_name().unwrap_or_default().to_string_lossy())
@@ -923,7 +957,8 @@ impl Files {
                     self.extract(p);
                 }
             }
-            Do::Compress => self.compress(&paths),
+            Do::Compress => self.compress(&paths, false),
+            Do::CompressZip => self.compress(&paths, true),
             Do::Trash if !self.in_trash() => {
                 let failed = paths.iter().filter_map(|p| trash(&self.home, p).err()).fold(None, |_, e| Some(e));
                 self.reload();
@@ -1018,6 +1053,7 @@ impl Files {
             v.push(Some(Do::Extract));
         }
         v.push(Some(Do::Compress));
+        v.push(Some(Do::CompressZip));
         v.extend([None, Some(Do::Cut), Some(Do::Copy), None, Some(Do::Rename), Some(Do::Trash), Some(Do::Delete), None]);
         if e.kind == Kind::Folder {
             v.push(Some(Do::AddBookmark(path)));
@@ -1827,9 +1863,16 @@ mod tests {
 
     #[test]
     fn archive_names() {
-        assert_eq!(super::archive_name(1, "notes"), "notes.tar.gz");
-        assert_eq!(super::archive_name(1, "Pictures/"), "Pictures.tar.gz");
-        assert_eq!(super::archive_name(3, "a.txt"), "Archive.tar.gz");
+        assert_eq!(super::archive_name(1, "notes", "tar.gz"), "notes.tar.gz");
+        assert_eq!(super::archive_name(1, "Pictures/", "tar.gz"), "Pictures.tar.gz");
+        assert_eq!(super::archive_name(3, "a.txt", "tar.gz"), "Archive.tar.gz");
+        assert_eq!(super::archive_name(1, "notes", "zip"), "notes.zip");
+        assert_eq!(super::archive_name(2, "notes", "zip"), "Archive.zip");
+        assert_eq!(super::archive_stem("src.tar.xz"), "src");
+        assert_eq!(super::archive_stem("a.TBZ2"), "a");
+        assert_eq!(super::archive_stem("photos.zip"), "photos");
+        assert_eq!(super::archive_stem("x.tar.zst"), "x");
+        assert_eq!(super::archive_stem(".zip"), ".zip");
     }
 
     use super::*;
@@ -1877,6 +1920,9 @@ mod tests {
     fn kinds() {
         assert_eq!(kind_of("a.PNG", false), Kind::Picture);
         assert_eq!(kind_of("a.tar.gz", false), Kind::Archive);
+        for n in ["a.zip", "a.tar.xz", "a.TAR.BZ2", "a.tar.zst", "a.txz"] {
+            assert_eq!(kind_of(n, false), Kind::Archive, "{}", n);
+        }
         assert_eq!(kind_of("README", false), Kind::Text);
         assert_eq!(kind_of("a.bin", false), Kind::Other);
     }

@@ -4,6 +4,7 @@ mod archive;
 mod fetch;
 mod files;
 mod modules;
+mod pack;
 mod system;
 mod text;
 
@@ -21,6 +22,7 @@ pub const APPLETS: &[&str] = &[
     "reboot", "rm", "rmdir", "rmmod", "sed", "seq", "sha256sum", "sleep", "sort", "stat",
     "sync", "tail", "tee", "test", "timezone", "top", "touch", "tr", "true", "umount", "uname", "uniq",
     "uptime", "wc", "which", "whoami", "xargs", "yes",
+    "zip", "unzip", "xz", "unxz", "xzcat", "bzip2", "bunzip2", "bzcat", "zstd", "unzstd", "zstdcat",
 ];
 
 pub fn is_applet(name: &str) -> bool {
@@ -138,6 +140,7 @@ pub fn run(name: &str, args: &[String]) -> Option<i32> {
     let res = files::run(name, args)
         .or_else(|| text::run(name, args))
         .or_else(|| archive::run(name, args))
+        .or_else(|| pack::run(name, args))
         .or_else(|| (name == "neofetch").then(|| fetch::neofetch(args)))
         .or_else(|| system::run(name, args))?;
     let _ = io::stdout().flush();

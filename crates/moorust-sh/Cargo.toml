@@ -10,6 +10,11 @@ path = "src/main.rs"
 
 [dependencies]
 flate2 = "1"
+# Archive formats, all pure Rust (the build is static musl, no C libraries).
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2", "bzip2"] }
+lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "encoder", "xz"] }
+bzip2 = "0.6"
+ruzstd = "0.9"
 moorust-picture = { path = "../moorust-picture" }
 tar = { version = "0.4", default-features = false }
 libc = "0.2"

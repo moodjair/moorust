@@ -123,6 +123,11 @@ impl App for Terminal {
         self.title.clone()
     }
 
+    /// A terminal always takes text: its cursor is where it goes.
+    fn typing(&self) -> Option<ui::Rect> {
+        Some(ui::Rect { x: PAD + self.grid.x as i32 * glyph_w(), y: PAD + self.grid.y as i32 * GLYPH_H, w: glyph_w(), h: GLYPH_H })
+    }
+
     fn draw(&mut self, c: &mut Canvas) {
         c.fill(0, 0, c.w, c.h, BG);
         let first = self.grid.history.len() - self.back.min(self.grid.history.len());

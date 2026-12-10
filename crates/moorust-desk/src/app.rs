@@ -6,9 +6,11 @@ use std::time::{Duration, Instant};
 
 use wayland_client::protocol::{wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface};
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
+use wayland_protocols::wp::text_input::zv3::client::{zwp_text_input_manager_v3, zwp_text_input_v3};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
 use crate::canvas::Canvas;
+use crate::ui::Rect;
 
 /// A key as pressed: the evdev code and the modifier masks of the keymap.
 #[derive(Clone, Copy)]
@@ -63,6 +65,12 @@ pub trait App {
     fn done(&self) -> bool {
         false
     }
+    /// Where text is being typed now, in window coordinates (the caret, or the field that
+    /// has the keyboard), if anywhere. The desktop then knows a text field is in use: a
+    /// finger's tap brings up the on-screen keyboard, which keeps this place visible.
+    fn typing(&self) -> Option<Rect> {
+        None
+    }
 }
 
 #[derive(Default)]
@@ -92,6 +100,9 @@ struct State {
     button_down: bool,
     menus: Vec<(i32, i32)>,
     middles: Vec<(i32, i32)>,
+    text_manager: Option<zwp_text_input_manager_v3::ZwpTextInputManagerV3>,
+    /// The compositor has said that this window has the keyboard (text-input enter).
+    text_entered: bool,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for State {
@@ -102,6 +113,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                 "wl_shm" => s.shm = Some(r.bind(name, 1, q, ())),
                 "xdg_wm_base" => s.wm = Some(r.bind(name, 1, q, ())),
                 "wl_seat" => s.seat = Some(r.bind(name, version.min(5), q, ())),
+                "zwp_text_input_manager_v3" => s.text_manager = Some(r.bind(name, 1, q, ())),
                 _ => {}
             }
         }
@@ -115,7 +127,18 @@ macro_rules! ignore {
         }
     )*};
 }
-ignore!(wl_compositor::WlCompositor, wl_shm::WlShm, wl_shm_pool::WlShmPool, wl_surface::WlSurface);
+ignore!(wl_compositor::WlCompositor, wl_shm::WlShm, wl_shm_pool::WlShmPool, wl_surface::WlSurface, zwp_text_input_manager_v3::ZwpTextInputManagerV3);
+
+impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for State {
+    fn event(s: &mut Self, _: &zwp_text_input_v3::ZwpTextInputV3, e: zwp_text_input_v3::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        // Only where the keyboard is matters: the text itself still comes as key presses.
+        match e {
+            zwp_text_input_v3::Event::Enter { .. } => s.text_entered = true,
+            zwp_text_input_v3::Event::Leave { .. } => s.text_entered = false,
+            _ => {}
+        }
+    }
+}
 
 impl Dispatch<wl_buffer::WlBuffer, ()> for State {
     fn event(s: &mut Self, _: &wl_buffer::WlBuffer, e: wl_buffer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
@@ -281,6 +304,9 @@ pub fn run_on(conn: Connection, app: &mut dyn App) -> Result<(), String> {
     let (Some(compositor), Some(shm), Some(wm)) = (s.compositor.clone(), s.shm.clone(), s.wm.clone()) else {
         return Err("the desktop is missing a Wayland interface".into());
     };
+    // Telling the desktop about text fields, where it understands that.
+    let text_input = s.text_manager.as_ref().zip(s.seat.as_ref()).map(|(m, seat)| m.get_text_input(seat, &qh, ()));
+    let mut typing_said: Option<Rect> = None;
     let surface = compositor.create_surface(&qh, ());
     let xdg = wm.get_xdg_surface(&surface, &qh, ());
     let top = xdg.get_toplevel(&qh, ());
@@ -383,6 +409,22 @@ pub fn run_on(conn: Connection, app: &mut dyn App) -> Result<(), String> {
                 break;
             }
             dirty = true;
+        }
+        let typing = if s.text_entered { app.typing() } else { None };
+        if typing != typing_said {
+            if let Some(t) = &text_input {
+                match typing {
+                    Some(r) => {
+                        if typing_said.is_none() {
+                            t.enable();
+                        }
+                        t.set_cursor_rectangle(r.x, r.y, r.w, r.h);
+                    }
+                    None => t.disable(),
+                }
+                t.commit();
+            }
+            typing_said = typing;
         }
         let now = app.title();
         if now != title {

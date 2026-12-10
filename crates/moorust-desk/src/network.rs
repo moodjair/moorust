@@ -181,6 +181,11 @@ impl App for Network {
         "Network".into()
     }
 
+    /// One of the password fields always has the keyboard.
+    fn typing(&self) -> Option<Rect> {
+        Some(field_rect(self.focus))
+    }
+
     fn draw(&mut self, c: &mut Canvas) {
         c.fill(0, 0, W, H, ui::BACK);
         for (i, line) in self.status.iter().enumerate() {

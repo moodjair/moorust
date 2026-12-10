@@ -197,6 +197,16 @@ def desktop():
         click(84 + 8 + 2 * 34 + 15, 783, 3)  # terminal on the panel: window 0
         type_text('id -u > /tmp/who\n')
         expect(vm, 'programs run as the user', 'cat /tmp/who', '1000')
+        # The on-screen keyboard, opened from its panel icon (the fifth quick icon). On this
+        # 1280x800 screen its keys are where server/osk.rs's keys_at_points test says.
+        type_text('touch /tmp/osk-', 0.5)
+        click(84 + 8 + 4 * 34 + 15, 783, 2)
+        screen('osk')
+        click(829, 658, 0.5)               # l
+        click(298, 658, 0.5)               # s
+        click(1180, 658, 2)                # Enter
+        expect(vm, 'on-screen keyboard types into the terminal', 'ls /tmp', 'osk-ls')
+        click(1180, 740, 2)                # Hide
         type_text('sudo id -u > /tmp/sudo\n', 3)
         type_text('rahasia123\n', 4)
         expect(vm, 'sudo works for an administrator', 'cat /tmp/sudo', '0')

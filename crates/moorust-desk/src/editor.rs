@@ -340,6 +340,13 @@ impl App for Editor {
         self.follow();
     }
 
+    /// The caret, kept within the lines shown (the Open/Save dialog lies above it).
+    fn typing(&self) -> Option<Rect> {
+        let row = self.at.0.saturating_sub(self.top).min(self.rows.saturating_sub(1)) as i32;
+        let col = self.at.1.saturating_sub(self.left).min(self.cols) as i32;
+        Some(Rect { x: 8 + col * glyph_w(), y: BAR_H + 4 + row * GLYPH_H, w: 2, h: GLYPH_H })
+    }
+
     fn title(&self) -> String {
         let name = if self.path.is_empty() { "untitled" } else { self.path.rsplit('/').next().unwrap_or("") };
         format!("{}{} - Text editor", if self.changed { "*" } else { "" }, name)

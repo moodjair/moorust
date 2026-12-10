@@ -717,6 +717,7 @@ impl State {
         }
         self.media.release();
         crate::session::give_sound(0, 0);
+        moorust_users::sessions::end(std::process::id());
         self.session = None;
         self.screen_locked = false;
         self.notes.clear();

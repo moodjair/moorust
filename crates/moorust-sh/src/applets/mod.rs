@@ -1,8 +1,11 @@
 //! Multi-call applets: every command here is reachable as `/bin/<name>` (symlink to `sh`).
 
 mod archive;
+mod devices;
+mod disks;
 mod fetch;
 mod files;
+mod logins;
 mod modules;
 mod system;
 mod text;
@@ -21,6 +24,8 @@ pub const APPLETS: &[&str] = &[
     "reboot", "rm", "rmdir", "rmmod", "sed", "seq", "sha256sum", "sleep", "sort", "stat",
     "sync", "tail", "tee", "test", "timezone", "top", "touch", "tr", "true", "umount", "uname", "uniq",
     "uptime", "wc", "which", "whoami", "xargs", "yes",
+    // Hardware, logins and manual pages.
+    "lsblk", "blkid", "lsusb", "lspci", "hwclock", "who", "w", "last", "logger", "man",
 ];
 
 pub fn is_applet(name: &str) -> bool {
@@ -138,6 +143,10 @@ pub fn run(name: &str, args: &[String]) -> Option<i32> {
     let res = files::run(name, args)
         .or_else(|| text::run(name, args))
         .or_else(|| archive::run(name, args))
+        .or_else(|| disks::run(name, args))
+        .or_else(|| devices::run(name, args))
+        .or_else(|| logins::run(name, args))
+        .or_else(|| (name == "man").then(|| Ok(crate::help_pages::man(args))))
         .or_else(|| (name == "neofetch").then(|| fetch::neofetch(args)))
         .or_else(|| system::run(name, args))?;
     let _ = io::stdout().flush();

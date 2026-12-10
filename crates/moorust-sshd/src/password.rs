@@ -103,10 +103,6 @@ pub fn run_login() -> i32 {
         std::thread::sleep(std::time::Duration::from_secs(2));
         println!("Login incorrect");
     };
-    for signal in [libc::SIGINT, libc::SIGQUIT, libc::SIGTSTP] {
-        // SAFETY: restoring the default before exec.
-        unsafe { libc::signal(signal, libc::SIG_DFL) };
-    }
     // Start in the home directory, as on any Linux login.
     let _ = fs::create_dir_all(&user.home);
     let mut cmd = std::process::Command::new("/bin/sh");
@@ -116,14 +112,38 @@ pub fn run_login() -> i32 {
         .env("USER", &user.name)
         .env("LOGNAME", &user.name)
         .current_dir(&user.home);
+    // SAFETY: only async-signal-safe calls between fork and exec. The shell gets the
+    // default signal handling back; login itself keeps ignoring them (see below).
+    unsafe {
+        cmd.pre_exec(|| {
+            for signal in [libc::SIGINT, libc::SIGQUIT, libc::SIGTSTP, libc::SIGHUP] {
+                libc::signal(signal, libc::SIG_DFL);
+            }
+            Ok(())
+        })
+    };
     if user.uid != 0 {
         // SAFETY: setgroups only drops privileges before exec.
         unsafe { cmd.pre_exec(|| { libc::setgroups(0, std::ptr::null()); Ok(()) }) };
         cmd.uid(user.uid).gid(user.gid);
     }
-    let error = cmd.exec();
-    eprintln!("login: /bin/sh: {}", error);
-    1
+    // Login waits for the shell instead of becoming it, so that it can record the logout
+    // for `last`. A hang-up of the terminal must not stop it before it has done so.
+    // SAFETY: ignoring a signal installs no handler code.
+    unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
+    let tty = moorust_users::sessions::tty_name(0);
+    match cmd.spawn() {
+        Ok(mut shell) => {
+            moorust_users::sessions::start(&user.name, &tty, "-", std::process::id());
+            let status = shell.wait();
+            moorust_users::sessions::end(std::process::id());
+            status.ok().and_then(|s| s.code()).unwrap_or(0)
+        }
+        Err(error) => {
+            eprintln!("login: /bin/sh: {}", error);
+            1
+        }
+    }
 }
 
 /// `passwd [USER]` sets a password, used by the console and SSH; `passwd -d [USER]` removes it.

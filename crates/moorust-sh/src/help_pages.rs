@@ -227,6 +227,15 @@ Example:
   zip -r photos.zip /data/home/ana/Pictures"),
     ("unzip", "unzip [-l] [-o] [-d DIR] ARCHIVE.zip
 Extract a .zip. -l list only, -d into DIR, -o overwrite without asking."),
+    ("xzcat bzcat", "xzcat FILE.xz...    bzcat FILE.bz2...
+Print a compressed file without unpacking it to disk.
+Example:
+  xzcat log.txt.xz | grep error"),
+    ("zstd unzstd zstdcat", "zstd [-d] [-c] [-k] [-f] [--rm] FILE...   unzstd FILE.zst   zstdcat FILE.zst
+Zstandard. Unpacking is complete; compressing uses the fastest (weakest) level only.
+The input file is kept unless --rm is given.
+Example:
+  tar -xf backup.tar.zst"),
     // ───────────── editors and viewers ─────────────
     ("nano edit", "nano [FILE]   (also: edit)
 Simple full-screen editor. ^O save, ^X leave, ^W search, ^K cut line, ^U paste,

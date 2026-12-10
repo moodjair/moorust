@@ -7,6 +7,7 @@ mod fetch;
 mod files;
 mod logins;
 mod modules;
+mod pack;
 mod system;
 mod text;
 
@@ -26,6 +27,7 @@ pub const APPLETS: &[&str] = &[
     "uptime", "wc", "which", "whoami", "xargs", "yes",
     // Hardware, logins and manual pages.
     "lsblk", "blkid", "lsusb", "lspci", "hwclock", "who", "w", "last", "logger", "man",
+    "zip", "unzip", "xz", "unxz", "xzcat", "bzip2", "bunzip2", "bzcat", "zstd", "unzstd", "zstdcat",
 ];
 
 pub fn is_applet(name: &str) -> bool {
@@ -147,6 +149,7 @@ pub fn run(name: &str, args: &[String]) -> Option<i32> {
         .or_else(|| devices::run(name, args))
         .or_else(|| logins::run(name, args))
         .or_else(|| (name == "man").then(|| Ok(crate::help_pages::man(args))))
+        .or_else(|| pack::run(name, args))
         .or_else(|| (name == "neofetch").then(|| fetch::neofetch(args)))
         .or_else(|| system::run(name, args))?;
     let _ = io::stdout().flush();

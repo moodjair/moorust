@@ -1,13 +1,14 @@
 //! Archives and differences: `tar`, `gzip`/`gunzip`/`zcat`, `cksum`, `diff`, `patch`.
 
 use std::fs;
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 
+use super::pack::{sniff_reader, Codec};
 use super::Opts;
 
 type Res = Result<i32, String>;
@@ -133,7 +134,8 @@ struct TarArgs {
     create: bool,
     extract: bool,
     list: bool,
-    gzip: bool,
+    /// Chosen with -z/-J/-j/--zstd; otherwise by the archive name when creating.
+    codec: Option<Codec>,
     verbose: bool,
     file: Option<String>,
     dir: Option<String>,
@@ -141,14 +143,14 @@ struct TarArgs {
 }
 
 fn parse_tar(args: &[String]) -> Result<TarArgs, String> {
-    let mut t = TarArgs { create: false, extract: false, list: false, gzip: false, verbose: false, file: None, dir: None, paths: Vec::new() };
+    let mut t = TarArgs { create: false, extract: false, list: false, codec: None, verbose: false, file: None, dir: None, paths: Vec::new() };
     let mut it = args.iter().peekable();
     let mut first = true;
     while let Some(a) = it.next() {
         // The old style `tar xzf a.tgz` has no dash on the first word.
         let letters = if a.starts_with('-') && a.len() > 1 && !a.starts_with("--") {
             Some(&a[1..])
-        } else if first && !a.starts_with('-') && a.chars().all(|c| "cxtzvfCjkpOa".contains(c)) {
+        } else if first && !a.starts_with('-') && a.chars().all(|c| "cxtzvfCjJkpOa".contains(c)) {
             Some(a.as_str())
         } else {
             None
@@ -161,7 +163,11 @@ fn parse_tar(args: &[String]) -> Result<TarArgs, String> {
                         'c' => t.create = true,
                         'x' => t.extract = true,
                         't' => t.list = true,
-                        'z' | 'a' => t.gzip = true,
+                        'z' => t.codec = Some(Codec::Gzip),
+                        'J' => t.codec = Some(Codec::Xz),
+                        'j' => t.codec = Some(Codec::Bzip2),
+                        // Compression follows the archive's name anyway.
+                        'a' => {}
                         'v' => t.verbose = true,
                         'p' | 'k' => {}
                         'f' => t.file = Some(it.next().ok_or("tar: option -f needs a file name")?.clone()),
@@ -173,7 +179,11 @@ fn parse_tar(args: &[String]) -> Result<TarArgs, String> {
             (None, "--create") => t.create = true,
             (None, "--extract" | "--get") => t.extract = true,
             (None, "--list") => t.list = true,
-            (None, "--gzip") => t.gzip = true,
+            (None, "--gzip" | "--gunzip") => t.codec = Some(Codec::Gzip),
+            (None, "--xz") => t.codec = Some(Codec::Xz),
+            (None, "--bzip2") => t.codec = Some(Codec::Bzip2),
+            (None, "--zstd") => t.codec = Some(Codec::Zstd),
+            (None, "--auto-compress") => {}
             (None, "--verbose") => t.verbose = true,
             (None, "--file") => t.file = Some(it.next().ok_or("tar: --file needs a name")?.clone()),
             (None, "--directory") => t.dir = Some(it.next().ok_or("tar: --directory needs a name")?.clone()),
@@ -182,7 +192,7 @@ fn parse_tar(args: &[String]) -> Result<TarArgs, String> {
         }
     }
     if [t.create, t.extract, t.list].iter().filter(|b| **b).count() != 1 {
-        return Err("usage: tar -c|-x|-t [-z] [-v] [-f ARCHIVE] [-C DIR] [FILE...]".into());
+        return Err("usage: tar -c|-x|-t [-z|-J|-j|--zstd] [-v] [-f ARCHIVE] [-C DIR] [FILE...]".into());
     }
     Ok(t)
 }
@@ -191,12 +201,12 @@ fn tar(args: &[String]) -> Res {
     let t = parse_tar(args)?;
     let name = t.file.clone().unwrap_or_else(|| "-".into());
     if t.create {
-        let gz = t.gzip || name.ends_with(".gz") || name.ends_with(".tgz");
+        let codec = t.codec.unwrap_or_else(|| Codec::by_name(&name));
         if t.paths.is_empty() {
             return Err("tar: refusing to create an empty archive".into());
         }
-        let sink: Box<dyn Write> = if name == "-" { Box::new(io::stdout()) } else { Box::new(fs::File::create(&name).map_err(|e| format!("tar: {}: {}", name, e))?) };
-        let sink: Box<dyn Write> = if gz { Box::new(GzEncoder::new(sink, Compression::new(6))) } else { sink };
+        let sink: Box<dyn Write + Send> = if name == "-" { Box::new(io::stdout()) } else { Box::new(io::BufWriter::new(fs::File::create(&name).map_err(|e| format!("tar: {}: {}", name, e))?)) };
+        let sink = codec.writer(sink, if codec == Codec::Bzip2 { 9 } else { 6 }).map_err(|e| format!("tar: {}", e))?;
         let mut b = ::tar::Builder::new(sink);
         b.follow_symlinks(false);
         if let Some(d) = &t.dir {
@@ -213,17 +223,14 @@ fn tar(args: &[String]) -> Res {
             let r = if meta.is_dir() { b.append_dir_all(stored, p) } else { b.append_path_with_name(p, stored) };
             r.map_err(|e| format!("tar: {}: {}", p, e))?;
         }
-        let mut inner = b.into_inner().map_err(|e| format!("tar: {}", e))?;
-        inner.flush().map_err(|e| format!("tar: {}", e))?;
-        drop(inner);
+        let inner = b.into_inner().map_err(|e| format!("tar: {}", e))?;
+        inner.done().map_err(|e| format!("tar: {}", e))?;
         return Ok(0);
     }
-    let mut raw = BufReader::new(input(&name).map_err(|e| format!("tar: {}: {}", name, e))?);
-    let magic = {
-        let buf = io::BufRead::fill_buf(&mut raw).map_err(|e| format!("tar: {}", e))?;
-        buf.starts_with(&[0x1f, 0x8b])
-    };
-    let reader: Box<dyn Read> = if magic { Box::new(MultiGzDecoder::new(raw)) } else { Box::new(raw) };
+    // The compression is told by the first bytes, whatever the name or the options say.
+    let raw = input(&name).map_err(|e| format!("tar: {}: {}", name, e))?;
+    let (codec, raw) = sniff_reader(raw).map_err(|e| format!("tar: {}", e))?;
+    let reader = codec.reader(raw).map_err(|e| format!("tar: {}", e))?;
     let mut archive = ::tar::Archive::new(reader);
     if t.list {
         for e in archive.entries().map_err(|e| format!("tar: {}", e))? {
@@ -619,9 +626,13 @@ mod tests {
     fn tar_options() {
         let a = |s: &[&str]| parse_tar(&s.iter().map(|x| x.to_string()).collect::<Vec<_>>());
         let t = a(&["czf", "x.tgz", "dir"]).unwrap();
-        assert!(t.create && t.gzip && t.file.as_deref() == Some("x.tgz") && t.paths == vec!["dir"]);
+        assert!(t.create && t.codec == Some(Codec::Gzip) && t.file.as_deref() == Some("x.tgz") && t.paths == vec!["dir"]);
         let t = a(&["-xf", "x.tar", "-C", "/tmp"]).unwrap();
         assert!(t.extract && t.dir.as_deref() == Some("/tmp"));
         assert!(a(&["-cx", "f"]).is_err());
+        assert_eq!(a(&["cJf", "x.txz", "d"]).unwrap().codec, Some(Codec::Xz));
+        assert_eq!(a(&["-cjf", "x.tbz2", "d"]).unwrap().codec, Some(Codec::Bzip2));
+        assert_eq!(a(&["-c", "--zstd", "-f", "x", "d"]).unwrap().codec, Some(Codec::Zstd));
+        assert_eq!(a(&["-caf", "x.tar.xz", "d"]).unwrap().codec, None);
     }
 }

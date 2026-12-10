@@ -366,6 +366,8 @@ Satu binary statis per program, diunduh dari rilis resminya dan **dicek SHA-256*
 Tambahan sendiri di `/etc/pkg.list`: `NAME VERSION SHA256 FILE-DI-ARSIP URL deskripsi`.
 Built-in baru: `tar`, `gzip`, `gunzip`, `zcat`, `diff -u`, `patch`, `cksum`, `curl` (HTTPS).
 
+Arsip (semua Rust murni): `zip` (`-r -q -0..-9 -j -D -y -x`), `unzip` (`-l -v -t -p -o -n -q -j -d DIR`, menolak nama absolut / `..` / lewat symlink), `xz`/`unxz`/`xzcat`, `bzip2`/`bunzip2`/`bzcat`, `zstd`/`unzstd`/`zstdcat` (opsi `-d -c -k -f -z -t -1..-9`; kompresi zstd hanya level tercepat). `tar` mengenali gzip/xz/bzip2/zstd dari isi berkas saat `-x`/`-t`, dan saat `-c` memakai `-z`/`-J`/`-j`/`--zstd` atau akhiran nama (`.tar.xz`, `.tbz2`, ...).
+
 ## Alat pengembang: `moorust dev`
 
 Python, git, Node.js, Claude Code, dan Antigravity CLI, disimpan di `/data/dev` (permanen bila ada disk data):
@@ -402,7 +404,7 @@ Compositor Wayland sendiri (`crates/moorust-desk`, Rust, tanpa libwayland/xkbcom
 - Ruang kerja (workspace) 4 buah: Ctrl+Alt+Kiri/Kanan pindah, dengan Shift jendela aktif ikut, Super+1..4 langsung; kotak-kotak di panel untuk klik. Daftar jendela panel dan Alt+Tab hanya ruang kerja saat ini.
 - Riwayat clipboard: Super+V menampilkan 20 teks terakhir yang disalin (hanya di memori, dilewati bila ditandai kata sandi, dihapus saat log out); pilih satu lalu Ctrl+V. "Clear history" mengosongkan.
 - Seret dan lepas berkas: dari Files ke folder/tempat di sisi/jendela Files lain/peramban (text/uri-list); lepas = salin, dengan Shift = pindah, ke Trash = buang.
-- **File explorer** (`desk files`): panel tempat (Home, Documents, Downloads, Pictures, Data, Computer, Trash), tampilan ikon/daftar, pilih banyak (Ctrl/Shift+klik, Ctrl+A), klik kanan untuk menu, salin/potong/tempel, ganti nama (F2), Trash (Delete) dan Restore, hapus permanen (Shift+Delete), Properties, ekstrak tar/tar.gz, buka sesuai jenis berkas.
+- **File explorer** (`desk files`): panel tempat (Home, Documents, Downloads, Pictures, Data, Computer, Trash), tampilan ikon/daftar, pilih banyak (Ctrl/Shift+klik, Ctrl+A), klik kanan untuk menu, salin/potong/tempel, ganti nama (F2), Trash (Delete) dan Restore, hapus permanen (Shift+Delete), Properties, ekstrak tar/tar.gz/tar.xz/tar.bz2/tar.zst/zip (dikenali dari isi berkas), kompres ke .tar.gz atau .zip ("Compress as .zip"), buka sesuai jenis berkas.
 - **Penampil gambar** (`desk view`): PNG/JPEG, sebelumnya/berikutnya, zoom, geser.
 - **Pemutar media** (`desk play [BERKAS]`): MP3, OGG/Vorbis, FLAC, WAV (symphonia, Rust murni); main/jeda (Spasi), geser posisi (panah kiri/kanan, klik bilah), volume (panah atas/bawah), berikutnya/sebelumnya (N/P), daftar putar satu folder, lanjut otomatis. Video belum didukung.
 - **Penampil dokumen** (`desk pdf [BERKAS]`): PDF (hayro, Rust murni); halaman (panah kiri/kanan, PageUp/PageDown, gulir melewati tepi halaman), zoom dan "Fit width", cari teks (Ctrl+F, Enter, F3).

@@ -7,6 +7,7 @@ mod disks;
 mod download;
 mod media;
 mod network;
+mod bluetooth;
 mod editor;
 mod files;
 mod find;

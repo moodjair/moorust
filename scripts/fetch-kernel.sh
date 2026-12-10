@@ -30,7 +30,9 @@ WANTED="virtio_pci virtio_net virtio_blk virtio_scsi
     snd_hda_intel snd_hda_codec_generic snd_hda_codec_realtek_lib snd_hda_codec_alc262 snd_hda_codec_alc269
     snd_hda_codec_alc662 snd_hda_codec_alc880 snd_hda_codec_alc882 snd_hda_codec_conexant snd_hda_codec_idt
     snd_hda_codec_via snd_hda_codec_analog snd_hda_codec_cirrus snd_hda_codec_hdmi snd_hda_codec_atihdmi
-    snd_hda_codec_intelhdmi snd_hda_codec_nvhdmi snd_usb_audio virtio_snd"
+    snd_hda_codec_intelhdmi snd_hda_codec_nvhdmi snd_usb_audio virtio_snd
+    bluetooth btusb btintel btrtl btbcm btmtk hidp uhid
+    hid_playstation hid_sony hid_nintendo hid_microsoft"
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -124,6 +126,40 @@ if grep -q 'cfg80211' "$WORK/order"; then
             > "$OUT/test-modules/mac80211_hwsim.ko.gz"
         echo "mac80211_hwsim: mac80211 cfg80211 rfkill" > "$OUT/test-modules/modules.dep"
     fi
+fi
+if grep -q 'btusb' "$WORK/order"; then
+    # Bluetooth firmware for the common USB adapters. Intel: the chips of the WiFi list
+    # above (3168/7265, 8260, 8265, 9260/9560, AX200, AX201); some names are links to
+    # others, which come along. Realtek: the usual USB dongles and WiFi combo chips.
+    intel=""
+    for f in ibt-hw-37.7 ibt-hw-37.8 ibt-11-5 ibt-12-16 ibt-17-16-1 ibt-18-16-1 ibt-19-* ibt-20-0-3 ibt-20-1-3; do
+        intel="$intel lib/firmware/intel/$f.*"
+    done
+    intel="$intel lib/firmware/intel/ibt-0040-0041.ddc.zst"
+    realtek=""
+    for chip in 8723b 8723d 8761b 8761bu 8821a 8821c 8822b 8822cu 8851bu 8852au 8852bu 8852cu; do
+        realtek="$realtek lib/firmware/rtl_bt/rtl${chip}_fw.bin.zst lib/firmware/rtl_bt/rtl${chip}_config.bin.zst"
+    done
+    # The target of the rtl8723b config link (the other links point inside this list).
+    realtek="$realtek lib/firmware/rtl_bt/rtl8723bs_config.bin.zst"
+    mkdir -p "$WORK/btfw"
+    for entry in "linux-firmware-intel:$intel" "linux-firmware-rtl_bt:$realtek"; do
+        name="${entry%%:*}"
+        patterns="${entry#*:}"
+        if [ ! -f "$WORK/$name.apk" ]; then
+            version="$(python3 "$VERIFY" index "$WORK/APKINDEX.tar.gz" "$name")"
+            curl -fsSL "$MIRROR/$name-$version.apk" -o "$WORK/$name.apk"
+            python3 "$VERIFY" package "$WORK/APKINDEX.tar.gz" "$name" "$WORK/$name.apk"
+        fi
+        set -f
+        tar -xzf "$WORK/$name.apk" -C "$WORK/btfw" --wildcards $patterns 2>/dev/null
+        set +f
+    done
+    # A link whose target was not taken would only fail later, at load time.
+    find "$WORK/btfw" -xtype l -delete
+    mkdir -p "$OUT/firmware"
+    cp -a "$WORK/btfw/lib/firmware/." "$OUT/firmware/"
+    echo "[kernel] Bluetooth firmware: $(du -sh "$WORK/btfw" | cut -f1)"
 fi
 
 echo "[kernel] Done: $OUT/bzImage ($(du -h "$OUT/bzImage" | cut -f1)), $index modules ($(du -sh "$OUT/modules" | cut -f1))"

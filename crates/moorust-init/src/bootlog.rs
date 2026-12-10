@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const KERNEL: &str = "/var/log/kernel.log";
 const PREVIOUS: &str = "/var/log/kernel.prev.log";
 /// Logs that grow across boots and get a marker.
-const MARKED: [&str; 3] = ["/var/log/wifi.log", "/var/log/update.log", "/var/log/svcd.log"];
+const MARKED: [&str; 4] = ["/var/log/wifi.log", "/var/log/update.log", "/var/log/svcd.log", "/var/log/bluetooth.log"];
 
 pub struct BootLog {
     started: Instant,

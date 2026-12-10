@@ -1,0 +1,12 @@
+[package]
+name = "moorust-bt"
+version = "0.1.0"
+edition = "2021"
+description = "Bluetooth for MooRust OS: the kernel's management interface, HID over L2CAP and over GATT"
+
+[[bin]]
+name = "bt"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"

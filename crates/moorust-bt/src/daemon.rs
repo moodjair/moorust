@@ -1,0 +1,526 @@
+//! `bt daemon`: run by init while /etc/bluetooth exists. It sets the adapter up (power,
+//! keys from /etc/bluetooth/keys.conf), saves new keys, accepts classic HID devices that
+//! reconnect by themselves, connects LE input devices when the kernel finds them, and
+//! answers `bt connect` / `bt disconnect` on /run/bluetooth.sock. What it does goes to
+//! /var/log/bluetooth.log (init sends our output there).
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::process::Command;
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use crate::eir;
+use crate::l2cap;
+use crate::log;
+use crate::mgmt::{self, Addr, AddrType, Event, Info, Mgmt};
+use crate::store::{self, Store};
+use crate::{hog, sdp};
+
+pub const STATUS: &str = "/run/bluetooth.status";
+pub const SOCKET: &str = "/run/bluetooth.sock";
+
+#[derive(Default)]
+struct Shared {
+    index: Option<u16>,
+    info: Option<Info>,
+    connected: HashMap<Addr, AddrType>,
+    /// Devices working as input devices (a HIDP session or a GATT thread).
+    sessions: HashSet<Addr>,
+    /// Disconnected on purpose: not connected again until `bt connect`.
+    held: HashSet<Addr>,
+}
+
+type State = Arc<Mutex<Shared>>;
+
+fn lock(state: &State) -> std::sync::MutexGuard<'_, Shared> {
+    state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Written atomically so that a reader never sees half of it.
+fn write_status(state: &State) {
+    let s = lock(state);
+    let mut text = match (&s.index, &s.info) {
+        (Some(i), Some(info)) => format!(
+            "adapter hci{} {} {} {}\n",
+            i,
+            info.addr,
+            if info.current & mgmt::S_POWERED != 0 { "on" } else { "off" },
+            info.name
+        ),
+        _ => "no adapter\n".to_string(),
+    };
+    for (addr, kind) in &s.connected {
+        text += &format!("device {} {} {}\n", addr, kind.name(), if s.sessions.contains(addr) { "input" } else { "connected" });
+    }
+    for addr in s.sessions.iter().filter(|a| !s.connected.contains_key(a)) {
+        text += &format!("device {} - input\n", addr);
+    }
+    let temporary = format!("{}.new", STATUS);
+    if fs::write(&temporary, text).is_ok() {
+        let _ = fs::rename(temporary, STATUS);
+    }
+}
+
+/// Undo a software block of all Bluetooth radios (/dev/rfkill, struct rfkill_event:
+/// index, type 2 = Bluetooth, operation 3 = change all, soft, hard).
+pub fn unblock() {
+    let event = [0u8, 0, 0, 0, 2, 3, 0, 0];
+    match fs::OpenOptions::new().write(true).open("/dev/rfkill") {
+        Ok(mut f) => {
+            if let Err(e) = f.write_all(&event) {
+                log(&format!("rfkill: {}", e));
+            }
+        }
+        Err(e) => log(&format!("/dev/rfkill: {}", e)),
+    }
+}
+
+/// Power on (or off), undoing an rfkill block when that is what stops it.
+pub fn power(m: &mut Mgmt, index: u16, on: bool) -> Result<u32, String> {
+    match m.set(mgmt::SET_POWERED, index, on) {
+        Err(e) if on && Mgmt::failed_with(&e, mgmt::STATUS_RFKILLED) => {
+            log("the adapter is blocked by rfkill: unblocking");
+            unblock();
+            thread::sleep(Duration::from_millis(500));
+            m.set(mgmt::SET_POWERED, index, true)
+        }
+        r => r,
+    }
+}
+
+fn try_command(m: &mut Mgmt, what: &str, code: u16, index: u16, params: &[u8]) {
+    if let Err(e) = m.command(code, index, params) {
+        log(&format!("{}: {}", what, e));
+    }
+}
+
+/// Give the kernel our keys and tell it which devices may (re)connect.
+fn load_keys(m: &mut Mgmt, index: u16, state: &State) {
+    let s = Store::load();
+    let link: Vec<_> = s.link_keys.iter().filter(|k| !k.kind.is_le()).cloned().collect();
+    try_command(m, "load link keys", mgmt::LOAD_LINK_KEYS, index, &mgmt::load_link_keys(&link));
+    try_command(m, "load long term keys", mgmt::LOAD_LONG_TERM_KEYS, index, &mgmt::load_ltks(&s.ltks));
+    try_command(m, "load identity keys", mgmt::LOAD_IRKS, index, &mgmt::load_irks(&s.irks));
+    log(&format!("loaded {} link keys, {} long term keys, {} identity keys", link.len(), s.ltks.len(), s.irks.len()));
+    let held = lock(state).held.clone();
+    for d in s.devices.iter().filter(|d| eir::is_input(&d.what) && !held.contains(&d.addr)) {
+        // Classic: let it in when it calls. LE: connect whenever it advertises.
+        let action = if d.kind.is_le() { 2 } else { 1 };
+        let mut p = mgmt::addr_param(d.addr, d.kind);
+        p.push(action);
+        try_command(m, &format!("add device {}", d.addr), mgmt::ADD_DEVICE, index, &p);
+    }
+}
+
+fn setup(m: &mut Mgmt, index: u16, state: &State) {
+    let Ok(info) = m.info(index) else { return };
+    log(&format!("adapter hci{} {} \"{}\" (Bluetooth version code {}, maker {:#06x}, class {:06x})", index, info.addr, info.name, info.version, info.manufacturer, info.class));
+    try_command(m, "io capability", mgmt::SET_IO_CAPABILITY, index, &[mgmt::IO_KEYBOARD_DISPLAY]);
+    try_command(m, "bondable", mgmt::SET_BONDABLE, index, &[1]);
+    if info.supported & mgmt::S_SSP != 0 {
+        try_command(m, "secure simple pairing", mgmt::SET_SSP, index, &[1]);
+    }
+    if info.supported & mgmt::S_LE != 0 {
+        try_command(m, "low energy", mgmt::SET_LE, index, &[1]);
+    }
+    load_keys(m, index, state);
+    // Page scan, so that paired classic keyboards can reconnect on a key press.
+    if info.supported & mgmt::S_BREDR != 0 {
+        try_command(m, "connectable", mgmt::SET_CONNECTABLE, index, &[1]);
+    }
+    let on = store::wanted_on();
+    match power(m, index, on) {
+        Ok(settings) => log(&format!("powered {} (settings {:#x})", if on { "on" } else { "off" }, settings)),
+        Err(e) => log(&format!("power {}: {}", if on { "on" } else { "off" }, e)),
+    }
+    {
+        let mut s = lock(state);
+        s.index = Some(index);
+        s.info = m.info(index).ok().or(Some(info));
+    }
+    write_status(state);
+    if on {
+        reconnect_all(state);
+        if let Ok(data) = m.command(mgmt::GET_CONNECTIONS, index, &[]) {
+            for (addr, kind) in mgmt::connections(&data) {
+                lock(state).connected.insert(addr, kind);
+                if kind.is_le() {
+                    start_gatt(state, addr, kind, None);
+                }
+            }
+        }
+    }
+}
+
+/// Classic HID devices: SDP (once, then remembered), both channels, HIDPCONNADD.
+fn hidp_connect(state: &State, addr: Addr, timeout: Duration) -> Result<String, String> {
+    let s = Store::load();
+    let name = s.device(addr).map_or_else(|| addr.to_string(), |d| d.name.clone());
+    let hid = match s.hid(addr) {
+        Some(h) => h.clone(),
+        None => {
+            let h = sdp::query_hid(addr)?;
+            log(&format!("{}: HID record: descriptor {} bytes, subclass {:#04x}, vendor {:04x} product {:04x}", addr, h.descriptor.len(), h.subclass, h.vendor, h.product));
+            let keep = h.clone();
+            Store::update(move |s| s.add_hid(keep))?;
+            h
+        }
+    };
+    let ctrl = l2cap::connect(addr, AddrType::BrEdr, l2cap::PSM_HID_CONTROL, 0, l2cap::SECURITY_MEDIUM, timeout).map_err(|e| format!("HID control channel: {}", e))?;
+    let intr = l2cap::connect(addr, AddrType::BrEdr, l2cap::PSM_HID_INTERRUPT, 0, l2cap::SECURITY_MEDIUM, Duration::from_secs(10)).map_err(|e| format!("HID interrupt channel: {}", e))?;
+    l2cap::hidp_add(&ctrl, &intr, &hid, &name)?;
+    lock(state).sessions.insert(addr);
+    write_status(state);
+    let text = format!("{} works as an input device", name);
+    log(&format!("{}: {}", addr, text));
+    Ok(text)
+}
+
+/// Try once to connect every paired classic input device; most are asleep and will call
+/// us themselves on the next key press, which `listen` takes.
+fn reconnect_all(state: &State) {
+    let state = state.clone();
+    thread::spawn(move || {
+        let s = Store::load();
+        for d in s.devices.iter().filter(|d| !d.kind.is_le() && eir::is_input(&d.what) && s.hid(d.addr).is_some()) {
+            let skip = {
+                let sh = lock(&state);
+                sh.sessions.contains(&d.addr) || sh.held.contains(&d.addr)
+            };
+            if !skip {
+                if let Err(e) = hidp_connect(&state, d.addr, Duration::from_secs(5)) {
+                    log(&format!("{}: not connected now ({}); it can connect by itself", d.addr, e));
+                }
+            }
+        }
+    });
+}
+
+/// An LE device: a GATT thread for as long as the link lasts.
+fn start_gatt(state: &State, addr: Addr, kind: AddrType, reply: Option<mpsc::Sender<Result<String, String>>>) {
+    let s = Store::load();
+    let Some(device) = s.device(addr).cloned() else {
+        if let Some(r) = reply {
+            let _ = r.send(Err("not paired (bt pair first)".into()));
+        }
+        return;
+    };
+    {
+        let mut sh = lock(state);
+        if sh.held.contains(&addr) || !sh.sessions.insert(addr) {
+            if let Some(r) = reply {
+                let _ = r.send(Ok("already connected".into()));
+            }
+            return;
+        }
+    }
+    let state = state.clone();
+    let adapter = lock(&state).info.as_ref().map(|i| i.addr).unwrap_or_default();
+    let name = if device.name.is_empty() { addr.to_string() } else { device.name.clone() };
+    thread::spawn(move || {
+        let st = state.clone();
+        let result = hog::run(addr, kind, &name, adapter, move |r| {
+            if r.is_ok() {
+                write_status(&st);
+            }
+            if let Some(reply) = reply {
+                let _ = reply.send(r);
+            }
+        });
+        log(&format!("{}: GATT session ended: {}", addr, result.err().unwrap_or_else(|| "link closed".into())));
+        lock(&state).sessions.remove(&addr);
+        write_status(&state);
+    });
+}
+
+/// Classic HID devices reconnect to us: control channel first, then interrupt.
+fn listen(state: State) {
+    loop {
+        let (ctrl, intr) = match (l2cap::listen(l2cap::PSM_HID_CONTROL, l2cap::SECURITY_MEDIUM), l2cap::listen(l2cap::PSM_HID_INTERRUPT, l2cap::SECURITY_MEDIUM)) {
+            (Ok(c), Ok(i)) => (c, i),
+            (Err(e), _) | (_, Err(e)) => {
+                log(&format!("cannot wait for HID devices: {}", e));
+                thread::sleep(Duration::from_secs(30));
+                continue;
+            }
+        };
+        let mut waiting: HashMap<Addr, std::os::fd::OwnedFd> = HashMap::new();
+        loop {
+            let mut fds = [
+                libc::pollfd { fd: ctrl.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: intr.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            ];
+            // SAFETY: two valid pollfds.
+            if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+                continue;
+            }
+            if fds[0].revents != 0 {
+                match l2cap::accept(ctrl.as_raw_fd()) {
+                    Ok((sock, addr)) if Store::load().device(addr).is_some() => {
+                        log(&format!("{}: HID control channel from the device", addr));
+                        waiting.insert(addr, sock);
+                    }
+                    Ok((_, addr)) => log(&format!("{}: not paired, refused", addr)),
+                    Err(e) => log(&e),
+                }
+            }
+            if fds[1].revents != 0 {
+                match l2cap::accept(intr.as_raw_fd()) {
+                    Ok((sock, addr)) => match waiting.remove(&addr) {
+                        Some(c) => {
+                            let state = state.clone();
+                            thread::spawn(move || {
+                                let s = Store::load();
+                                let name = s.device(addr).map_or_else(|| addr.to_string(), |d| d.name.clone());
+                                let hid = match s.hid(addr) {
+                                    Some(h) => Ok(h.clone()),
+                                    None => sdp::query_hid(addr).inspect(|h| {
+                                        let keep = h.clone();
+                                        let _ = Store::update(move |s| s.add_hid(keep));
+                                    }),
+                                };
+                                match hid.and_then(|h| l2cap::hidp_add(&c, &sock, &h, &name)) {
+                                    Ok(()) => {
+                                        log(&format!("{}: {} reconnected as an input device", addr, name));
+                                        lock(&state).sessions.insert(addr);
+                                        write_status(&state);
+                                    }
+                                    Err(e) => log(&format!("{}: {}", addr, e)),
+                                }
+                            });
+                        }
+                        None => log(&format!("{}: interrupt channel without control channel, refused", addr)),
+                    },
+                    Err(e) => log(&e),
+                }
+            }
+            if fds.iter().any(|f| f.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0) {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_secs(5));
+    }
+}
+
+/// One request from `bt`: "connect ADDR", "disconnect ADDR", "forget ADDR", "reload".
+fn handle(state: &State, line: &str) -> Result<String, String> {
+    let mut words = line.split_whitespace();
+    let what = words.next().unwrap_or("");
+    let index = lock(state).index.ok_or("no Bluetooth adapter")?;
+    if what == "reload" {
+        let mut m = Mgmt::open()?;
+        load_keys(&mut m, index, state);
+        if store::wanted_on() {
+            reconnect_all(state);
+        }
+        return Ok("reloaded".into());
+    }
+    let addr = words.next().and_then(Addr::parse).ok_or("give an address like AA:BB:CC:DD:EE:FF")?;
+    let device = Store::load().device(addr).cloned();
+    match what {
+        "connect" => {
+            let device = device.ok_or("not paired (bt pair first)")?;
+            lock(state).held.remove(&addr);
+            if device.kind.is_le() {
+                let mut m = Mgmt::open()?;
+                let mut p = mgmt::addr_param(addr, device.kind);
+                p.push(2);
+                try_command(&mut m, "add device", mgmt::ADD_DEVICE, index, &p);
+                let (tx, rx) = mpsc::channel();
+                start_gatt(state, addr, device.kind, Some(tx));
+                rx.recv_timeout(Duration::from_secs(60)).unwrap_or_else(|_| Ok("waiting for the device: it connects when it wakes up".into()))
+            } else if lock(state).sessions.contains(&addr) {
+                Ok("already connected".into())
+            } else {
+                hidp_connect(state, addr, Duration::from_secs(15))
+            }
+        }
+        "disconnect" | "forget" => {
+            lock(state).held.insert(addr);
+            let mut m = Mgmt::open()?;
+            let kind = device.as_ref().map_or(AddrType::BrEdr, |d| d.kind);
+            if what == "forget" && !kind.is_le() && lock(state).sessions.contains(&addr) {
+                // Tells the device to forget us too.
+                let _ = l2cap::hidp_remove(addr);
+            }
+            let _ = m.command(mgmt::REMOVE_DEVICE, index, &mgmt::addr_param(addr, kind));
+            let r = m.command(mgmt::DISCONNECT, index, &mgmt::addr_param(addr, kind));
+            lock(state).sessions.remove(&addr);
+            write_status(state);
+            match r {
+                Ok(_) => Ok("disconnected".into()),
+                Err(e) if what == "forget" => Ok(format!("not connected ({})", e)),
+                Err(e) => Err(e),
+            }
+        }
+        _ => Err(format!("unknown request '{}'", what)),
+    }
+}
+
+fn control(state: State) {
+    let _ = fs::remove_file(SOCKET);
+    let listener = match UnixListener::bind(SOCKET) {
+        Ok(l) => l,
+        Err(e) => return log(&format!("{}: {}", SOCKET, e)),
+    };
+    // Root only: these requests change what may connect.
+    let _ = fs::set_permissions(SOCKET, fs::Permissions::from_mode(0o600));
+    for stream in listener.incoming().flatten() {
+        let state = state.clone();
+        thread::spawn(move || {
+            let mut line = String::new();
+            let mut reader = BufReader::new(&stream);
+            if reader.read_line(&mut line).is_err() {
+                return;
+            }
+            log(&format!("request: {}", line.trim()));
+            let answer = match handle(&state, line.trim()) {
+                Ok(t) => format!("ok {}\n", t),
+                Err(e) => {
+                    log(&format!("request failed: {}", e));
+                    format!("error {}\n", e)
+                }
+            };
+            let _ = (&stream).write_all(answer.as_bytes());
+        });
+    }
+}
+
+/// Ask the daemon; None when it does not run.
+pub fn ask(request: &str) -> Option<Result<String, String>> {
+    let mut stream = UnixStream::connect(SOCKET).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(90)));
+    stream.write_all(format!("{}\n", request).as_bytes()).ok()?;
+    let mut line = String::new();
+    BufReader::new(&stream).read_line(&mut line).ok()?;
+    let line = line.trim();
+    Some(match line.split_once(' ').unwrap_or((line, "")) {
+        ("ok", t) => Ok(t.to_string()),
+        (_, t) if !t.is_empty() => Err(t.to_string()),
+        _ => Err("no answer from the bluetooth daemon".into()),
+    })
+}
+
+fn on_event(m: &mut Mgmt, state: &State, index: u16, event: Event) {
+    let ours = lock(state).index;
+    match event {
+        Event::IndexAdded if ours.is_none() => {
+            log(&format!("adapter hci{} appeared", index));
+            setup(m, index, state);
+        }
+        Event::IndexRemoved if ours == Some(index) => {
+            log(&format!("adapter hci{} went away", index));
+            let held = lock(state).held.clone();
+            *lock(state) = Shared { held, ..Shared::default() };
+            write_status(state);
+            // Another adapter may still be there.
+            if let Ok(list) = m.indexes() {
+                if let Some(&i) = list.first() {
+                    setup(m, i, state);
+                }
+            }
+        }
+        _ if ours != Some(index) => {}
+        Event::NewSettings(settings) => {
+            let was = lock(state).info.as_ref().is_some_and(|i| i.current & mgmt::S_POWERED != 0);
+            if let Some(i) = lock(state).info.as_mut() {
+                i.current = settings;
+            }
+            let now = settings & mgmt::S_POWERED != 0;
+            if now != was {
+                log(&format!("adapter {}", if now { "on" } else { "off" }));
+                if now {
+                    reconnect_all(state);
+                }
+            }
+            write_status(state);
+        }
+        Event::NewLinkKey { store: true, key } => {
+            log(&format!("{}: new link key (type {})", key.addr, key.key_type));
+            if let Err(e) = Store::update(|s| s.add_link_key(key)) {
+                log(&format!("saving the key: {}", e));
+            }
+        }
+        Event::NewLtk { store: true, key } => {
+            log(&format!("{}: new long term key (type {}, central {})", key.addr, key.key_type, key.central));
+            if let Err(e) = Store::update(|s| s.add_ltk(key)) {
+                log(&format!("saving the key: {}", e));
+            }
+        }
+        Event::NewIrk { store: true, random, key } => {
+            log(&format!("{}: identity key (seen as {})", key.addr, random));
+            if let Err(e) = Store::update(|s| s.add_irk(key)) {
+                log(&format!("saving the key: {}", e));
+            }
+        }
+        Event::Connected { addr, kind, .. } => {
+            log(&format!("{}: connected ({})", addr, kind.name()));
+            lock(state).connected.insert(addr, kind);
+            write_status(state);
+            if kind.is_le() && Store::load().device(addr).is_some_and(|d| eir::is_input(&d.what)) {
+                start_gatt(state, addr, kind, None);
+            }
+        }
+        Event::Disconnected { addr, kind, reason } => {
+            log(&format!("{}: disconnected ({}, reason {})", addr, kind.name(), reason));
+            let mut s = lock(state);
+            s.connected.remove(&addr);
+            if !kind.is_le() {
+                s.sessions.remove(&addr);
+            }
+            drop(s);
+            write_status(state);
+        }
+        Event::ConnectFailed { addr, status, .. } => log(&format!("{}: connection failed: {}", addr, mgmt::status_text(status))),
+        Event::AuthFailed { addr, status, .. } => log(&format!("{}: authentication failed: {}", addr, mgmt::status_text(status))),
+        Event::Unpaired { addr, .. } => log(&format!("{}: unpaired", addr)),
+        Event::PinRequest { addr, .. } | Event::ConfirmRequest { addr, .. } | Event::PasskeyRequest { addr, .. } | Event::PasskeyNotify { addr, .. } => {
+            log(&format!("{}: pairing question (answered by bt pair, if it runs)", addr))
+        }
+        Event::Found { .. } | Event::Discovering { .. } | Event::Complete { .. } | Event::Status { .. } => {}
+        other => log(&format!("event {:?}", other)),
+    }
+}
+
+pub fn run() -> Result<(), String> {
+    log("bluetooth daemon starting");
+    // uhid has no device node until loaded; hidp would load on demand, but say it now.
+    let _ = Command::new("/bin/modprobe").args(["-q", "uhid", "hidp"]).status();
+    let state: State = Arc::default();
+    write_status(&state);
+    {
+        let s = state.clone();
+        thread::spawn(move || control(s));
+        let s = state.clone();
+        thread::spawn(move || listen(s));
+    }
+    loop {
+        let mut m = match Mgmt::open() {
+            Ok(m) => m,
+            Err(e) => {
+                log(&e);
+                thread::sleep(Duration::from_secs(10));
+                continue;
+            }
+        };
+        match m.indexes() {
+            Ok(list) => match list.first() {
+                Some(&i) => setup(&mut m, i, &state),
+                None => log("no adapter yet; waiting for one"),
+            },
+            Err(e) => log(&format!("adapter list: {}", e)),
+        }
+        while let Some((index, event)) = m.next(None) {
+            on_event(&mut m, &state, index, event);
+        }
+        log("lost the control channel; opening it again");
+        thread::sleep(Duration::from_secs(2));
+    }
+}

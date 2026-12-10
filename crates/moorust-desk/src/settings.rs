@@ -1,4 +1,5 @@
-//! Settings: the system at a glance, time zone, background, network, accounts and power.
+//! Settings: the system at a glance, time zone, background, network, Bluetooth, accounts
+//! and power.
 
 use std::fs;
 use std::process::{Command, Stdio};
@@ -18,7 +19,7 @@ const W: i32 = 660;
 const H: i32 = 480;
 const SIDE: i32 = 130;
 const LEFT: i32 = SIDE + 16;
-const PAGES: [&str; 11] = ["About", "Time", "Screen", "Network", "Sound", "Users", "Timers", "Printers", "Update", "Backup", "Power"];
+const PAGES: [&str; 12] = ["About", "Time", "Screen", "Network", "Bluetooth", "Sound", "Users", "Timers", "Printers", "Update", "Backup", "Power"];
 /// For everybody; each user's own choice is in `~/.desk.conf`.
 pub const CONFIG: &str = "/etc/desk.conf";
 pub const BACKGROUNDS: [(&str, u32); 5] = [("Mint", 0x1f2b24), ("Blue", 0x1d2b3a), ("Purple", 0x2c2140), ("Grey", 0x2a2a2a), ("Red", 0x3a1d22)];
@@ -82,6 +83,7 @@ enum Do {
     TimerRemove,
     TimerLogs,
     AddTimer,
+    Bt(crate::bluetooth::Act),
     PickPrinter(String),
     SearchPrinters,
     PrinterStatus,
@@ -207,6 +209,7 @@ pub struct Settings {
     searching: bool,
     news: Option<(Sender<PrinterNews>, Receiver<PrinterNews>)>,
     waiting: usize,
+    bt: crate::bluetooth::Page,
 }
 
 fn side(i: usize) -> Rect {
@@ -295,6 +298,11 @@ impl Settings {
                 if self.found.is_empty() && !self.searching {
                     self.search_printers();
                 }
+                Vec::new()
+            }
+            "Bluetooth" => {
+                self.bt.look();
+                self.bt.refresh(&self.fields[MINE]);
                 Vec::new()
             }
             _ => Vec::new(),
@@ -464,6 +472,14 @@ impl Settings {
                     text(&mut out, 292 + i as i32 * 18, l.clone());
                 }
             }
+            "Bluetooth" => {
+                for item in self.bt.items(LEFT, width) {
+                    match item {
+                        crate::bluetooth::Item::Text(r, t) => out.push((r, Widget::Text(t))),
+                        crate::bluetooth::Item::Button(r, label, act, c) => out.push((r, Widget::Button(label, Do::Bt(act), c))),
+                    }
+                }
+            }
             "Sound" => {
                 text(&mut out, 16, self.lines.first().cloned().unwrap_or_default());
                 for (i, (label, what)) in [("Quieter", "-10"), ("Louder", "+10"), ("Mute", "mute"), ("Unmute", "unmute"), ("Test tone", "test")].into_iter().enumerate() {
@@ -497,7 +513,7 @@ impl Settings {
             }
         }
         // Changing the system takes an administrator's own password.
-        if !admin::am_root() && matches!(PAGES[self.page], "Time" | "Network" | "Users" | "Timers" | "Printers") {
+        if !admin::am_root() && matches!(PAGES[self.page], "Time" | "Network" | "Bluetooth" | "Users" | "Timers" | "Printers") {
             field(&mut out, H - 72, "Your password", MINE, true);
         }
         out
@@ -796,6 +812,11 @@ impl Settings {
                 }
                 self.report(r, "saved");
             }
+            Do::Bt(act) => {
+                if let Some(note) = self.bt.act(act, &mine) {
+                    self.message = note;
+                }
+            }
             Do::Power(how) => {
                 if self.armed.as_deref() != Some(how) {
                     self.armed = Some(how.into());
@@ -910,12 +931,25 @@ impl App for Settings {
     }
 
     fn tick(&self) -> Option<Duration> {
-        (self.waiting > 0).then(|| Duration::from_millis(200))
+        let printers = (self.waiting > 0).then(|| Duration::from_millis(200));
+        match (printers, self.bt.tick()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     fn ready(&mut self) -> bool {
-        let Some((_, rx)) = &self.news else { return false };
-        let mut changed = false;
+        let mut changed = self.bt.ready();
+        if changed {
+            if let Some(m) = self.bt.take_message() {
+                self.message = m;
+            }
+            // After pairing, connecting or removing: the paired list again.
+            if self.bt.take_stale() {
+                self.bt.refresh(&self.fields[MINE]);
+            }
+        }
+        let Some((_, rx)) = &self.news else { return changed };
         while let Ok(news) = rx.try_recv() {
             (self.waiting, changed) = (self.waiting.saturating_sub(1), true);
             match news {

@@ -1624,6 +1624,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "moorust-bt"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "moorust-desk"
 version = "0.1.0"
 dependencies = [

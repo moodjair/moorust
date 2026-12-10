@@ -395,6 +395,7 @@ fn supervise_forever(mut bootlog: bootlog::BootLog) -> ! {
     let mut services: Option<Child> = None;
     let mut confirming = false;
     let mut wireless: Option<Child> = None;
+    let mut bluetooth: Option<Child> = None;
     let mut sshd: Option<Child> = spawn_service("/bin/sshd");
     numlock_on();
     let mut shell: Option<Child> = spawn_console_shell();
@@ -424,6 +425,9 @@ fn supervise_forever(mut bootlog: bootlog::BootLog) -> ! {
         if wireless.as_mut().is_some_and(|c| !matches!(c.try_wait(), Ok(None))) {
             wireless = None;
         }
+        if bluetooth.as_mut().is_some_and(|c| !matches!(c.try_wait(), Ok(None))) {
+            bluetooth = None;
+        }
 
         reap_zombies();
         bootlog.tick();
@@ -433,6 +437,13 @@ fn supervise_forever(mut bootlog: bootlog::BootLog) -> ! {
             wireless = quiet(oom_score(&mut command("/bin/wifi"), OOM_HELPER).arg("daemon").env("PATH", "/bin"), "wifi")
                 .spawn()
                 .map_err(|e| eprintln!("[init] failed to start wifi: {}", e))
+                .ok();
+        }
+        // `bt on` makes /etc/bluetooth; the daemon keeps paired devices connected.
+        if bluetooth.is_none() && fs::metadata("/etc/bluetooth").is_ok() && fs::metadata("/bin/bt").is_ok() {
+            bluetooth = quiet(Command::new("/bin/bt").arg("daemon").env("PATH", "/bin"), "bluetooth")
+                .spawn()
+                .map_err(|e| eprintln!("[init] failed to start bt: {}", e))
                 .ok();
         }
         if services.is_none() {

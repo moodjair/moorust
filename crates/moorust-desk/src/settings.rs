@@ -10,12 +10,15 @@ use crate::keys::bytes_for;
 use crate::ui::{self, Rect};
 use crate::ipc;
 use crate::light;
+use moorust_desk::print;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::Duration;
 
 const W: i32 = 660;
 const H: i32 = 480;
 const SIDE: i32 = 130;
 const LEFT: i32 = SIDE + 16;
-const PAGES: [&str; 10] = ["About", "Time", "Screen", "Network", "Sound", "Users", "Timers", "Update", "Backup", "Power"];
+const PAGES: [&str; 11] = ["About", "Time", "Screen", "Network", "Sound", "Users", "Timers", "Printers", "Update", "Backup", "Power"];
 /// For everybody; each user's own choice is in `~/.desk.conf`.
 pub const CONFIG: &str = "/etc/desk.conf";
 pub const BACKGROUNDS: [(&str, u32); 5] = [("Mint", 0x1f2b24), ("Blue", 0x1d2b3a), ("Purple", 0x2c2140), ("Grey", 0x2a2a2a), ("Red", 0x3a1d22)];
@@ -34,7 +37,9 @@ const FILE: usize = 9;
 const TIMER_NAME: usize = 10;
 const TIMER_WHEN: usize = 11;
 const TIMER_COMMAND: usize = 12;
-const FIELDS: usize = 13;
+const PRINTER_NAME: usize = 13;
+const PRINTER_ADDRESS: usize = 14;
+const FIELDS: usize = 15;
 
 /// Change one `key=value` of the user's settings, keeping the others.
 pub fn save_setting(key: &str, value: &str) -> Result<(), String> {
@@ -77,6 +82,54 @@ enum Do {
     TimerRemove,
     TimerLogs,
     AddTimer,
+    PickPrinter(String),
+    SearchPrinters,
+    PrinterStatus,
+    TestPage,
+    DefaultPrinter,
+    RemovePrinter,
+    AddPrinter,
+}
+
+/// Answers from the network, which take seconds, arrive from threads.
+enum PrinterNews {
+    Found(Result<Vec<print::mdns::Found>, String>),
+    /// A short message and the lines to show under the list.
+    Said(String, Vec<String>),
+}
+
+/// A name for a found printer that `print add` takes: "HP LaserJet M110w (1A2B)" -> "hp-laserjet-m110w".
+fn printer_name(found: &str) -> String {
+    let base = found.split('(').next().unwrap_or(found).trim().to_lowercase();
+    let mut out = String::new();
+    for c in base.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+        } else if !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+    }
+    out.trim_end_matches('-').chars().take(32).collect::<String>().trim_end_matches('-').to_string()
+}
+
+fn printer_report(uri: &str) -> (String, Vec<String>) {
+    match print::client::printer_info(uri, &print::user()) {
+        Ok(info) => {
+            let reasons: Vec<String> = info.reasons().iter().map(|r| print::client::reason_text(r)).collect();
+            let mut lines = vec![
+                format!("{}: {}{}", info.model(), info.state(), if info.accepting() { "" } else { ", not accepting jobs" }),
+                if reasons.is_empty() { "No problems reported.".into() } else { format!("Problems: {}", reasons.join(", ")) },
+                format!("Paper: {}", info.media_default().unwrap_or_else(|| "?".into())),
+                format!("Colour: {}   Two-sided: {}", if info.color() { "yes" } else { "no" }, if info.duplex() { "yes" } else { "no" }),
+            ];
+            let supplies = info.supplies();
+            if !supplies.is_empty() {
+                lines.push(supplies.join(", "));
+            }
+            ("status read".into(), lines)
+        }
+        Err(e) => (e, Vec::new()),
+    }
 }
 
 /// A timed service, as the service manager keeps it (all readable without root).
@@ -146,6 +199,14 @@ pub struct Settings {
     sliding: bool,
     night: Option<light::Schedule>,
     strength: u32,
+    /// The Printers page: what the network answered, the chosen printer (by address),
+    /// what to show about it, and the channel threads report on.
+    found: Vec<print::mdns::Found>,
+    printer: String,
+    printer_lines: Vec<String>,
+    searching: bool,
+    news: Option<(Sender<PrinterNews>, Receiver<PrinterNews>)>,
+    waiting: usize,
 }
 
 fn side(i: usize) -> Rect {
@@ -228,6 +289,12 @@ impl Settings {
                 let value = |key: &str| config.lines().find_map(|l| l.strip_prefix(key).map(str::to_string)).unwrap_or_default();
                 self.night = Some(light::Schedule::parse(&value("nightlight=")));
                 self.strength = value("nightlight-strength=").trim().parse().unwrap_or(light::STRENGTH);
+                Vec::new()
+            }
+            "Printers" => {
+                if self.found.is_empty() && !self.searching {
+                    self.search_printers();
+                }
                 Vec::new()
             }
             _ => Vec::new(),
@@ -368,6 +435,35 @@ impl Settings {
                 button(&mut out, LEFT + 156, 338, 120, "Add timer", Do::AddTimer, ui::ACCENT);
                 text(&mut out, 372, "When: every 30m | at 02:00,14:30 | cron */5 * * * *".into());
             }
+            "Printers" => {
+                text(&mut out, 8, "Network printers need no driver (IPP Everywhere, AirPrint).".into());
+                let list = print::choices(&print::conf::Conf::load(), &self.found);
+                if list.is_empty() {
+                    text(&mut out, 34, if self.searching { "Searching the network...".into() } else { "None found: add one by its address below.".into() });
+                }
+                for (i, p) in list.iter().take(5).enumerate() {
+                    let y = 28 + i as i32 * 26;
+                    let label = format!("{}{}{}", if p.default { "* " } else { "" }, p.name, if p.saved { "" } else { " (found)" });
+                    button(&mut out, LEFT, y, width - 130, &label, Do::PickPrinter(p.uri.clone()), if p.uri == self.printer { ui::ACCENT } else { ui::BUTTON });
+                }
+                button(&mut out, LEFT + width - 120, 28, 120, if self.searching { "Searching" } else { "Search" }, Do::SearchPrinters, ui::BUTTON);
+                if let Some(p) = list.iter().find(|p| p.uri == self.printer) {
+                    button(&mut out, LEFT, 164, 90, "Status", Do::PrinterStatus, ui::BUTTON);
+                    button(&mut out, LEFT + 96, 164, 110, "Test page", Do::TestPage, ui::BUTTON);
+                    if p.saved {
+                        if !p.default {
+                            button(&mut out, LEFT + 212, 164, 110, "Default", Do::DefaultPrinter, ui::BUTTON);
+                        }
+                        button(&mut out, LEFT + 328, 164, 90, "Remove", Do::RemovePrinter, colour(self.armed.as_deref() == Some("printer")));
+                    }
+                }
+                field(&mut out, 198, "Name", PRINTER_NAME, false);
+                field(&mut out, 228, "Address", PRINTER_ADDRESS, false);
+                button(&mut out, LEFT + 156, 258, 130, "Save printer", Do::AddPrinter, ui::ACCENT);
+                for (i, l) in self.printer_lines.iter().take(5).enumerate() {
+                    text(&mut out, 292 + i as i32 * 18, l.clone());
+                }
+            }
             "Sound" => {
                 text(&mut out, 16, self.lines.first().cloned().unwrap_or_default());
                 for (i, (label, what)) in [("Quieter", "-10"), ("Louder", "+10"), ("Mute", "mute"), ("Unmute", "unmute"), ("Test tone", "test")].into_iter().enumerate() {
@@ -401,7 +497,7 @@ impl Settings {
             }
         }
         // Changing the system takes an administrator's own password.
-        if !admin::am_root() && matches!(PAGES[self.page], "Time" | "Network" | "Users" | "Timers") {
+        if !admin::am_root() && matches!(PAGES[self.page], "Time" | "Network" | "Users" | "Timers" | "Printers") {
             field(&mut out, H - 72, "Your password", MINE, true);
         }
         out
@@ -433,9 +529,21 @@ impl Settings {
         }
     }
 
+    /// Run `work` in a thread; what it returns shows up through `ready`.
+    fn in_background(&mut self, work: impl FnOnce() -> PrinterNews + Send + 'static) {
+        let tx = self.news.get_or_insert_with(channel).0.clone();
+        self.waiting += 1;
+        std::thread::spawn(move || drop(tx.send(work())));
+    }
+
+    fn search_printers(&mut self) {
+        self.searching = true;
+        self.in_background(|| PrinterNews::Found(print::mdns::browse(Duration::from_secs(3))));
+    }
+
     fn act(&mut self, what: Do) {
         let mine = self.fields[MINE].clone();
-        if !matches!(what, Do::DeleteUser | Do::Power(_) | Do::Restore | Do::TimerRemove) {
+        if !matches!(what, Do::DeleteUser | Do::Power(_) | Do::Restore | Do::TimerRemove | Do::RemovePrinter) {
             self.armed = None;
         }
         match what {
@@ -627,6 +735,67 @@ impl Settings {
                 }
                 self.report(r, "added");
             }
+            Do::PickPrinter(uri) => {
+                // A found printer fills in the form, ready to be saved under a short name.
+                if let Some(f) = self.found.iter().find(|f| f.uri() == uri) {
+                    self.fields[PRINTER_NAME] = printer_name(&f.name);
+                    self.fields[PRINTER_ADDRESS] = uri.clone();
+                }
+                self.printer_lines.clear();
+                self.printer = uri;
+            }
+            Do::SearchPrinters => {
+                if !self.searching {
+                    self.search_printers();
+                }
+            }
+            Do::PrinterStatus => {
+                let uri = self.printer.clone();
+                self.message = "asking the printer...".into();
+                self.in_background(move || {
+                    let (said, lines) = printer_report(&uri);
+                    PrinterNews::Said(said, lines)
+                });
+            }
+            Do::TestPage => {
+                let uri = self.printer.clone();
+                let name = print::choices(&print::conf::Conf::load(), &self.found).into_iter().find(|p| p.uri == uri).map_or_else(|| uri.clone(), |p| p.name);
+                self.message = "sending a test page...".into();
+                self.in_background(move || match print::test_page(&name, &uri) {
+                    Ok(id) => PrinterNews::Said(format!("test page sent (job {})", id), Vec::new()),
+                    Err(e) => PrinterNews::Said(e, Vec::new()),
+                });
+            }
+            Do::DefaultPrinter | Do::RemovePrinter => {
+                let conf = print::conf::Conf::load();
+                let Some((name, _)) = conf.printers.iter().find(|(_, u)| *u == self.printer) else { return };
+                let name = name.clone();
+                if what == Do::RemovePrinter && self.armed.as_deref() != Some("printer") {
+                    self.armed = Some("printer".into());
+                    self.message = format!("press again to remove {}", name);
+                    return;
+                }
+                self.armed = None;
+                let verb = if what == Do::RemovePrinter { "remove" } else { "default" };
+                let r = as_root(&mine, &["/bin/print", verb, &name], "");
+                self.report(r, "done");
+            }
+            Do::AddPrinter => {
+                let (name, address) = (self.fields[PRINTER_NAME].trim().to_string(), self.fields[PRINTER_ADDRESS].trim().to_string());
+                if !print::conf::valid_name(&name) || address.is_empty() {
+                    self.message = "give a short name (letters, digits, -) and the address".into();
+                    return;
+                }
+                let r = as_root(&mine, &["/bin/print", "add", &name, &address], "");
+                if r.is_ok() {
+                    if let Ok(uri) = print::client::normalize(&address) {
+                        self.printer = uri;
+                    }
+                    self.fields[PRINTER_NAME].clear();
+                    self.fields[PRINTER_ADDRESS].clear();
+                }
+                self.report(r, "saved");
+            }
             Do::Power(how) => {
                 if self.armed.as_deref() != Some(how) {
                     self.armed = Some(how.into());
@@ -738,6 +907,29 @@ impl App for Settings {
                 self.message = save_setting("brightness", &percent.to_string()).map_or_else(|e| e, |()| "brightness saved".into());
             }
         }
+    }
+
+    fn tick(&self) -> Option<Duration> {
+        (self.waiting > 0).then(|| Duration::from_millis(200))
+    }
+
+    fn ready(&mut self) -> bool {
+        let Some((_, rx)) = &self.news else { return false };
+        let mut changed = false;
+        while let Ok(news) = rx.try_recv() {
+            (self.waiting, changed) = (self.waiting.saturating_sub(1), true);
+            match news {
+                PrinterNews::Found(Ok(found)) => (self.found, self.searching) = (found, false),
+                PrinterNews::Found(Err(e)) => (self.message, self.searching) = (e, false),
+                PrinterNews::Said(said, lines) => {
+                    self.message = said;
+                    if !lines.is_empty() {
+                        self.printer_lines = lines;
+                    }
+                }
+            }
+        }
+        changed
     }
 
     fn scroll(&mut self, steps: i32) {

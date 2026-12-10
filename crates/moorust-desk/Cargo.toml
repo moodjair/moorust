@@ -21,3 +21,5 @@ vte = "0.13"
 moorust-sound = { path = "../moorust-sound" }
 symphonia = { version = "0.6", default-features = false, features = ["mp3", "ogg", "vorbis", "flac", "wav", "pcm", "adpcm"] }
 hayro = "0.10"
+# IPP to printers is HTTP (and HTTPS for ipps://).
+moorust-fetch = { path = "../moorust-fetch" }

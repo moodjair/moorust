@@ -41,7 +41,7 @@ pub struct Editor {
     sought: String,
 }
 
-const BUTTONS: [&str; 4] = ["Open", "Save", "Save as", "New"];
+const BUTTONS: [&str; 5] = ["Open", "Save", "Save as", "New", "Print"];
 
 fn buttons() -> Vec<Rect> {
     ui::row(8, 4, &BUTTONS)
@@ -49,7 +49,7 @@ fn buttons() -> Vec<Rect> {
 
 impl Editor {
     pub fn new(path: Option<&str>) -> Editor {
-        let mut e = Editor { path: path.unwrap_or("").into(), lines: vec![Vec::new()], at: (0, 0), top: 0, left: 0, changed: false, dialog: None, message: "Ctrl+O opens, Ctrl+S saves".into(), close_warned: false, locked: false, cols: COLS, rows: ROWS, mark: None, dragging: false, undo: Vec::new(), typing: false, finding: None, sought: String::new() };
+        let mut e = Editor { path: path.unwrap_or("").into(), lines: vec![Vec::new()], at: (0, 0), top: 0, left: 0, changed: false, dialog: None, message: "Ctrl+O opens, Ctrl+S saves, Ctrl+P prints".into(), close_warned: false, locked: false, cols: COLS, rows: ROWS, mark: None, dragging: false, undo: Vec::new(), typing: false, finding: None, sought: String::new() };
         if let Some(p) = path {
             match fs::metadata(p) {
                 Ok(m) if !m.is_file() || m.len() > LIMIT => (e.locked, e.message) = (true, "not a text file, or over 2 MiB".into()),
@@ -96,6 +96,27 @@ impl Editor {
 
     fn open(&mut self) {
         self.dialog = Some((Dialog::open(&self.here(), &[]), false));
+    }
+
+    /// Ctrl+P: the saved file as it is, or the text on screen through a temporary copy
+    /// (which the print dialog removes when it closes).
+    fn print(&mut self) {
+        let title = self.path.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("untitled").to_string();
+        let file = if !self.path.is_empty() && !self.changed && !self.locked {
+            self.path.clone()
+        } else {
+            let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
+            let copy = format!("{}/print-{}-{}.txt", dir, std::process::id(), self.undo.len());
+            if let Err(e) = fs::write(&copy, self.text()) {
+                self.message = format!("cannot print: {}", e);
+                return;
+            }
+            copy
+        };
+        let temp = file != self.path;
+        if let Err(e) = crate::printdlg::launch(&file, &title, temp) {
+            self.message = e;
+        }
     }
 
     /// What the dialog ended with.
@@ -284,6 +305,7 @@ impl Editor {
             }
             [6] => return self.finding = Some(self.sought.clone()),
             [15] => return self.open(),
+            [16] => return self.print(),
             [7] => return self.find(),
             _ => {}
         }
@@ -442,6 +464,7 @@ impl App for Editor {
                 0 => self.open(),
                 1 => self.save(),
                 2 => self.save_as(),
+                4 => self.print(),
                 _ if self.changed => self.message = "save first".into(),
                 _ => *self = Editor::new(None),
             }

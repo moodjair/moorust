@@ -29,8 +29,13 @@ pub struct Picture {
 pub fn decode(path: &str) -> Result<Picture, String> {
     let mut bytes = Vec::new();
     File::open(path).and_then(|mut f| f.read_to_end(&mut bytes)).map_err(|e| e.to_string())?;
+    decode_bytes(&bytes)
+}
+
+/// The same, from the file's bytes already read (printing has them in memory).
+pub fn decode_bytes(bytes: &[u8]) -> Result<Picture, String> {
     if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
-        let mut decoder = png::Decoder::new(&bytes[..]);
+        let mut decoder = png::Decoder::new(bytes);
         decoder.set_transformations(png::Transformations::normalize_to_color8());
         let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
         if reader.info().width as usize * reader.info().height as usize > MAX_PIXELS {
@@ -60,7 +65,7 @@ pub fn decode(path: &str) -> Result<Picture, String> {
         return Ok(Picture { width, height, rgb });
     }
     if bytes.starts_with(&[0xff, 0xd8]) {
-        let mut decoder = zune_jpeg::JpegDecoder::new(&bytes[..]);
+        let mut decoder = zune_jpeg::JpegDecoder::new(bytes);
         decoder.decode_headers().map_err(|e| format!("{:?}", e))?;
         if decoder.info().is_some_and(|i| i.width as usize * i.height as usize > MAX_PIXELS) {
             return Err("the picture is too large".into());

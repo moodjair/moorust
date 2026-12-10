@@ -18,6 +18,7 @@ mod output;
 mod panel;
 mod pdf;
 mod play;
+mod printdlg;
 mod server;
 mod session;
 mod settings;
@@ -34,7 +35,13 @@ use std::process::Command;
 
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // `/bin/print` is a link to this program.
+    if std::env::args().next().is_some_and(|a| a.rsplit('/').next() == Some("print")) {
+        return moorust_desk::print::cli::run(&args);
+    }
     match args.first().map(String::as_str) {
+        Some("print") => moorust_desk::print::cli::run(&args[1..]),
+        Some("print-dialog") => printdlg::run(&args[1..]),
         Some("term") => term::run(args.get(1).map(String::as_str)),
         Some("files") => app::run(&mut files::Files::new(args.get(1).map(String::as_str))),
         Some("edit") => app::run(&mut editor::Editor::new(args.get(1).map(String::as_str))),

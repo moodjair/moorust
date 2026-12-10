@@ -271,7 +271,7 @@ def desktop():
         key('alt-f4')
 
         type_text('desk settings &\n', 4)  # window 3, its content at (156, 144)
-        click(220, 325)                    # Users
+        click(220, 357)                    # Users
         click(556, 252, 0.5)
         type_text('siti')
         click(556, 282, 0.5)
@@ -281,7 +281,7 @@ def desktop():
         screen('users')
         click(696, 312, 6)                 # Add user
         expect(vm, 'settings: add a user', 'grep -c ^siti: /etc/passwd; ls /etc/ssh', 'password.siti')
-        click(220, 357)                    # Timers
+        click(220, 389)                    # Timers
         click(556, 404, 0.5)
         type_text('gui')
         click(556, 434, 0.5)
@@ -392,7 +392,7 @@ def desktop():
         screen('files-search')
         key('ret', wait=1)
         key('ret', wait=4)
-        expect(vm, 'files: search finds a file two folders down', 'ps | grep "[d]esk edit"', 'dalam/lebih/cari-saya.txt')
+        expect(vm, 'files: search finds a file two folders down', 'ps | grep " [e]dit /"', 'dalam/lebih/cari-saya.txt')
         key('alt-f4', wait=2)               # the editor, the files, the terminal from the menu
         key('alt-f4', wait=2)
         key('alt-f4', wait=2)

@@ -35,6 +35,7 @@ fn run() -> Result<(), String> {
         Some("tasks") => app::run(&mut tasks::Tasks::new()),
         Some("kill") => tasks::kill_command(&args[1..]),
         Some("screenshot") => ipc::screenshot(),
+        Some("open") => ipc::open_remote(&args[1..]),
         Some("save-png") => screenshot::save(&args[1..]),
         Some("network") => app::run(&mut network::Network::new()),
         Some("store") => app::run(&mut store::Store::new()),

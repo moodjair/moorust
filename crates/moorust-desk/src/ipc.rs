@@ -33,12 +33,29 @@ pub fn eject(device: &str) -> Result<(), String> {
 /// Ask the desktop running now to save a screenshot into its user's Pictures. Run as
 /// root (over SSH, for example), it finds the session by itself.
 pub fn screenshot() -> Result<(), String> {
+    any_session(b"shot")
+}
+
+/// Ask the running desktop, from outside it (over SSH, for example), to open an application.
+pub fn open_remote(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err("usage: desk open APP [ARGUMENT]".into());
+    }
+    let mut message = String::from("open");
+    for a in args {
+        message.push('\0');
+        message.push_str(a);
+    }
+    any_session(message.as_bytes())
+}
+
+fn any_session(message: &[u8]) -> Result<(), String> {
     let mut sockets: Vec<std::path::PathBuf> = std::fs::read_dir("/run/user").into_iter().flatten().flatten().map(|e| e.path().join("desk.sock")).filter(|p| p.exists()).collect();
     if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
         sockets.insert(0, std::path::Path::new(&dir).join("desk.sock"));
     }
     for path in sockets {
-        if UnixDatagram::unbound().and_then(|s| s.send_to(b"shot", &path)).is_ok() {
+        if UnixDatagram::unbound().and_then(|s| s.send_to(message, &path)).is_ok() {
             return Ok(());
         }
     }

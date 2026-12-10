@@ -15,6 +15,7 @@ use wayland_server::protocol::{
 };
 use wayland_server::{Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, New, Resource};
 
+mod osk;
 mod primary;
 mod proto;
 mod touch;
@@ -60,7 +61,8 @@ const MENU: [(&str, &[&str]); 18] = [
     ("Log out", &["logout"]),
 ];
 /// Shortcuts on the panel, and the icons on the desktop.
-const QUICK: [(&str, &str); 4] = [("files", "folder"), ("browser", "browser"), ("term", "term"), ("edit", "edit")];
+/// The last one opens and closes the on-screen keyboard.
+const QUICK: [(&str, &str); 5] = [("files", "folder"), ("browser", "browser"), ("term", "term"), ("edit", "edit"), ("osk", "keyboard")];
 const ICONS: [(&str, &[&str], &str); 6] = [
     ("Computer", &["files", "/"], "computer"),
     ("Home", &["files"], "home"),
@@ -254,6 +256,8 @@ struct State {
     /// Typed into the open menu to find an entry.
     search: String,
     battery: Option<(u32, bool)>,
+    /// The on-screen keyboard.
+    osk: osk::Osk,
 }
 
 struct Quiet;
@@ -296,6 +300,7 @@ impl State {
         self.dirty = true;
         self.offer_selection();
         self.offer_primary();
+        self.osk_focus();
     }
 
     fn raise(&mut self, i: usize) {
@@ -625,6 +630,10 @@ impl State {
             self.lock_screen();
             return;
         }
+        if args == ["osk"] {
+            self.osk_toggle();
+            return;
+        }
         let Some(session) = &self.session else { return };
         match session.launch(args) {
             Ok(child) => self.children.push(child),
@@ -834,7 +843,7 @@ impl State {
         }
         let target = if self.held {
             self.inside.clone()
-        } else if self.menu || y >= self.screen.1 - PANEL_H {
+        } else if self.menu || y >= self.screen.1 - PANEL_H || self.osk_covers(x, y) {
             None
         } else {
             self.hit(x, y).map(|h| h.0)
@@ -872,7 +881,7 @@ impl State {
         self.dirty = true;
         if self.greeting() {
             if down && code == 0x110 {
-                let choice = self.greeter.click(self.screen, x, y);
+                let choice = self.greeter.click(self.osk_free(), x, y);
                 self.choose(choice);
             }
             return;
@@ -1235,6 +1244,10 @@ impl State {
             }
             Event::Button { code, down, touch } => {
                 self.touch = touch;
+                // The on-screen keyboard first: a finger on it is no gesture for a window.
+                if self.osk_button(code, down) {
+                    return;
+                }
                 if touch && code == 0x110 {
                     self.finger(down);
                 } else {
@@ -1277,7 +1290,10 @@ impl State {
         if !down {
             let Some(p) = self.press.take() else { return self.button(0x110, false) };
             match p.gesture {
-                touch::Gesture::Pending => self.click_at(p.at, 0x110),
+                touch::Gesture::Pending => {
+                    self.click_at(p.at, 0x110);
+                    self.osk_tapped(p.at);
+                }
                 touch::Gesture::Drag => self.button(0x110, false),
                 touch::Gesture::Scroll | touch::Gesture::Long => {}
             }
@@ -1357,14 +1373,16 @@ impl State {
             }
         }
         self.follow_resize();
+        self.osk_tick();
     }
 
     /// How long the main loop may sleep: less while a finger may become a long press.
     fn wait_ms(&self) -> i32 {
-        match &self.press {
+        let wait = match &self.press {
             Some(p) if p.gesture == touch::Gesture::Pending => (touch::LONG_MS.saturating_sub(p.when.elapsed().as_millis()) as i32).clamp(1, 1000),
             _ => 1000,
-        }
+        };
+        self.osk_wait().map_or(wait, |k| k.min(wait))
     }
 
     fn draw(&mut self, c: &mut Canvas) {
@@ -1378,7 +1396,10 @@ impl State {
             c.fill(0, y, w, 1, lift(16) | lift(8) | lift(0));
         }
         if self.greeting() {
-            self.greeter.draw(c);
+            // With the on-screen keyboard up, the login screen fits into what is left above it.
+            let free = self.osk_free().1;
+            self.greeter.draw(&mut Canvas { px: &mut c.px[..(w * free) as usize], w, h: free });
+            self.draw_osk(c);
             self.draw_notes(c);
             self.draw_pointer(c);
             return;
@@ -1539,6 +1560,7 @@ impl State {
         }
         c.fill(sx + 13, top + 12, 2, 10, 0xdadada);
         c.fill(sx + 17, top + 9, 2, 16, 0xdadada);
+        self.draw_osk(c);
         if self.menu {
             let mt = self.menu_top();
             c.shadow(0, mt - MENU_HEAD, MENU_W, top - mt + MENU_HEAD, 10);
@@ -2123,6 +2145,7 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
     dh.create_global::<State, wl_seat::WlSeat, _>(5, ());
     dh.create_global::<State, xdg_wm_base::XdgWmBase, _>(3, ());
     proto::globals(&dh);
+    osk::globals(&dh);
 
     let mut screen = (output.width, output.height);
     let mut state = State {
@@ -2172,6 +2195,7 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
         popup: None,
         search: String::new(),
         battery: panel::battery(),
+        osk: osk::Osk::default(),
     };
     // Typed at the console, it is the console's root. At boot, ask who is there, unless
     // there is only an open root account.

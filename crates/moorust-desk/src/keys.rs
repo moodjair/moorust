@@ -36,6 +36,29 @@ const ROWS: [Rows; 3] = [
     ],
 ];
 
+/// The layout in use now, as an index into `LAYOUTS`.
+pub fn layout() -> usize {
+    LAYOUT.load(Ordering::Relaxed)
+}
+
+/// The character a key of the main block types in a layout, plain or with Shift.
+pub fn label_in(layout: usize, code: u32, shift: bool) -> Option<char> {
+    let rows = ROWS.get(layout)?;
+    rows.iter().find_map(|&(first, plain, shifted)| {
+        let i = code.checked_sub(first)? as usize;
+        if shift { shifted.chars().nth(i) } else { plain.chars().nth(i) }
+    })
+}
+
+/// The key that types a character in a layout, and whether it takes Shift.
+pub fn find_in(layout: usize, c: char) -> Option<(u32, bool)> {
+    let rows = ROWS.get(layout)?;
+    rows.iter().find_map(|&(first, plain, shifted)| {
+        let at = |s: &str| s.chars().position(|k| k == c).map(|i| first + i as u32);
+        at(plain).map(|code| (code, false)).or_else(|| at(shifted).map(|code| (code, true)))
+    })
+}
+
 /// What a key sends to the program.
 pub fn bytes_for(code: u32, mods: u32, locked: u32, app_cursor: bool) -> Vec<u8> {
     let (shift, ctrl, alt) = (mods & 1 != 0, mods & 4 != 0, mods & 8 != 0);
@@ -105,7 +128,18 @@ pub fn bytes_for(code: u32, mods: u32, locked: u32, app_cursor: bool) -> Vec<u8>
 
 #[cfg(test)]
 mod tests {
-    use super::bytes_for;
+    use super::{bytes_for, find_in, label_in};
+
+    #[test]
+    fn labels_and_finding() {
+        assert_eq!(label_in(0, 16, false), Some('q'));
+        assert_eq!(label_in(0, 2, true), Some('!'));
+        assert_eq!(label_in(1, 16, false), Some('\''));
+        assert_eq!(find_in(0, '!'), Some((2, true)));
+        assert_eq!(find_in(0, 'h'), Some((35, false)));
+        assert_eq!(find_in(1, 'h'), Some((36, false)));
+        assert_eq!(find_in(0, ' '), Some((57, false)));
+    }
 
     #[test]
     fn keys() {

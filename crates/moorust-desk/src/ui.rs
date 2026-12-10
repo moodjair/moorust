@@ -195,6 +195,17 @@ pub fn icon(c: &mut Canvas, kind: &str, x: i32, y: i32, s: i32) {
                 c.fill(x + p(11), y + p(k), p(18), p(2).max(1), colour);
             }
         }
+        "keyboard" => {
+            // A keyboard seen from above: three rows of keys and a space bar.
+            c.round(x + p(2), y + p(9), p(36), p(23), p(3), 0xb5b5b5);
+            c.round(x + p(3), y + p(10), p(34), p(21), p(2), 0x3a3a3a);
+            for r in 0..3 {
+                for k in 0..7 {
+                    c.fill(x + p(6 + k * 4), y + p(13 + r * 4), p(3).max(1), p(3).max(1), 0xdadada);
+                }
+            }
+            c.fill(x + p(11), y + p(26), p(18), p(3).max(1), 0xdadada);
+        }
         "lock" => {
             c.round(x + p(13), y + p(6), p(14), p(18), p(7), 0xb5b5b5);
             c.round(x + p(16), y + p(9), p(8), p(15), p(4), 0x2f2f2f);

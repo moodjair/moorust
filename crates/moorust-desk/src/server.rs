@@ -17,9 +17,12 @@ use wayland_server::{Client, DataInit, Dispatch, Display, DisplayHandle, GlobalD
 
 mod history;
 mod osk;
+mod cliphist;
+mod dnd;
 mod primary;
 mod proto;
 mod touch;
+mod workspace;
 
 use crate::canvas::{glyph_w, Canvas, GLYPH_H};
 use crate::input::{self, Event};
@@ -93,6 +96,8 @@ enum Popup {
     Desktop(i32, i32),
     /// The notifications kept: `State::history`, from `State::notes_top`.
     Notes,
+    /// The clipboard history (Super+V).
+    Clips,
 }
 const QUICK_W: i32 = 34;
 /// The bell of the notifications, left of the clock.
@@ -129,6 +134,8 @@ struct Window {
     restore: Option<(i32, i32, i32, i32)>,
     /// The application asked for one size only.
     fixed: bool,
+    /// The workspace it is on.
+    desk: usize,
 }
 
 /// A window being resized: by which edges, from where the pointer started, the window's
@@ -335,7 +342,7 @@ impl State {
     fn window_at(&self, x: i32, y: i32) -> Option<(usize, bool)> {
         self.windows.iter().enumerate().rev().find_map(|(i, w)| {
             let (ww, wh) = Self::size_of(&w.surface);
-            (!w.minimized && ww > 0 && x >= w.x && x < w.x + ww && y >= w.y - TITLE_H && y < w.y + wh).then_some((i, y < w.y))
+            (!w.minimized && w.desk == self.ext.desks.current && ww > 0 && x >= w.x && x < w.x + ww && y >= w.y - TITLE_H && y < w.y + wh).then_some((i, y < w.y))
         })
     }
 
@@ -348,7 +355,7 @@ impl State {
         let band = if self.touch { touch::TOUCH_BAND } else { touch::BAND };
         for (i, w) in self.windows.iter().enumerate().rev() {
             let (ww, wh) = Self::size_of(&w.surface);
-            if w.minimized || ww <= 0 {
+            if w.minimized || w.desk != self.ext.desks.current || ww <= 0 {
                 continue;
             }
             let frame = touch::Frame { x: w.x, y: w.y - TITLE_H, w: ww, h: wh + TITLE_H, title: TITLE_H };
@@ -435,21 +442,24 @@ impl State {
     fn minimize(&mut self, i: usize) {
         self.windows[i].minimized = true;
         if self.focus.as_ref() == Some(&self.windows[i].surface) {
-            let next = self.windows.iter().rev().find(|w| !w.minimized).map(|w| w.surface.clone());
+            let current = self.ext.desks.current;
+            let next = self.windows.iter().rev().find(|w| !w.minimized && w.desk == current).map(|w| w.surface.clone());
             self.focus_on(next);
         }
         self.dirty = true;
     }
 
-    /// Windows in the order the task list shows them: as they were opened.
+    /// Windows in the order the task list shows them: as they were opened, those of the
+    /// current workspace only.
     fn tasks(&self) -> Vec<usize> {
-        let mut order: Vec<usize> = (0..self.windows.len()).collect();
+        let desks: Vec<usize> = self.windows.iter().map(|w| w.desk).collect();
+        let mut order = workspace::listed(&desks, self.ext.desks.current);
         order.sort_by_key(|&i| self.windows[i].toplevel.id().protocol_id());
         order
     }
 
     fn task_width(&self) -> i32 {
-        TASK_W.min((self.screen.0 - self.tasks_left() - self.right_w() - 10) / (self.windows.len() as i32).max(1))
+        TASK_W.min((self.screen.0 - self.tasks_left() - self.right_w() - workspace::SWITCH_W - 10) / (self.tasks().len() as i32).max(1))
     }
 
     /// The status area at the right end of the panel.
@@ -482,6 +492,7 @@ impl State {
                 let h = NOTE_LIST + rows * POP_ROW + 6 + POP_ROW + 8;
                 ui::Rect { x: (w - NOTE_W - 6).max(0), y: (top - h - 6).max(0), w: NOTE_W.min(w), h }
             }
+            Popup::Clips => self.clips_rect(),
         }
     }
 
@@ -576,6 +587,7 @@ impl State {
                     self.notes_top = 0;
                 }
             }
+            Popup::Clips => self.clips_click(x, y),
         }
     }
 
@@ -631,6 +643,7 @@ impl State {
         let step = |level: u32| (level as i32 - steps * 5).clamp(0, 100) as u32;
         match self.popup {
             Some(Popup::Volume(level, muted)) => self.set_volume(step(level), muted),
+            Some(Popup::Clips) => self.clips_wheel(steps),
             Some(Popup::Network) if self.popup_rect(Popup::Network).has(x, y) => {
                 let most = self.wifi.found.len().saturating_sub(NET_ROWS as usize) as i64;
                 self.wifi.top = (self.wifi.top as i64 + steps as i64).clamp(0, most) as usize;
@@ -671,6 +684,10 @@ impl State {
     }
 
     fn activate(&mut self, i: usize) {
+        // A window on another workspace is brought up there.
+        if !self.on_current(i) {
+            self.switch_desk(self.windows[i].desk, None);
+        }
         self.windows[i].minimized = false;
         self.raise(i);
     }
@@ -849,6 +866,8 @@ impl State {
         self.history = history::History::default();
         self.brightness_save = None;
         self.read_night_light();
+        // The next one to log in must not see what this user copied.
+        self.ext.clips.clear();
         (self.menu, self.drag, self.resize, self.held, self.dirty) = (false, None, None, false, true);
         // With only an open root account there is nothing to log in to.
         let alone = moorust_users::all().len() == 1 && !moorust_users::has_password("root");
@@ -866,7 +885,8 @@ impl State {
                 // Only the one who locked it opens it again.
                 if self.session.as_ref().is_some_and(|s| s.user.uid == user.uid) {
                     (self.screen_locked, self.last_input) = (false, Instant::now());
-                    let top = self.windows.iter().rev().find(|w| !w.minimized).map(|w| w.surface.clone());
+                    let current = self.ext.desks.current;
+                    let top = self.windows.iter().rev().find(|w| !w.minimized && w.desk == current).map(|w| w.surface.clone());
                     self.focus_on(top);
                 }
             }
@@ -922,6 +942,9 @@ impl State {
     fn pointer_moved(&mut self) {
         let (x, y) = self.pointer;
         self.dirty = true;
+        if self.dragging() {
+            return self.drag_motion();
+        }
         if self.sliding {
             self.slide();
             return;
@@ -1006,6 +1029,16 @@ impl State {
     fn button(&mut self, code: u32, down: bool) {
         let (x, y) = self.pointer;
         self.dirty = true;
+        // During drag and drop the release drops; behind the lock the drag is given up.
+        if self.dragging() {
+            if !self.greeting() {
+                if !down {
+                    self.drop_drag();
+                }
+                return;
+            }
+            self.end_drag();
+        }
         if self.greeting() {
             if down && code == 0x110 {
                 let choice = self.greeter.click(self.osk_free(), x, y);
@@ -1110,6 +1143,9 @@ impl State {
                         let (level, muted) = panel::volume().unwrap_or((0, false));
                         self.popup = Some(Popup::Volume(level, muted));
                     }
+                    return;
+                }
+                if self.switcher_click(x) {
                     return;
                 }
                 if self.battery.is_some() && x >= w - self.right_w() - 6 {
@@ -1264,9 +1300,13 @@ impl State {
                 self.quit = true;
                 return;
             }
-            // Alt+Tab walks the windows, Alt+F4 closes one.
-            if code == 15 && self.mods & 8 != 0 && !self.windows.is_empty() {
-                self.activate(0);
+            // Workspaces, and the clipboard history.
+            if self.desk_key(code) || self.clips_key(code) {
+                return;
+            }
+            // Alt+Tab walks the windows of the workspace, Alt+F4 closes one.
+            if code == 15 && self.mods & 8 != 0 {
+                self.alt_tab();
                 return;
             }
             if code == 62 && self.mods & 8 != 0 {
@@ -1518,6 +1558,8 @@ impl State {
         }
         self.follow_resize();
         self.osk_tick();
+        self.desk_tick();
+        self.clip_tick();
     }
 
     /// How long the main loop may sleep: less while a finger may become a long press.
@@ -1526,7 +1568,7 @@ impl State {
             Some(p) if p.gesture == touch::Gesture::Pending => (touch::LONG_MS.saturating_sub(p.when.elapsed().as_millis()) as i32).clamp(1, 1000),
             _ => 1000,
         };
-        self.osk_wait().map_or(wait, |k| k.min(wait))
+        self.osk_wait().map_or(wait, |k| k.min(wait)).min(self.desk_wait_ms())
     }
 
     fn draw(&mut self, c: &mut Canvas) {
@@ -1558,7 +1600,7 @@ impl State {
             c.text(lx + 1, y + 50, label, 0x000000);
             c.text(lx, y + 49, label, 0xffffff);
         }
-        for win in self.windows.iter().filter(|w| !w.minimized) {
+        for win in self.windows.iter().filter(|w| !w.minimized && w.desk == self.ext.desks.current) {
             let (iw, ih) = Self::size_of(&win.surface);
             if iw == 0 {
                 continue;
@@ -1662,6 +1704,7 @@ impl State {
         }
         draw_bell(c, bell + 7, top + 8, self.history.quiet, self.history.unread() > 0);
         c.text(w - 10 - self.clock.len() as i32 * glyph_w(), top + 9, &self.clock, 0xdadada);
+        self.draw_switcher(c);
         if let Some((level, charging)) = self.battery {
             // A battery outline filled to its charge; red when low.
             let bx = w - self.right_w() + 4;
@@ -1768,7 +1811,9 @@ impl State {
                 c.fill(a, b, cw.max(1), ch.max(1), 0xffd75f);
             }
         }
+        self.draw_desk_label(c);
         self.draw_notes(c);
+        self.draw_drag(c);
         self.draw_pointer(c);
     }
 
@@ -1825,6 +1870,7 @@ impl State {
             }
             Popup::Network => self.draw_network(c, r),
             Popup::Notes => self.draw_history(c, r),
+            Popup::Clips => self.draw_clips(c, r),
             Popup::Desktop(..) => {
                 for (k, label) in DESKTOP_MENU.iter().enumerate() {
                     let y = r.y + 4 + k as i32 * ITEM_H;
@@ -2142,6 +2188,9 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for State {
                     }
                     if first {
                         if let Some(i) = state.windows.iter().position(|w| &w.surface == surface) {
+                            // It shows up where the user is now, even if they switched
+                            // while it was starting.
+                            state.windows[i].desk = state.ext.desks.current;
                             state.raise(i);
                         }
                     }
@@ -2274,7 +2323,7 @@ impl Dispatch<xdg_surface::XdgSurface, wl_surface::WlSurface> for State {
                 // Size 0x0: the client chooses its own.
                 toplevel.configure(0, 0, Vec::new());
                 xdg.configure(state.serial());
-                state.windows.push(Window { toplevel, xdg: xdg.clone(), surface: surface.clone(), title: "Window".into(), x: 60 + step * 32, y: 60 + step * 28, minimized: false, restore: None, fixed: false });
+                state.windows.push(Window { toplevel, xdg: xdg.clone(), surface: surface.clone(), title: "Window".into(), x: 60 + step * 32, y: 60 + step * 28, minimized: false, restore: None, fixed: false, desk: state.ext.desks.current });
             }
             xdg_surface::Request::GetPopup { id, parent, positioner } => {
                 state.get_popup(xdg, surface, id, parent, &positioner, init);
@@ -2320,7 +2369,8 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
 
     fn destroyed(state: &mut Self, _: ClientId, toplevel: &xdg_toplevel::XdgToplevel, _: &()) {
         state.windows.retain(|w| &w.toplevel != toplevel);
-        let next = state.windows.last().map(|w| w.surface.clone());
+        let current = state.ext.desks.current;
+        let next = state.windows.iter().rev().find(|w| !w.minimized && w.desk == current).map(|w| w.surface.clone());
         if state.focus.as_ref().is_some_and(|f| !state.windows.iter().any(|w| &w.surface == f)) {
             state.focus = None;
             state.focus_on(next);

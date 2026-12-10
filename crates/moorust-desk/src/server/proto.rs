@@ -64,6 +64,11 @@ pub struct Extra {
     /// The clipboard file's time when the focused application was last given a selection.
     pub offered: Option<SystemTime>,
     pub primary: super::primary::Primary,
+    /// Kept here, beside the clipboard, so that the compositor's state needs no new fields:
+    /// the workspaces, the clipboard history and a drag in progress.
+    pub desks: super::workspace::Desks,
+    pub clips: super::cliphist::History,
+    pub dnd: super::dnd::Dnd,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -237,7 +242,7 @@ impl State {
         self.ext.cursor = None;
     }
 
-    fn clip_path(&self) -> Option<(String, u32, u32)> {
+    pub(super) fn clip_path(&self) -> Option<(String, u32, u32)> {
         self.session.as_ref().map(|s| (format!("/run/user/{}/desk-clipboard", s.user.uid), s.user.uid, s.user.gid))
     }
 
@@ -302,11 +307,21 @@ impl State {
                     source.send(mime.to_string(), write.as_fd());
                     drop(write);
                     let bridged = self.ext.bridged.clone();
+                    // The clipboard history gets the text too, unless it is a password or
+                    // the login screen or the lock is up.
+                    let history = (!self.greeting() && !super::cliphist::secret(&mimes)).then(|| self.ext.clips.inbox());
                     std::thread::spawn(move || {
                         let text = read_all(read);
-                        if !text.is_empty() && std::fs::write(&path, &text).is_ok() {
-                            let _ = std::os::unix::fs::chown(&path, Some(uid), Some(gid));
-                            if let Ok(mut b) = bridged.lock() {
+                        if let (Some(inbox), Ok(t)) = (history, std::str::from_utf8(&text)) {
+                            if let Ok(mut inbox) = inbox.lock() {
+                                inbox.push(t.to_string());
+                            }
+                        }
+                        // Held while writing, so that the history does not take this write
+                        // for one of the desktop's own applications copying.
+                        if let Ok(mut b) = bridged.lock() {
+                            if !text.is_empty() && std::fs::write(&path, &text).is_ok() {
+                                let _ = std::os::unix::fs::chown(&path, Some(uid), Some(gid));
                                 *b = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
                             }
                         }
@@ -789,17 +804,28 @@ impl Dispatch<wl_data_device_manager::WlDataDeviceManager, ()> for State {
 }
 
 impl Dispatch<wl_data_source::WlDataSource, Mutex<Vec<String>>> for State {
-    fn request(_: &mut Self, _: &Client, _: &wl_data_source::WlDataSource, request: wl_data_source::Request, mimes: &Mutex<Vec<String>>, _: &DisplayHandle, _: &mut DataInit<'_, Self>) {
-        if let wl_data_source::Request::Offer { mime_type } = request {
-            if let Ok(mut m) = mimes.lock() {
-                if m.len() < 64 {
-                    m.push(mime_type);
+    fn request(state: &mut Self, _: &Client, source: &wl_data_source::WlDataSource, request: wl_data_source::Request, mimes: &Mutex<Vec<String>>, _: &DisplayHandle, _: &mut DataInit<'_, Self>) {
+        match request {
+            wl_data_source::Request::Offer { mime_type } => {
+                if let Ok(mut m) = mimes.lock() {
+                    if m.len() < 64 {
+                        m.push(mime_type);
+                    }
                 }
             }
+            wl_data_source::Request::SetActions { dnd_actions } => {
+                let bits = match dnd_actions {
+                    WEnum::Value(a) => a.bits(),
+                    WEnum::Unknown(a) => a,
+                };
+                state.ext.dnd.set_source_actions(source, bits);
+            }
+            _ => {}
         }
     }
 
     fn destroyed(state: &mut Self, _: ClientId, source: &wl_data_source::WlDataSource, _: &Mutex<Vec<String>>) {
+        state.ext.dnd.forget_source(source);
         if state.ext.selection.as_ref().is_some_and(|(s, _)| s == source) {
             state.ext.selection = None;
         }
@@ -810,8 +836,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for State {
     fn request(state: &mut Self, _: &Client, _: &wl_data_device::WlDataDevice, request: wl_data_device::Request, _: &(), _: &DisplayHandle, _: &mut DataInit<'_, Self>) {
         match request {
             wl_data_device::Request::SetSelection { source, .. } => state.set_selection(source),
-            // Dragging between applications is not offered: end it at once.
-            wl_data_device::Request::StartDrag { source: Some(source), .. } => source.cancelled(),
+            wl_data_device::Request::StartDrag { source, origin, icon, .. } => state.start_drag(source, origin, icon),
             _ => {}
         }
     }

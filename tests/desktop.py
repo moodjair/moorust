@@ -222,6 +222,18 @@ def desktop():
         key('num_lock')
         out = vm.run('cat /tmp/kp2')
         check('num lock: off turns the digits into keys', out.split()[-1:] == ['b'], out)
+        # Workspaces: the second one is empty, and coming back gives the terminal the keyboard.
+        one = screen('workspace-1')
+        key('ctrl-alt-right', wait=2)
+        two = screen('workspace-2')
+        check('workspaces: the terminal is not on the second one', one[2] != two[2])
+        key('ctrl-alt-left', wait=2)
+        type_text('touch /tmp/back-on-1\n')
+        expect(vm, 'workspaces: back on the first, the terminal has the keyboard', 'ls /tmp', 'back-on-1')
+        # Clipboard history: Super+V opens it over everything, Esc closes it.
+        key('meta_l-v', wait=1.5)
+        screen('clipboard-history')
+        key('esc')
         type_text('cat /etc/ssh/password.budi > /tmp/secret\n')
         out = vm.run('wc -c < /tmp/secret')
         check('password files stay private', out.split()[:1] == ['0'], out)

@@ -1,11 +1,18 @@
 //! What every desktop application shares: one window on the compositor, keys and the mouse.
 
 use std::fs::File;
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, RawFd};
+use std::io::{Read, Write};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use wayland_client::protocol::{wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface};
-use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
+use wayland_client::protocol::wl_data_device_manager::DndAction;
+use wayland_client::protocol::{
+    wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
+    wl_shm_pool, wl_surface,
+};
+use wayland_client::{event_created_child, Connection, Dispatch, Proxy, QueueHandle, WEnum};
 use wayland_protocols::wp::text_input::zv3::client::{zwp_text_input_manager_v3, zwp_text_input_v3};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
@@ -71,7 +78,65 @@ pub trait App {
     fn typing(&self) -> Option<Rect> {
         None
     }
+    /// Drag and drop, as a source: once the pointer has been pulled far enough with the
+    /// button held, what the window offers, as (MIME type, bytes) pairs. Asked while the
+    /// button is down; the drag starts at the first answer.
+    fn take_drag(&mut self) -> Option<Vec<(String, Vec<u8>)>> {
+        None
+    }
+    /// The drag this window started is over, dropped or given up.
+    fn drag_done(&mut self) {}
+    /// Something offering `mimes` is dragged over the window at (x, y): the type it would
+    /// take there, if any.
+    fn drag_over(&mut self, _x: i32, _y: i32, _mimes: &[String]) -> Option<String> {
+        None
+    }
+    /// What was dragged over the window left it (or was dropped).
+    fn drag_left(&mut self) {}
+    /// A drop at (x, y): the data in the type taken; `moving` when the user asked for a move.
+    fn dropped(&mut self, _x: i32, _y: i32, _mime: &str, _data: &[u8], _moving: bool) {}
 }
+
+/// What is known about an offer from another window (or this one): the types it has and
+/// the action the desktop chose.
+#[derive(Default)]
+struct OfferData {
+    mimes: Mutex<Vec<String>>,
+    action: AtomicU32,
+}
+
+/// What this window drags out: the bytes for each type.
+struct Payload(Vec<(String, Vec<u8>)>);
+
+/// Something dragged over the window.
+struct Incoming {
+    offer: wl_data_offer::WlDataOffer,
+    serial: u32,
+    at: (i32, i32),
+    taking: Option<String>,
+}
+
+enum DragEvent {
+    Enter(Option<wl_data_offer::WlDataOffer>, u32, i32, i32),
+    Motion(i32, i32),
+    Leave,
+    Drop,
+}
+
+/// A drop's data coming in through a pipe, read as it arrives so that the window stays
+/// alive meanwhile (and can be the source itself).
+struct Reading {
+    file: File,
+    data: Vec<u8>,
+    offer: wl_data_offer::WlDataOffer,
+    mime: String,
+    at: (i32, i32),
+    moving: bool,
+    until: Instant,
+}
+
+/// The largest drop read; file lists are far smaller.
+const DROP_LIMIT: usize = 16 << 20;
 
 #[derive(Default)]
 struct State {
@@ -103,6 +168,16 @@ struct State {
     text_manager: Option<zwp_text_input_manager_v3::ZwpTextInputManagerV3>,
     /// The compositor has said that this window has the keyboard (text-input enter).
     text_entered: bool,
+    /// Drag and drop: the device, the serial of the last press (a drag starts from it),
+    /// the drag this window started, and what is dragged over it.
+    data_manager: Option<wl_data_device_manager::WlDataDeviceManager>,
+    data_device: Option<wl_data_device::WlDataDevice>,
+    press_serial: u32,
+    source: Option<wl_data_source::WlDataSource>,
+    source_ended: bool,
+    drags: Vec<DragEvent>,
+    incoming: Option<Incoming>,
+    selection: Option<wl_data_offer::WlDataOffer>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for State {
@@ -114,6 +189,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                 "xdg_wm_base" => s.wm = Some(r.bind(name, 1, q, ())),
                 "wl_seat" => s.seat = Some(r.bind(name, version.min(5), q, ())),
                 "zwp_text_input_manager_v3" => s.text_manager = Some(r.bind(name, 1, q, ())),
+                "wl_data_device_manager" => s.data_manager = Some(r.bind(name, version.min(3), q, ())),
                 _ => {}
             }
         }
@@ -127,7 +203,7 @@ macro_rules! ignore {
         }
     )*};
 }
-ignore!(wl_compositor::WlCompositor, wl_shm::WlShm, wl_shm_pool::WlShmPool, wl_surface::WlSurface, zwp_text_input_manager_v3::ZwpTextInputManagerV3);
+ignore!(wl_compositor::WlCompositor, wl_shm::WlShm, wl_shm_pool::WlShmPool, wl_surface::WlSurface, zwp_text_input_manager_v3::ZwpTextInputManagerV3, wl_data_device_manager::WlDataDeviceManager);
 
 impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for State {
     fn event(s: &mut Self, _: &zwp_text_input_v3::ZwpTextInputV3, e: zwp_text_input_v3::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
@@ -136,6 +212,181 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for State {
             zwp_text_input_v3::Event::Enter { .. } => s.text_entered = true,
             zwp_text_input_v3::Event::Leave { .. } => s.text_entered = false,
             _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_data_device::WlDataDevice, ()> for State {
+    fn event(s: &mut Self, _: &wl_data_device::WlDataDevice, e: wl_data_device::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        match e {
+            wl_data_device::Event::Enter { serial, x, y, id, .. } => s.drags.push(DragEvent::Enter(id, serial, x as i32, y as i32)),
+            wl_data_device::Event::Motion { x, y, .. } => s.drags.push(DragEvent::Motion(x as i32, y as i32)),
+            wl_data_device::Event::Leave => s.drags.push(DragEvent::Leave),
+            wl_data_device::Event::Drop => s.drags.push(DragEvent::Drop),
+            // The clipboard of outside applications: the desktop's applications use their
+            // shared file instead, so the offer is only let go of when a new one comes.
+            wl_data_device::Event::Selection { id } => {
+                if let Some(old) = std::mem::replace(&mut s.selection, id) {
+                    old.destroy();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    event_created_child!(State, wl_data_device::WlDataDevice, [
+        wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, OfferData::default()),
+    ]);
+}
+
+impl Dispatch<wl_data_offer::WlDataOffer, OfferData> for State {
+    fn event(_: &mut Self, _: &wl_data_offer::WlDataOffer, e: wl_data_offer::Event, data: &OfferData, _: &Connection, _: &QueueHandle<Self>) {
+        match e {
+            wl_data_offer::Event::Offer { mime_type } => {
+                if let Ok(mut m) = data.mimes.lock() {
+                    if m.len() < 64 {
+                        m.push(mime_type);
+                    }
+                }
+            }
+            wl_data_offer::Event::Action { dnd_action: WEnum::Value(a) } => data.action.store(a.bits(), Ordering::Relaxed),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_data_source::WlDataSource, Payload> for State {
+    fn event(s: &mut Self, source: &wl_data_source::WlDataSource, e: wl_data_source::Event, payload: &Payload, _: &Connection, _: &QueueHandle<Self>) {
+        match e {
+            wl_data_source::Event::Send { mime_type, fd } => {
+                let bytes = payload.0.iter().find(|(m, _)| *m == mime_type).map(|p| p.1.clone()).unwrap_or_default();
+                // Written from a thread: the reader may be this very window, which reads
+                // only once it is back in its loop.
+                std::thread::spawn(move || {
+                    let _ = File::from(fd).write_all(&bytes);
+                });
+            }
+            wl_data_source::Event::Cancelled | wl_data_source::Event::DndFinished => {
+                source.destroy();
+                if s.source.as_ref() == Some(source) {
+                    s.source = None;
+                }
+                s.source_ended = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl State {
+    /// Start dragging what the application offers, from the press that is still held.
+    fn start_drag(&mut self, offers: Vec<(String, Vec<u8>)>, surface: &wl_surface::WlSurface, qh: &QueueHandle<State>) {
+        let (Some(manager), Some(device)) = (&self.data_manager, &self.data_device) else { return };
+        let mimes: Vec<String> = offers.iter().map(|o| o.0.clone()).collect();
+        let source = manager.create_data_source(qh, Payload(offers));
+        for m in mimes {
+            source.offer(m);
+        }
+        if source.version() >= 3 {
+            source.set_actions(DndAction::Copy | DndAction::Move);
+        }
+        device.start_drag(Some(&source), surface, None, self.press_serial);
+        self.source = Some(source);
+        // The desktop keeps the button's release for the drop.
+        self.button_down = false;
+    }
+
+    /// Ask the application whether it takes what is dragged over it here.
+    fn hover(&mut self, app: &mut dyn App) {
+        let Some(inc) = self.incoming.as_mut() else { return };
+        let mimes = inc.offer.data::<OfferData>().and_then(|d| d.mimes.lock().ok().map(|m| m.clone())).unwrap_or_default();
+        let taking = app.drag_over(inc.at.0, inc.at.1, &mimes);
+        if taking != inc.taking {
+            inc.offer.accept(inc.serial, taking.clone());
+            inc.taking = taking;
+        }
+    }
+
+    /// Drag and drop events, now that the application can be asked.
+    fn drag_events(&mut self, app: &mut dyn App) -> Option<Reading> {
+        let mut reading = None;
+        for e in std::mem::take(&mut self.drags) {
+            match e {
+                DragEvent::Enter(offer, serial, x, y) => {
+                    if let Some(old) = self.incoming.take() {
+                        old.offer.destroy();
+                        app.drag_left();
+                    }
+                    let Some(offer) = offer else { continue };
+                    if offer.version() >= 3 {
+                        // Copy unless the user asks for a move (Shift).
+                        offer.set_actions(DndAction::Copy | DndAction::Move, DndAction::Copy);
+                    }
+                    offer.accept(serial, None);
+                    self.incoming = Some(Incoming { offer, serial, at: (x, y), taking: None });
+                    self.hover(app);
+                }
+                DragEvent::Motion(x, y) => {
+                    if let Some(inc) = self.incoming.as_mut() {
+                        inc.at = (x, y);
+                        self.hover(app);
+                    }
+                }
+                DragEvent::Leave => {
+                    if let Some(old) = self.incoming.take() {
+                        old.offer.destroy();
+                        app.drag_left();
+                    }
+                }
+                DragEvent::Drop => {
+                    let Some(inc) = self.incoming.take() else { continue };
+                    app.drag_left();
+                    let action = inc.offer.data::<OfferData>().map_or(0, |d| d.action.load(Ordering::Relaxed));
+                    match (inc.taking, pipe()) {
+                        (Some(mime), Ok((read, write))) => {
+                            inc.offer.receive(mime.clone(), write.as_fd());
+                            drop(write);
+                            let moving = action == DndAction::Move.bits();
+                            let file = File::from(read);
+                            reading = Some(Reading { file, data: Vec::new(), offer: inc.offer, mime, at: inc.at, moving, until: Instant::now() + Duration::from_secs(10) });
+                        }
+                        _ => inc.offer.destroy(),
+                    }
+                }
+            }
+        }
+        reading
+    }
+}
+
+/// A pipe whose reading end does not block.
+fn pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0; 2];
+    // SAFETY: pipe2 fills two descriptors that we then own.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: just created above; only the reading end is made non-blocking.
+    unsafe {
+        libc::fcntl(fds[0], libc::F_SETFL, libc::O_NONBLOCK);
+        Ok((OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])))
+    }
+}
+
+/// Read what has arrived of a drop; true once it is all there (or too long, or too big).
+fn read_some(r: &mut Reading) -> bool {
+    let mut buf = [0u8; 65536];
+    loop {
+        match r.file.read(&mut buf) {
+            Ok(0) => return true,
+            Ok(n) => {
+                r.data.extend_from_slice(&buf[..n]);
+                if r.data.len() > DROP_LIMIT {
+                    return true;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return Instant::now() >= r.until,
         }
     }
 }
@@ -214,7 +465,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
         match e {
             wl_pointer::Event::Enter { surface_x, surface_y, .. } => s.at = (surface_x as i32, surface_y as i32),
             wl_pointer::Event::Motion { surface_x, surface_y, .. } => (s.at, s.moved) = ((surface_x as i32, surface_y as i32), true),
-            wl_pointer::Event::Button { button: 0x110, state: WEnum::Value(wl_pointer::ButtonState::Pressed), .. } => {
+            wl_pointer::Event::Button { button: 0x110, state: WEnum::Value(wl_pointer::ButtonState::Pressed), serial, .. } => {
+                s.press_serial = serial;
                 let (x, y) = s.at;
                 let double = s.last_click.is_some_and(|(t, px, py)| t.elapsed() < Duration::from_millis(500) && (px - x).abs() < 5 && (py - y).abs() < 5);
                 s.last_click = (!double).then(|| (Instant::now(), x, y));
@@ -225,6 +477,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
             wl_pointer::Event::Button { button: 0x111, state: WEnum::Value(wl_pointer::ButtonState::Pressed), .. } => s.menus.push(s.at),
             wl_pointer::Event::Button { button: 0x112, state: WEnum::Value(wl_pointer::ButtonState::Pressed), .. } => s.middles.push(s.at),
             wl_pointer::Event::Axis { value, .. } => s.wheel += if value > 0.0 { 1 } else { -1 },
+            // A drag took the pointer away, or it left with the button held.
+            wl_pointer::Event::Leave { .. } => s.button_down = false,
             _ => {}
         }
     }
@@ -307,6 +561,10 @@ pub fn run_on(conn: Connection, app: &mut dyn App) -> Result<(), String> {
     // Telling the desktop about text fields, where it understands that.
     let text_input = s.text_manager.as_ref().zip(s.seat.as_ref()).map(|(m, seat)| m.get_text_input(seat, &qh, ()));
     let mut typing_said: Option<Rect> = None;
+    if let (Some(manager), Some(seat)) = (&s.data_manager, &s.seat) {
+        s.data_device = Some(manager.get_data_device(seat, &qh, ()));
+    }
+    let mut reading: Option<Reading> = None;
     let surface = compositor.create_surface(&qh, ());
     let xdg = wm.get_xdg_surface(&surface, &qh, ());
     let top = xdg.get_toplevel(&qh, ());
@@ -347,9 +605,14 @@ pub fn run_on(conn: Connection, app: &mut dyn App) -> Result<(), String> {
             let every = every.as_millis() as i32;
             wait = if wait < 0 { every } else { wait.min(every) };
         }
-        let mut fds = [read.connection_fd().as_raw_fd(), app.fd().unwrap_or(-1)].map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
-        // SAFETY: two valid pollfd; a negative one is ignored.
-        unsafe { libc::poll(fds.as_mut_ptr(), 2, wait) };
+        if reading.is_some() {
+            // Waking now and then to give up on a drop that never comes.
+            wait = if wait < 0 { 500 } else { wait.min(500) };
+        }
+        let drop_fd = reading.as_ref().map_or(-1, |r| r.file.as_raw_fd());
+        let mut fds = [read.connection_fd().as_raw_fd(), app.fd().unwrap_or(-1), drop_fd].map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
+        // SAFETY: three valid pollfd; a negative one is ignored.
+        unsafe { libc::poll(fds.as_mut_ptr(), 3, wait) };
         let heard = fds[0].revents != 0;
         if heard {
             read.read().map_err(|x| format!("the desktop went away: {}", x))?;
@@ -381,6 +644,31 @@ pub fn run_on(conn: Connection, app: &mut dyn App) -> Result<(), String> {
         for (x, y) in std::mem::take(&mut s.middles) {
             app.modifiers(s.mods);
             app.middle(x, y);
+            dirty = true;
+        }
+        if s.button_down && s.source.is_none() {
+            if let Some(offers) = app.take_drag() {
+                s.start_drag(offers, &surface, &qh);
+            }
+        }
+        if !s.drags.is_empty() {
+            if let Some(r) = s.drag_events(app) {
+                reading = Some(r);
+            }
+            dirty = true;
+        }
+        if reading.as_mut().is_some_and(read_some) {
+            if let Some(r) = reading.take() {
+                app.dropped(r.at.0, r.at.1, &r.mime, &r.data, r.moving);
+                if r.offer.version() >= 3 {
+                    r.offer.finish();
+                }
+                r.offer.destroy();
+                dirty = true;
+            }
+        }
+        if std::mem::take(&mut s.source_ended) {
+            app.drag_done();
             dirty = true;
         }
         if app.take_maximize() {

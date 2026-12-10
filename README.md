@@ -399,6 +399,9 @@ Compositor Wayland sendiri (`crates/moorust-desk`, Rust, tanpa libwayland/xkbcom
 
 - Panel: Menu (atau tombol Super), pintasan File/Browser/Terminal, daftar jendela, jam. Ikon desktop (klik ganda). Notifikasi di kanan atas.
 - Jendela: geser, perbesar, kecilkan, tutup (Alt+F4), Alt+Tab; digeser ke tepi kiri/kanan = setengah layar, ke tepi atas = penuh.
+- Ruang kerja (workspace) 4 buah: Ctrl+Alt+Kiri/Kanan pindah, dengan Shift jendela aktif ikut, Super+1..4 langsung; kotak-kotak di panel untuk klik. Daftar jendela panel dan Alt+Tab hanya ruang kerja saat ini.
+- Riwayat clipboard: Super+V menampilkan 20 teks terakhir yang disalin (hanya di memori, dilewati bila ditandai kata sandi, dihapus saat log out); pilih satu lalu Ctrl+V. "Clear history" mengosongkan.
+- Seret dan lepas berkas: dari Files ke folder/tempat di sisi/jendela Files lain/peramban (text/uri-list); lepas = salin, dengan Shift = pindah, ke Trash = buang.
 - **File explorer** (`desk files`): panel tempat (Home, Documents, Downloads, Pictures, Data, Computer, Trash), tampilan ikon/daftar, pilih banyak (Ctrl/Shift+klik, Ctrl+A), klik kanan untuk menu, salin/potong/tempel, ganti nama (F2), Trash (Delete) dan Restore, hapus permanen (Shift+Delete), Properties, ekstrak tar/tar.gz, buka sesuai jenis berkas.
 - **Penampil gambar** (`desk view`): PNG/JPEG, sebelumnya/berikutnya, zoom, geser.
 - **Pemutar media** (`desk play [BERKAS]`): MP3, OGG/Vorbis, FLAC, WAV (symphonia, Rust murni); main/jeda (Spasi), geser posisi (panah kiri/kanan, klik bilah), volume (panah atas/bawah), berikutnya/sebelumnya (N/P), daftar putar satu folder, lanjut otomatis. Video belum didukung.

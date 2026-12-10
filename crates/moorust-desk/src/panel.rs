@@ -99,6 +99,36 @@ pub fn slider_level(x: i32, track_x: i32, track_w: i32) -> u32 {
     (((x - track_x) * 100 + track_w / 2) / track_w).clamp(0, 100) as u32
 }
 
+/// Room on the panel for the Bluetooth icon, when there is an adapter.
+pub const BT_W: i32 = 26;
+
+/// None without a Bluetooth adapter; otherwise whether it is on (from what `bt daemon`
+/// writes; off when the daemon does not run).
+pub fn bluetooth() -> Option<bool> {
+    let any = fs::read_dir("/sys/class/bluetooth").ok()?.flatten().any(|e| e.file_name().to_string_lossy().starts_with("hci"));
+    any.then(|| fs::read_to_string("/run/bluetooth.status").is_ok_and(|s| bluetooth_on(&s)))
+}
+
+fn bluetooth_on(status: &str) -> bool {
+    status.lines().next().is_some_and(|l| l.starts_with("adapter ") && l.split_whitespace().nth(3) == Some("on"))
+}
+
+/// The Bluetooth rune, 10 by 16 pixels, at (x, y): a line with two arrow heads.
+pub fn draw_bluetooth(c: &mut crate::canvas::Canvas, x: i32, y: i32, on: bool) {
+    let colour = if on { 0xdadada } else { 0x6a6a6a };
+    c.fill(x + 4, y, 2, 16, colour);
+    for k in 0..4 {
+        // The two heads on the right: top and bottom of the line out to (9, 4) and (9, 11).
+        c.fill(x + 5 + k, y + k, 2, 1, colour);
+        c.fill(x + 5 + k, y + 15 - k, 2, 1, colour);
+    }
+    for k in 0..8 {
+        // From each head back across the line to a tail on the left.
+        c.fill(x + 8 - k, y + 4 + k, 2, 1, colour);
+        c.fill(x + 8 - k, y + 11 - k, 2, 1, colour);
+    }
+}
+
 /// What the WiFi daemon writes about itself.
 pub const WIFI_STATUS: &str = "/run/wifi.status";
 /// Where the background `wifi scan` writes its table (the desktop's own directory in /run).
@@ -366,6 +396,13 @@ pub fn link() -> (Link, Option<i32>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bluetooth_status() {
+        assert!(bluetooth_on("adapter hci0 00:11:22:33:44:55 on moorust\ndevice AA:BB:CC:DD:EE:FF bredr input\n"));
+        assert!(!bluetooth_on("adapter hci0 00:11:22:33:44:55 off moorust\n"));
+        assert!(!bluetooth_on("no adapter\n"));
+    }
 
     #[test]
     fn calendar() {

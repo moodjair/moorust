@@ -30,6 +30,7 @@ v0.8.0 Complete (MooRust CLI): server features (`service`, `box`, logs, SNTP, co
   - `moorust-box` (`/bin/box`, containers)
   - `moorust-os` (`/bin/moorust`: `install`, `update`, `status`, `rollback`, `confirm`)
   - `moorust-wifi` (`/bin/wifi`: TUI, nl80211, WPA2 and EAP-TTLS; test with `python3 tests/qemu.py wifi`, which needs the lts image)
+  - `moorust-bt` (`/bin/bt`, alias `bluetooth`: kernel mgmt API, classic HID via L2CAP + HIDP, LE HID via GATT + uhid; `bt daemon` runs while /etc/bluetooth exists, keys in /etc/bluetooth/keys.conf (0600), log in /var/log/bluetooth.log). QEMU has no Bluetooth: test on real hardware.
 - Drivers: add new ones to `WANTED` in `scripts/fetch-kernel.sh`. They load on demand (`crates/moorust-sh/src/applets/modules.rs`); do not go back to loading everything. After touching it run the whole `tests/run.sh` (disks, USB, NICs and install depend on it).
 - WiFi: never add a way to skip server certificate verification, never reinstall keys on retransmitted handshake messages, and never retry a rejected password in a loop (accounts get locked).
 - All 8 binaries are static-pie musl executables packed into `build/initramfs.cpio.gz`.

@@ -1,4 +1,5 @@
-//! Settings: the system at a glance, time zone, background, network, accounts and power.
+//! Settings: the system at a glance, time zone, background, network, Bluetooth, accounts
+//! and power.
 
 use std::fs;
 use std::process::{Command, Stdio};
@@ -14,7 +15,7 @@ const W: i32 = 660;
 const H: i32 = 480;
 const SIDE: i32 = 130;
 const LEFT: i32 = SIDE + 16;
-const PAGES: [&str; 10] = ["About", "Time", "Screen", "Network", "Sound", "Users", "Timers", "Update", "Backup", "Power"];
+const PAGES: [&str; 11] = ["About", "Time", "Screen", "Network", "Bluetooth", "Sound", "Users", "Timers", "Update", "Backup", "Power"];
 /// For everybody; each user's own choice is in `~/.desk.conf`.
 pub const CONFIG: &str = "/etc/desk.conf";
 pub const BACKGROUNDS: [(&str, u32); 5] = [("Mint", 0x1f2b24), ("Blue", 0x1d2b3a), ("Purple", 0x2c2140), ("Grey", 0x2a2a2a), ("Red", 0x3a1d22)];
@@ -74,6 +75,7 @@ enum Do {
     TimerRemove,
     TimerLogs,
     AddTimer,
+    Bt(crate::bluetooth::Act),
 }
 
 /// A timed service, as the service manager keeps it (all readable without root).
@@ -130,6 +132,7 @@ pub struct Settings {
     /// A dangerous button pressed once.
     armed: Option<String>,
     timer: String,
+    bt: crate::bluetooth::Page,
 }
 
 fn side(i: usize) -> Rect {
@@ -205,6 +208,11 @@ impl Settings {
                 Vec::new()
             }
             "Sound" => vec![format!("Volume: {}", output("/bin/sound", &["volume"]).trim())],
+            "Bluetooth" => {
+                self.bt.look();
+                self.bt.refresh(&self.fields[MINE]);
+                Vec::new()
+            }
             _ => Vec::new(),
         };
     }
@@ -324,6 +332,14 @@ impl Settings {
                 button(&mut out, LEFT + 156, 338, 120, "Add timer", Do::AddTimer, ui::ACCENT);
                 text(&mut out, 372, "When: every 30m | at 02:00,14:30 | cron */5 * * * *".into());
             }
+            "Bluetooth" => {
+                for item in self.bt.items(LEFT, width) {
+                    match item {
+                        crate::bluetooth::Item::Text(r, t) => out.push((r, Widget::Text(t))),
+                        crate::bluetooth::Item::Button(r, label, act, c) => out.push((r, Widget::Button(label, Do::Bt(act), c))),
+                    }
+                }
+            }
             "Sound" => {
                 text(&mut out, 16, self.lines.first().cloned().unwrap_or_default());
                 for (i, (label, what)) in [("Quieter", "-10"), ("Louder", "+10"), ("Mute", "mute"), ("Unmute", "unmute"), ("Test tone", "test")].into_iter().enumerate() {
@@ -357,7 +373,7 @@ impl Settings {
             }
         }
         // Changing the system takes an administrator's own password.
-        if !admin::am_root() && matches!(PAGES[self.page], "Time" | "Network" | "Users" | "Timers") {
+        if !admin::am_root() && matches!(PAGES[self.page], "Time" | "Network" | "Bluetooth" | "Users" | "Timers") {
             field(&mut out, H - 72, "Your password", MINE, true);
         }
         out
@@ -575,6 +591,11 @@ impl Settings {
                 }
                 self.report(r, "added");
             }
+            Do::Bt(act) => {
+                if let Some(note) = self.bt.act(act, &mine) {
+                    self.message = note;
+                }
+            }
             Do::Power(how) => {
                 if self.armed.as_deref() != Some(how) {
                     self.armed = Some(how.into());
@@ -657,6 +678,24 @@ impl App for Settings {
             Some(Widget::Button(_, d, _)) => self.act(d),
             _ => self.focus = None,
         }
+    }
+
+    fn tick(&self) -> Option<std::time::Duration> {
+        self.bt.tick()
+    }
+
+    fn ready(&mut self) -> bool {
+        if !self.bt.ready() {
+            return false;
+        }
+        if let Some(m) = self.bt.take_message() {
+            self.message = m;
+        }
+        // After pairing, connecting or removing: the paired list again.
+        if self.bt.take_stale() {
+            self.bt.refresh(&self.fields[MINE]);
+        }
+        true
     }
 
     fn scroll(&mut self, steps: i32) {

@@ -254,6 +254,8 @@ struct State {
     /// Typed into the open menu to find an entry.
     search: String,
     battery: Option<(u32, bool)>,
+    /// A Bluetooth adapter, and whether it is on.
+    bluetooth: Option<bool>,
 }
 
 struct Quiet;
@@ -429,7 +431,7 @@ impl State {
 
     /// The status area at the right end of the panel.
     fn right_w(&self) -> i32 {
-        LINK_W + SOUND_W + if self.battery.is_some() { BATTERY_W } else { 0 }
+        LINK_W + SOUND_W + if self.battery.is_some() { BATTERY_W } else { 0 } + if self.bluetooth.is_some() { panel::BT_W } else { 0 }
     }
 
     /// The menu's entries that match what was typed.
@@ -970,6 +972,10 @@ impl State {
                     }
                     return;
                 }
+                if self.bluetooth.is_some() && x >= w - self.right_w() - 6 && x < w - self.right_w() + panel::BT_W {
+                    self.launch(&["settings", "Bluetooth"]);
+                    return;
+                }
                 if self.battery.is_some() && x >= w - self.right_w() - 6 {
                     self.launch(&["settings", "Power"]);
                     return;
@@ -1494,7 +1500,7 @@ impl State {
         c.text(w - 10 - self.clock.len() as i32 * glyph_w(), top + 9, &self.clock, 0xdadada);
         if let Some((level, charging)) = self.battery {
             // A battery outline filled to its charge; red when low.
-            let bx = w - self.right_w() + 4;
+            let bx = w - self.right_w() + 4 + if self.bluetooth.is_some() { panel::BT_W } else { 0 };
             let colour = if level <= 15 && !charging { 0xd25454 } else { 0xdadada };
             c.round(bx, top + 10, 24, 14, 2, colour);
             c.fill(bx + 2, top + 12, 20, 10, 0x2f2f2f);
@@ -1502,6 +1508,9 @@ impl State {
             c.fill(bx + 3, top + 13, (18 * level as i32 / 100).max(1), 8, if charging { ui::ACCENT } else { colour });
             let label = format!("{}%{}", level, if charging { "+" } else { "" });
             c.text(bx + 31, top + 9, &label, 0xdadada);
+        }
+        if let Some(on) = self.bluetooth {
+            panel::draw_bluetooth(c, w - self.right_w() + 8, top + 9, on);
         }
         // Network: WiFi bars lit by the signal, or a wired plug; the warning colour when
         // joined but the router does not answer, red when offline.
@@ -2172,6 +2181,7 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
         popup: None,
         search: String::new(),
         battery: panel::battery(),
+        bluetooth: panel::bluetooth(),
     };
     // Typed at the console, it is the console's root. At boot, ask who is there, unless
     // there is only an open root account.
@@ -2278,6 +2288,7 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
                 state.wifi.look();
             }
             state.battery = panel::battery();
+            state.bluetooth = panel::bluetooth();
             let home = state.session.as_ref().map(|s| s.user.home.clone());
             let value = |key| setting(home.as_deref(), key).unwrap_or_default();
             crate::keys::set_layout(&value("keyboard="));

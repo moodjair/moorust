@@ -34,6 +34,12 @@ pub trait App {
     fn modifiers(&mut self, _mods: u32) {}
     /// A click with the right button.
     fn menu(&mut self, _x: i32, _y: i32) {}
+    /// A click with the middle button.
+    fn middle(&mut self, _x: i32, _y: i32) {}
+    /// True once each time the application wants its window maximized, or back.
+    fn take_maximize(&mut self) -> bool {
+        false
+    }
     /// The left button was let go.
     fn release(&mut self, _x: i32, _y: i32) {}
     fn motion(&mut self, _x: i32, _y: i32) {}
@@ -85,6 +91,7 @@ struct State {
     released: bool,
     button_down: bool,
     menus: Vec<(i32, i32)>,
+    middles: Vec<(i32, i32)>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for State {
@@ -193,6 +200,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
             }
             wl_pointer::Event::Button { button: 0x110, state: WEnum::Value(wl_pointer::ButtonState::Released), .. } => (s.released, s.button_down) = (true, false),
             wl_pointer::Event::Button { button: 0x111, state: WEnum::Value(wl_pointer::ButtonState::Pressed), .. } => s.menus.push(s.at),
+            wl_pointer::Event::Button { button: 0x112, state: WEnum::Value(wl_pointer::ButtonState::Pressed), .. } => s.middles.push(s.at),
             wl_pointer::Event::Axis { value, .. } => s.wheel += if value > 0.0 { 1 } else { -1 },
             _ => {}
         }
@@ -342,6 +350,16 @@ pub fn run_on(conn: Connection, app: &mut dyn App) -> Result<(), String> {
         }
         for (x, y) in std::mem::take(&mut s.menus) {
             app.menu(x, y);
+            dirty = true;
+        }
+        for (x, y) in std::mem::take(&mut s.middles) {
+            app.modifiers(s.mods);
+            app.middle(x, y);
+            dirty = true;
+        }
+        if app.take_maximize() {
+            // The desktop takes either request as "the other way round".
+            top.set_maximized();
             dirty = true;
         }
         for (x, y, double) in std::mem::take(&mut s.clicks) {

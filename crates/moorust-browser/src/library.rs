@@ -46,6 +46,92 @@ pub fn visited(url: &str, title: &str) {
     list.push((clean(url), clean(title)));
     let drop = list.len().saturating_sub(HISTORY);
     write("history", &list[drop..]);
+    // How often each site was opened, for the new tab page.
+    let mut visits = read("visits");
+    let count = visits.iter().position(|e| e.0 == url).map_or(0, |i| visits.remove(i).1.split('\t').next().and_then(|n| n.parse::<u32>().ok()).unwrap_or(0));
+    visits.push((clean(url), format!("{}\t{}", count + 1, clean(title))));
+    let drop = visits.len().saturating_sub(HISTORY);
+    write("visits", &visits[drop..]);
+}
+
+/// The most visited addresses with their titles, most first.
+pub fn top_sites(most: usize) -> Vec<(String, String)> {
+    let mut list: Vec<(u32, String, String)> = read("visits")
+        .into_iter()
+        .map(|(url, rest)| {
+            let (n, title) = rest.split_once('\t').unwrap_or((&rest, ""));
+            (n.parse().unwrap_or(0), url, title.to_string())
+        })
+        .collect();
+    list.sort_by(|a, b| b.0.cmp(&a.0));
+    list.into_iter().take(most).map(|(_, u, t)| (u, t)).collect()
+}
+
+pub fn history() -> Vec<(String, String)> {
+    read("history")
+}
+
+pub fn bookmarks() -> Vec<(String, String)> {
+    with_marks(|m| m.clone())
+}
+
+pub fn remove_bookmark(url: &str) {
+    with_marks(|m| {
+        m.retain(|e| e.0 != url);
+        write("bookmarks", m);
+    });
+}
+
+pub fn clear_history() {
+    write("history", &[]);
+    write("visits", &[]);
+}
+
+/// A setting kept in the profile, or `default`.
+pub fn setting(key: &str, default: &str) -> String {
+    read("settings").into_iter().find(|e| e.0 == key).map_or(default.to_string(), |e| e.1)
+}
+
+pub fn set_setting(key: &str, value: &str) {
+    let mut list = read("settings");
+    list.retain(|e| e.0 != key);
+    list.push((key.to_string(), clean(value)));
+    write("settings", &list);
+}
+
+/// The files in the downloads folder, newest first: name and size.
+pub fn downloaded() -> Vec<(String, u64)> {
+    let mut list: Vec<(std::time::SystemTime, String, u64)> = fs::read_dir("/downloads")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let m = e.metadata().ok()?;
+            m.is_file().then(|| (m.modified().unwrap_or(std::time::UNIX_EPOCH), e.file_name().to_string_lossy().into_owned(), m.len()))
+        })
+        .collect();
+    list.sort_by(|a, b| b.0.cmp(&a.0));
+    list.into_iter().map(|(_, n, s)| (n, s)).collect()
+}
+
+/// What the download helper reported since the last look: (finished, file name) for each.
+pub fn download_news() -> Vec<(bool, String)> {
+    let Some(fd) = std::env::var("DESK_DOWNLOAD_FD").ok().and_then(|v| v.parse::<i32>().ok()) else { return Vec::new() };
+    let mut out = Vec::new();
+    let mut buffer = [0u8; 600];
+    loop {
+        // SAFETY: receiving into the buffer, without waiting.
+        let n = unsafe { libc::recv(fd, buffer.as_mut_ptr().cast(), buffer.len(), libc::MSG_DONTWAIT) };
+        if n <= 0 {
+            return out;
+        }
+        let text = String::from_utf8_lossy(&buffer[..n as usize]).into_owned();
+        match text.split_once('\t') {
+            Some(("done", name)) => out.push((true, name.to_string())),
+            Some(("failed", name)) => out.push((false, name.to_string())),
+            _ => {}
+        }
+    }
 }
 
 fn with_marks<T>(f: impl FnOnce(&mut Vec<(String, String)>) -> T) -> T {
@@ -67,34 +153,6 @@ pub fn toggle_bookmark(url: &str, title: &str) {
         }
         write("bookmarks", m);
     });
-}
-
-fn escape(text: &str) -> String {
-    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
-}
-
-/// A page listing addresses, as a `data:` URL.
-fn page(title: &str, list: impl Iterator<Item = (String, String)>) -> Option<Url> {
-    let mut html = format!("<meta charset=utf-8><body style='font-family:sans-serif;margin:30px'><h2>{}</h2>", title);
-    let mut empty = true;
-    for (url, name) in list {
-        let name = if name.is_empty() { &url } else { &name };
-        html += &format!("<p><a href=\"{}\">{}</a><br><small>{}</small></p>", escape(&url), escape(name), escape(&url));
-        empty = false;
-    }
-    if empty {
-        html += "<p>Nothing here yet.</p>";
-    }
-    let encoded: String = html.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{:02X}", b) }).collect();
-    Url::parse(&format!("data:text/html;charset=utf-8,{}", encoded)).ok()
-}
-
-pub fn bookmarks_page() -> Option<Url> {
-    page("Bookmarks (Ctrl+D adds or removes one)", with_marks(|m| m.clone()).into_iter())
-}
-
-pub fn history_page() -> Option<Url> {
-    page("History", read("history").into_iter().rev())
 }
 
 pub fn is_download(url: &Url) -> bool {

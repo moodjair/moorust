@@ -1,5 +1,6 @@
-//! The file explorer: places at the side, icons or a list, selecting several, a menu on the
-//! right button, a trash that can be undone, and properties.
+//! The file explorer, after Nemo: a toolbar with back, forward, up, home and a path of
+//! folder buttons, places, bookmarks and devices at the side, icons, a list with columns or a
+//! compact view, tabs, a search that filters the folder, and a menu on the right button.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -14,13 +15,19 @@ use crate::keys::bytes_for;
 use crate::ui::{self, Rect};
 use crate::{clip, ipc};
 
-const SIDE: i32 = 140;
-const TOP: i32 = 72;
-const BOTTOM: i32 = 24;
-const CELL: (i32, i32) = (104, 86);
-const ROW_H: i32 = 22;
-const MENU_W: i32 = 190;
-const TOOLS: [&str; 5] = ["Back", "Up", "New folder", "Icons/List", "Hidden"];
+const TOOL_H: i32 = 44;
+const TAB_H: i32 = 28;
+const SIDE: i32 = 176;
+const STATUS_H: i32 = 26;
+const HEADER_H: i32 = 24;
+const LIST_H: i32 = 24;
+const COMPACT: (i32, i32) = (220, 24);
+const SIDE_ROW: i32 = 24;
+const MENU_W: i32 = 214;
+const MENU_ROW: i32 = 22;
+const MAX_TABS: usize = 8;
+/// The folders Nemo lists under "My Computer", made in the home folder if missing.
+const FOLDERS: [&str; 6] = ["Desktop", "Documents", "Downloads", "Music", "Pictures", "Videos"];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
@@ -31,15 +38,35 @@ enum Kind {
     Other,
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum View {
+    Icons,
+    List,
+    Compact,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Sort {
+    Name,
+    Size,
+    Type,
+    Modified,
+}
+
+#[derive(Clone, Debug)]
 struct Entry {
     name: String,
     kind: Kind,
     size: u64,
+    modified: i64,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq, Debug)]
 enum Do {
     Open,
+    OpenWithEditor,
+    OpenTab(PathBuf),
+    Go(PathBuf),
     Cut,
     Copy,
     Paste,
@@ -50,64 +77,137 @@ enum Do {
     Delete,
     EmptyTrash,
     NewFolder,
+    NewDocument,
     SelectAll,
     Properties,
+    Terminal,
+    AddBookmark(PathBuf),
+    RemoveBookmark(PathBuf),
+    SortBy(Sort),
+    Hidden,
+    Eject(PathBuf),
 }
 
 impl Do {
-    fn label(self) -> &'static str {
+    fn label(&self, f: &Files) -> String {
+        let mark = |on: bool| if on { "* " } else { "  " };
         match self {
-            Do::Open => "Open",
-            Do::Cut => "Cut",
-            Do::Copy => "Copy",
-            Do::Paste => "Paste",
-            Do::Rename => "Rename",
-            Do::Extract => "Extract here",
-            Do::Trash => "Move to trash",
-            Do::Restore => "Restore",
-            Do::Delete => "Delete forever",
-            Do::EmptyTrash => "Empty trash",
-            Do::NewFolder => "New folder",
-            Do::SelectAll => "Select all",
-            Do::Properties => "Properties",
+            Do::Open => "Open".into(),
+            Do::OpenWithEditor => "Open With Text Editor".into(),
+            Do::OpenTab(_) => "Open in New Tab".into(),
+            Do::Go(_) => "Open".into(),
+            Do::Cut => "Cut".into(),
+            Do::Copy => "Copy".into(),
+            Do::Paste => "Paste".into(),
+            Do::Rename => "Rename...".into(),
+            Do::Extract => "Extract Here".into(),
+            Do::Trash => "Move to Trash".into(),
+            Do::Restore => "Restore".into(),
+            Do::Delete => "Delete Permanently".into(),
+            Do::EmptyTrash => "Empty Trash".into(),
+            Do::NewFolder => "Create New Folder".into(),
+            Do::NewDocument => "Create New Document".into(),
+            Do::SelectAll => "Select All".into(),
+            Do::Properties => "Properties".into(),
+            Do::Terminal => "Open in Terminal".into(),
+            Do::AddBookmark(_) => "Add to Bookmarks".into(),
+            Do::RemoveBookmark(_) => "Remove Bookmark".into(),
+            Do::SortBy(s) => format!("{}Sort by {}", mark(f.sort == *s), sort_name(*s)),
+            Do::Hidden => format!("{}Show Hidden Files", mark(f.hidden)),
+            Do::Eject(_) => "Eject".into(),
         }
     }
 }
 
+fn sort_name(s: Sort) -> &'static str {
+    match s {
+        Sort::Name => "Name",
+        Sort::Size => "Size",
+        Sort::Type => "Type",
+        Sort::Modified => "Date Modified",
+    }
+}
+
+/// Text being typed somewhere in the window.
 enum Typing {
     None,
-    NewFolder(String),
     Rename(usize, String),
+    Location(String),
+    Search,
+}
+
+/// One tab: a folder and the way there.
+#[derive(Clone)]
+struct Tab {
+    dir: PathBuf,
+    past: Vec<PathBuf>,
+    future: Vec<PathBuf>,
+    cursor: usize,
+    top: usize,
+    search: String,
+}
+
+impl Tab {
+    fn at(dir: PathBuf) -> Tab {
+        Tab { dir, past: Vec::new(), future: Vec::new(), cursor: 0, top: 0, search: String::new() }
+    }
+}
+
+/// A line of the side panel.
+#[derive(Clone, PartialEq, Debug)]
+enum Side {
+    Heading(&'static str),
+    Place(String, PathBuf, Kind),
+    Bookmark(PathBuf),
+    Stick(String),
+}
+
+struct Popup {
+    x: i32,
+    y: i32,
+    /// `None` is a separator.
+    items: Vec<Option<Do>>,
 }
 
 pub struct Files {
     home: PathBuf,
-    dir: PathBuf,
-    past: Vec<PathBuf>,
+    tabs: Vec<Tab>,
+    active: usize,
+    /// Everything in the folder, and what is shown of it (hidden files and the search
+    /// left out, sorted).
+    all: Vec<Entry>,
     entries: Vec<Entry>,
     chosen: BTreeSet<usize>,
-    cursor: usize,
-    /// First row shown (a row of icons, or a line of the list).
-    top: usize,
-    list: bool,
+    view: View,
+    /// 1 to 4.
+    zoom: i32,
+    sort: Sort,
+    reverse: bool,
     hidden: bool,
     size: (i32, i32),
     mods: u32,
     typing: Typing,
     message: String,
-    popup: Option<(i32, i32, Vec<Do>)>,
+    popup: Option<Popup>,
     properties: Option<Vec<String>>,
     /// Paths waiting for a second press before they are destroyed.
     deleting: Vec<PathBuf>,
     shown_sticks: Vec<String>,
+    bookmarks: Vec<PathBuf>,
 }
 
 fn human(n: u64) -> String {
     match n {
-        0..=1023 => format!("{} B", n),
-        1024..=1_048_575 => format!("{} KB", n / 1024),
-        _ => format!("{:.1} MB", n as f64 / 1_048_576.0),
+        1 => "1 byte".into(),
+        0..=1023 => format!("{} bytes", n),
+        1024..=1_048_575 => format!("{:.1} kB", n as f64 / 1024.0),
+        1_048_576..=1_073_741_823 => format!("{:.1} MB", n as f64 / 1_048_576.0),
+        _ => format!("{:.1} GB", n as f64 / 1_073_741_824.0),
     }
+}
+
+fn extension(name: &str) -> Option<String> {
+    name.rsplit_once('.').filter(|(stem, ext)| !stem.is_empty() && !ext.is_empty() && ext.len() <= 6).map(|(_, e)| e.to_ascii_lowercase())
 }
 
 fn kind_of(name: &str, dir: bool) -> Kind {
@@ -125,6 +225,103 @@ fn kind_of(name: &str, dir: bool) -> Kind {
         Kind::Other
     }
 }
+
+/// What the Type column says.
+fn type_label(name: &str, kind: Kind) -> String {
+    let ext = extension(name);
+    match (kind, ext.as_deref()) {
+        (Kind::Folder, _) => "Folder".into(),
+        (Kind::Picture, Some(e)) => format!("{} image", e.to_ascii_uppercase()),
+        (Kind::Archive, _) => "Archive".into(),
+        (Kind::Text, None) => "Plain text".into(),
+        (Kind::Text, Some(e)) => match e {
+            "txt" => "Plain text".into(),
+            "md" => "Markdown".into(),
+            "sh" => "Shell script".into(),
+            "rs" => "Rust source".into(),
+            "py" => "Python script".into(),
+            "html" | "htm" => "Web page".into(),
+            "json" => "JSON".into(),
+            "log" => "Log".into(),
+            "conf" | "ini" | "toml" | "yml" | "yaml" => "Configuration".into(),
+            e => format!("{} text", e.to_ascii_uppercase()),
+        },
+        (_, Some(e)) => format!("{} file", e.to_ascii_uppercase()),
+        _ => "File".into(),
+    }
+}
+
+/// Folders first, then by the chosen key; reversing keeps the folders first.
+fn sort_entries(list: &mut [Entry], sort: Sort, reverse: bool) {
+    list.sort_by(|a, b| {
+        let folders = (a.kind != Kind::Folder).cmp(&(b.kind != Kind::Folder));
+        let by_name = a.name.to_lowercase().cmp(&b.name.to_lowercase());
+        let key = match sort {
+            Sort::Name => by_name,
+            Sort::Size => a.size.cmp(&b.size).then(by_name),
+            Sort::Type => type_label(&a.name, a.kind).cmp(&type_label(&b.name, b.kind)).then(by_name),
+            Sort::Modified => a.modified.cmp(&b.modified).then(by_name),
+        };
+        folders.then(if reverse { key.reverse() } else { key })
+    });
+}
+
+/// The path as buttons: from Home when inside it, else from the top of the file system.
+fn crumbs(dir: &Path, home: &Path) -> Vec<(String, PathBuf)> {
+    let (mut at, rest, first) = match dir.strip_prefix(home) {
+        Ok(rest) if home != Path::new("/") => (home.to_path_buf(), rest, "Home".to_string()),
+        _ => (PathBuf::from("/"), dir.strip_prefix("/").unwrap_or(dir), "File System".to_string()),
+    };
+    let mut out = vec![(first, at.clone())];
+    for part in rest.components() {
+        at.push(part);
+        out.push((part.as_os_str().to_string_lossy().into_owned(), at.clone()));
+    }
+    out
+}
+
+fn bookmarks_file(home: &Path) -> PathBuf {
+    home.join(".config/desk-bookmarks")
+}
+
+fn load_bookmarks(home: &Path) -> Vec<PathBuf> {
+    fs::read_to_string(bookmarks_file(home)).unwrap_or_default().lines().map(str::trim).filter(|l| l.starts_with('/')).map(PathBuf::from).collect()
+}
+
+fn save_bookmarks(home: &Path, list: &[PathBuf]) -> io::Result<()> {
+    let file = bookmarks_file(home);
+    if let Some(parent) = file.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(file, list.iter().map(|p| format!("{}\n", p.display())).collect::<String>())
+}
+
+/// For a shell command line.
+fn quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+fn date(secs: i64) -> String {
+    // SAFETY: localtime_r fills the structure it is given.
+    unsafe {
+        let t = secs as _;
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&t, &mut tm).is_null() {
+            return String::new();
+        }
+        format!("{:04}-{:02}-{:02} {:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min)
+    }
+}
+
+fn free_space(path: &Path) -> Option<u64> {
+    let path = std::ffi::CString::new(path.to_str()?).ok()?;
+    // SAFETY: statvfs fills the structure for a valid path.
+    unsafe {
+        let mut s: libc::statvfs = std::mem::zeroed();
+        (libc::statvfs(path.as_ptr(), &mut s) == 0).then(|| s.f_bavail as u64 * s.f_frsize as u64)
+    }
+}
+
 
 /// Copy a file, link or directory tree. Nothing that exists is replaced.
 fn copy(from: &Path, to: &Path) -> io::Result<()> {
@@ -248,21 +445,64 @@ fn files_clipboard() -> PathBuf {
     PathBuf::from(std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/run".into())).join("desk-files")
 }
 
+
+/// Where the parts of the toolbar are.
+struct Toolbar {
+    nav: [Rect; 4],
+    path: Rect,
+    search: Option<Rect>,
+    views: [Rect; 3],
+    find: Rect,
+}
+
 impl Files {
     pub fn new(dir: Option<&str>) -> Files {
         let home = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into()));
-        for folder in ["Documents", "Downloads", "Pictures"] {
+        for folder in FOLDERS {
             let _ = fs::create_dir(home.join(folder));
         }
+        let _ = fs::create_dir_all(home.join(".Trash"));
         let dir = match dir {
             Some("trash") => home.join(".Trash"),
             Some(d) => d.into(),
             None => home.clone(),
         };
-        let _ = fs::create_dir_all(home.join(".Trash"));
-        let mut f = Files { home, dir, past: Vec::new(), entries: Vec::new(), chosen: BTreeSet::new(), cursor: 0, top: 0, list: false, hidden: false, size: (760, 480), mods: 0, typing: Typing::None, message: String::new(), popup: None, properties: None, deleting: Vec::new(), shown_sticks: Self::sticks() };
+        let mut f = Files {
+            bookmarks: load_bookmarks(&home),
+            home,
+            tabs: vec![Tab::at(dir)],
+            active: 0,
+            all: Vec::new(),
+            entries: Vec::new(),
+            chosen: BTreeSet::new(),
+            view: View::Icons,
+            zoom: 2,
+            sort: Sort::Name,
+            reverse: false,
+            hidden: false,
+            size: (900, 560),
+            mods: 0,
+            typing: Typing::None,
+            message: String::new(),
+            popup: None,
+            properties: None,
+            deleting: Vec::new(),
+            shown_sticks: Self::sticks(),
+        };
         f.reload();
         f
+    }
+
+    fn tab(&self) -> &Tab {
+        &self.tabs[self.active]
+    }
+
+    fn tab_mut(&mut self) -> &mut Tab {
+        &mut self.tabs[self.active]
+    }
+
+    fn dir(&self) -> PathBuf {
+        self.tab().dir.clone()
     }
 
     /// The sticks that are mounted now, by device name.
@@ -271,97 +511,171 @@ impl Files {
         mounts.lines().filter_map(|l| l.split_whitespace().nth(1)?.strip_prefix("/media/").map(String::from)).collect()
     }
 
-    fn places(&self) -> Vec<(String, PathBuf)> {
-        let mut all: Vec<(String, PathBuf)> = [
-            ("Home", self.home.clone()),
-            ("Documents", self.home.join("Documents")),
-            ("Downloads", self.home.join("Downloads")),
-            ("Pictures", self.home.join("Pictures")),
-            ("Data", "/data".into()),
-            ("Computer", "/".into()),
-            ("Trash", self.home.join(".Trash")),
-        ]
-        .into_iter()
-        .map(|(n, p): (&str, PathBuf)| (n.to_string(), p))
-        .collect();
-        all.extend(Self::sticks().into_iter().map(|s| (format!("USB {}", s), Path::new("/media").join(s))));
-        all
+    fn side_rows(&self) -> Vec<Side> {
+        let mut rows = vec![Side::Heading("My Computer"), Side::Place("Home".into(), self.home.clone(), Kind::Folder)];
+        for folder in FOLDERS {
+            rows.push(Side::Place(folder.into(), self.home.join(folder), Kind::Folder));
+        }
+        rows.push(Side::Place("File System".into(), "/".into(), Kind::Other));
+        rows.push(Side::Place("Trash".into(), self.home.join(".Trash"), Kind::Archive));
+        if !self.bookmarks.is_empty() {
+            rows.push(Side::Heading("Bookmarks"));
+            rows.extend(self.bookmarks.iter().cloned().map(Side::Bookmark));
+        }
+        if !self.shown_sticks.is_empty() {
+            rows.push(Side::Heading("Devices"));
+            rows.extend(self.shown_sticks.iter().cloned().map(Side::Stick));
+        }
+        rows
     }
 
-    fn eject(&mut self, path: &Path) {
-        let Some(device) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { return };
-        // Standing inside it would keep it busy.
-        if self.dir.starts_with(path) {
-            self.go(self.home.clone(), false);
+    fn side_path(row: &Side) -> Option<PathBuf> {
+        match row {
+            Side::Heading(_) => None,
+            Side::Place(_, p, _) | Side::Bookmark(p) => Some(p.clone()),
+            Side::Stick(s) => Some(Path::new("/media").join(s)),
         }
-        self.message = ipc::eject(&device).err().unwrap_or_else(|| format!("ejecting {}...", device));
+    }
+
+    /// The side panel line at a height, if any.
+    fn side_at(&self, y: i32) -> Option<Side> {
+        let at = y - self.top() - 6;
+        (at >= 0).then(|| self.side_rows().into_iter().nth((at / SIDE_ROW) as usize)).flatten()
     }
 
     fn in_trash(&self) -> bool {
-        self.dir == self.home.join(".Trash")
+        self.tab().dir == self.home.join(".Trash")
+    }
+
+    fn top(&self) -> i32 {
+        TOOL_H + if self.tabs.len() > 1 { TAB_H } else { 0 }
+    }
+
+    /// The first line of files, below the column headings in the list.
+    fn content_top(&self) -> i32 {
+        self.top() + if self.view == View::List { HEADER_H } else { 0 }
     }
 
     fn reload(&mut self) {
-        self.entries = match fs::read_dir(&self.dir) {
+        let dir = self.dir();
+        self.all = match fs::read_dir(&dir) {
             Ok(list) => list
                 .flatten()
                 .map(|e| {
                     let meta = fs::metadata(e.path()).ok();
                     let name = e.file_name().to_string_lossy().into_owned();
                     let kind = kind_of(&name, meta.as_ref().is_some_and(|m| m.is_dir()));
-                    Entry { kind, size: meta.map_or(0, |m| m.len()), name }
+                    Entry { kind, size: meta.as_ref().map_or(0, |m| m.len()), modified: meta.map_or(0, |m| m.mtime()), name }
                 })
-                .filter(|e| self.hidden || !e.name.starts_with('.'))
                 .collect(),
             Err(e) => {
                 self.message = e.to_string();
                 Vec::new()
             }
         };
-        self.entries.sort_by_key(|e| (e.kind != Kind::Folder, e.name.to_lowercase()));
+        self.refresh();
+    }
+
+    /// Filter and sort again, keeping the cursor in range.
+    fn refresh(&mut self) {
+        let search = self.tab().search.to_lowercase();
+        self.entries = self.all.iter().filter(|e| (self.hidden || !e.name.starts_with('.')) && e.name.to_lowercase().contains(&search)).cloned().collect();
+        sort_entries(&mut self.entries, self.sort, self.reverse);
         self.chosen.clear();
-        self.cursor = self.cursor.min(self.entries.len().saturating_sub(1));
+        let last = self.entries.len().saturating_sub(1);
+        self.tab_mut().cursor = self.tab().cursor.min(last);
         self.follow();
     }
 
     fn go(&mut self, dir: PathBuf, remember: bool) {
-        if remember && dir != self.dir {
-            self.past.push(self.dir.clone());
+        let old = self.dir();
+        let tab = self.tab_mut();
+        if remember && dir != old {
+            tab.past.push(old);
+            tab.future.clear();
         }
-        (self.dir, self.cursor, self.top) = (dir, 0, 0);
+        (tab.dir, tab.cursor, tab.top) = (dir, 0, 0);
+        tab.search.clear();
         (self.popup, self.properties, self.typing) = (None, None, Typing::None);
         self.message.clear();
         self.reload();
     }
 
-    fn columns(&self) -> usize {
-        if self.list {
-            1
-        } else {
-            ((self.size.0 - SIDE) / CELL.0).max(1) as usize
+    fn back(&mut self) {
+        if let Some(p) = self.tab_mut().past.pop() {
+            let now = self.dir();
+            self.tab_mut().future.push(now);
+            self.go(p, false);
         }
+    }
+
+    fn forward(&mut self) {
+        if let Some(p) = self.tab_mut().future.pop() {
+            let now = self.dir();
+            self.tab_mut().past.push(now);
+            self.go(p, false);
+        }
+    }
+
+    fn up(&mut self) {
+        if let Some(p) = self.dir().parent().map(Path::to_path_buf) {
+            self.go(p, true);
+        }
+    }
+
+    fn new_tab(&mut self, dir: PathBuf) {
+        if self.tabs.len() >= MAX_TABS {
+            self.message = format!("at most {} tabs", MAX_TABS);
+            return;
+        }
+        self.tabs.push(Tab::at(dir));
+        self.switch(self.tabs.len() - 1);
+    }
+
+    fn switch(&mut self, i: usize) {
+        self.active = i.min(self.tabs.len() - 1);
+        (self.popup, self.properties, self.typing) = (None, None, Typing::None);
+        self.reload();
+    }
+
+    fn close_tab(&mut self, i: usize) {
+        if self.tabs.len() > 1 {
+            self.tabs.remove(i);
+            let next = if self.active > i { self.active - 1 } else { self.active };
+            self.switch(next);
+        }
+    }
+
+    fn cell_size(&self) -> (i32, i32) {
+        match self.view {
+            View::Icons => (20 * self.zoom + 64, 18 * self.zoom + 52),
+            View::List => (self.size.0 - SIDE, LIST_H + 4 * (self.zoom - 1)),
+            View::Compact => COMPACT,
+        }
+    }
+
+    fn columns(&self) -> usize {
+        ((self.size.0 - SIDE) / self.cell_size().0).max(1) as usize
     }
 
     fn rows_shown(&self) -> usize {
-        let h = self.size.1 - TOP - BOTTOM;
-        (if self.list { h / ROW_H - 1 } else { h / CELL.1 }).max(1) as usize
+        ((self.size.1 - STATUS_H - self.content_top()) / self.cell_size().1).max(1) as usize
     }
 
     fn follow(&mut self) {
-        let row = self.cursor / self.columns();
-        self.top = self.top.clamp(row.saturating_sub(self.rows_shown() - 1), row);
+        let row = self.tab().cursor / self.columns();
+        let shown = self.rows_shown();
+        let tab = self.tab_mut();
+        tab.top = tab.top.clamp(row.saturating_sub(shown - 1), row);
     }
 
     fn cell(&self, i: usize) -> Option<Rect> {
-        let row = (i / self.columns()).checked_sub(self.top)?;
+        let row = (i / self.columns()).checked_sub(self.tab().top)?;
         if row >= self.rows_shown() {
             return None;
         }
-        Some(if self.list {
-            Rect { x: SIDE, y: TOP + ROW_H + row as i32 * ROW_H, w: self.size.0 - SIDE, h: ROW_H }
-        } else {
-            Rect { x: SIDE + (i % self.columns()) as i32 * CELL.0, y: TOP + row as i32 * CELL.1, w: CELL.0, h: CELL.1 }
-        })
+        let (w, h) = self.cell_size();
+        Some(Rect { x: SIDE + (i % self.columns()) as i32 * w, y: self.content_top() + row as i32 * h, w, h })
     }
 
     fn at(&self, x: i32, y: i32) -> Option<usize> {
@@ -369,12 +683,69 @@ impl Files {
     }
 
     fn paths(&self) -> Vec<PathBuf> {
-        self.chosen.iter().filter_map(|&i| self.entries.get(i)).map(|e| self.dir.join(&e.name)).collect()
+        let dir = self.dir();
+        self.chosen.iter().filter_map(|&i| self.entries.get(i)).map(|e| dir.join(&e.name)).collect()
+    }
+
+    fn select_only(&mut self, i: usize) {
+        self.chosen = [i].into();
+        self.tab_mut().cursor = i;
+        self.follow();
+    }
+
+    fn toolbar(&self) -> Toolbar {
+        let y = 8;
+        let nav = [0, 1, 2, 3].map(|i| Rect { x: 8 + i * 34, y, w: 30, h: 28 });
+        let right = self.size.0 - 8;
+        let find = Rect { x: right - 30, y, w: 30, h: 28 };
+        let views = [2, 1, 0].map(|i| Rect { x: find.x - 10 - (i + 1) * 32, y, w: 30, h: 28 });
+        let search = matches!(self.typing, Typing::Search) || !self.tab().search.is_empty();
+        let search = search.then(|| Rect { x: views[0].x - 10 - 200, y: y + 2, w: 200, h: 24 });
+        let end = search.map_or(views[0].x, |s| s.x) - 10;
+        let path = Rect { x: nav[3].x + nav[3].w + 12, y, w: (end - nav[3].x - nav[3].w - 12).max(40), h: 28 };
+        Toolbar { nav, path, search, views, find }
+    }
+
+    /// The path buttons that fit, from the end.
+    fn crumb_rects(&self) -> Vec<(Rect, String, PathBuf)> {
+        let area = self.toolbar().path;
+        let all = crumbs(&self.dir(), &self.home);
+        let widths: Vec<i32> = all.iter().map(|(n, _)| (n.chars().count().min(24) as i32) * glyph_w() + 18).collect();
+        let mut first = 0;
+        while first + 1 < all.len() && widths[first..].iter().map(|w| w + 2).sum::<i32>() > area.w {
+            first += 1;
+        }
+        let mut x = area.x;
+        all.into_iter()
+            .zip(widths)
+            .skip(first)
+            .map(|((name, path), w)| {
+                let r = Rect { x, y: area.y, w: w.min(area.x + area.w - x), h: area.h };
+                x += w + 2;
+                (r, name, path)
+            })
+            .collect()
+    }
+
+    fn tab_rects(&self) -> Vec<Rect> {
+        let n = self.tabs.len() as i32;
+        let w = 200.min(self.size.0 / n.max(1));
+        (0..n).map(|i| Rect { x: i * w, y: TOOL_H, w, h: TAB_H }).collect()
+    }
+
+    fn zoom_rects(&self) -> [Rect; 2] {
+        let y = self.size.1 - STATUS_H + 4;
+        [Rect { x: self.size.0 - 128, y, w: 20, h: 18 }, Rect { x: self.size.0 - 28, y, w: 20, h: 18 }]
+    }
+
+    fn set_zoom(&mut self, by: i32) {
+        self.zoom = (self.zoom + by).clamp(1, 4);
+        self.follow();
     }
 
     fn open(&mut self, i: usize) {
         let Some(e) = self.entries.get(i) else { return };
-        let (path, kind) = (self.dir.join(&e.name), e.kind);
+        let (path, kind) = (self.dir().join(&e.name), e.kind);
         if kind == Kind::Folder {
             self.go(path, true);
             return;
@@ -384,7 +755,6 @@ impl Files {
             self.message = "this is not an ordinary file".into();
             return;
         }
-        let name = path.to_string_lossy().into_owned();
         let app = match kind {
             Kind::Picture => "view",
             Kind::Text => "edit",
@@ -400,7 +770,7 @@ impl Files {
                 "edit"
             }
         };
-        if let Err(e) = ipc::open(&[app, &name]) {
+        if let Err(e) = ipc::open(&[app, &path.to_string_lossy()]) {
             self.message = e;
         }
     }
@@ -409,12 +779,53 @@ impl Files {
     fn extract(&mut self, path: &Path) {
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let stem = name.trim_end_matches(".tar.gz").trim_end_matches(".tgz").trim_end_matches(".tar");
-        let to = free_name(&self.dir, stem);
+        let to = free_name(&self.dir(), stem);
         let flags = if name.ends_with(".tar") { "-xf" } else { "-xzf" };
         let done = fs::create_dir(&to).is_ok()
             && Command::new("/bin/tar").arg(flags).arg(path).arg("-C").arg(&to).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
         self.reload();
         self.message = if done { format!("extracted into {}", to.display()) } else { "could not extract".into() };
+    }
+
+    fn eject(&mut self, path: &Path) {
+        let Some(device) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { return };
+        // Standing inside it would keep it busy.
+        for i in 0..self.tabs.len() {
+            if self.tabs[i].dir.starts_with(path) {
+                self.tabs[i] = Tab::at(self.home.clone());
+            }
+        }
+        self.reload();
+        self.message = ipc::eject(&device).err().unwrap_or_else(|| format!("ejecting {}...", device));
+    }
+
+    /// Make something new with a free name and let the user name it.
+    fn create(&mut self, folder: bool) {
+        let to = free_name(&self.dir(), if folder { "Untitled Folder" } else { "Untitled Document" });
+        let made = if folder { fs::create_dir(&to) } else { fs::OpenOptions::new().write(true).create_new(true).open(&to).map(drop) };
+        if let Err(e) = made {
+            self.message = e.to_string();
+            return;
+        }
+        self.tab_mut().search.clear();
+        self.reload();
+        let name = to.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        if let Some(i) = self.entries.iter().position(|e| e.name == name) {
+            self.select_only(i);
+            self.typing = Typing::Rename(i, name);
+        }
+    }
+
+    fn bookmark(&mut self, path: PathBuf, add: bool) {
+        self.bookmarks.retain(|b| *b != path);
+        if add {
+            self.bookmarks.push(path.clone());
+        }
+        self.message = match save_bookmarks(&self.home, &self.bookmarks) {
+            Ok(()) if add => format!("{} added to the bookmarks", path.file_name().map_or("/".into(), |n| n.to_string_lossy().into_owned())),
+            Ok(()) => "bookmark removed".into(),
+            Err(e) => e.to_string(),
+        };
     }
 
     fn act(&mut self, what: Do) {
@@ -428,6 +839,15 @@ impl Files {
                     self.open(i);
                 }
             }
+            Do::OpenWithEditor => {
+                for p in paths.iter().filter(|p| p.is_file()) {
+                    if let Err(e) = ipc::open(&["edit", &p.to_string_lossy()]) {
+                        self.message = e;
+                    }
+                }
+            }
+            Do::OpenTab(path) => self.new_tab(path),
+            Do::Go(path) => self.go(path, true),
             Do::Copy | Do::Cut => {
                 let mut text = String::from(if what == Do::Cut { "cut\n" } else { "copy\n" });
                 for p in &paths {
@@ -441,10 +861,10 @@ impl Files {
                 let text = fs::read_to_string(files_clipboard()).unwrap_or_default();
                 let mut lines = text.lines();
                 let cut = lines.next() == Some("cut");
-                let mut failed = None;
-                let mut n = 0;
+                let (mut failed, mut n) = (None, 0);
+                let dir = self.dir();
                 for line in lines {
-                    match paste(Path::new(line), &self.dir, cut) {
+                    match paste(Path::new(line), &dir, cut) {
                         Ok(()) => n += 1,
                         Err(e) => failed = Some(e.to_string()),
                     }
@@ -466,24 +886,24 @@ impl Files {
                 }
             }
             Do::Trash if !self.in_trash() => {
-                let failed = paths.iter().filter_map(|p| trash(&self.home, p).err()).last();
+                let failed = paths.iter().filter_map(|p| trash(&self.home, p).err()).fold(None, |_, e| Some(e));
                 self.reload();
                 self.message = failed.map_or_else(|| format!("{} item(s) moved to the trash", paths.len()), |e| e.to_string());
             }
             Do::Restore => {
                 let names: Vec<String> = self.chosen.iter().map(|&i| self.entries[i].name.clone()).collect();
-                let failed = names.iter().filter_map(|n| restore(&self.home, n).err()).last();
+                let failed = names.iter().filter_map(|n| restore(&self.home, n).err()).fold(None, |_, e| Some(e));
                 self.reload();
                 self.message = failed.map_or_else(|| "restored".into(), |e| e.to_string());
             }
             Do::Trash | Do::Delete => {
                 if !paths.is_empty() && self.deleting == paths {
-                    let failed = paths.iter().filter_map(|p| remove(p).err()).last();
+                    let failed = paths.iter().filter_map(|p| remove(p).err()).fold(None, |_, e| Some(e));
                     self.deleting.clear();
                     self.reload();
                     self.message = failed.map_or_else(|| "deleted".into(), |e| e.to_string());
                 } else {
-                    self.message = format!("once more to delete {} item(s) forever", paths.len());
+                    self.message = format!("once more to delete {} item(s) permanently", paths.len());
                     self.deleting = paths;
                 }
             }
@@ -494,121 +914,312 @@ impl Files {
                 self.reload();
                 self.message = "the trash is empty".into();
             }
-            Do::NewFolder => self.typing = Typing::NewFolder(String::new()),
+            Do::NewFolder => self.create(true),
+            Do::NewDocument => self.create(false),
             Do::SelectAll => self.chosen = (0..self.entries.len()).collect(),
-            Do::Properties => {
-                let path = paths.first().cloned().unwrap_or_else(|| self.dir.clone());
-                let meta = fs::symlink_metadata(&path);
-                let mut left = 20_000;
-                let size = tree_size(&path, &mut left);
-                let owner = |uid| moorust_users::all().into_iter().find(|u| u.uid == uid).map_or_else(|| uid.to_string(), |u| u.name);
-                self.properties = meta.ok().map(|m| {
-                    vec![
-                        format!("Name:     {}", path.file_name().map_or("/".into(), |n| n.to_string_lossy().into_owned())),
-                        format!("In:       {}", path.parent().map_or("/".into(), |p| p.display().to_string())),
-                        format!("Kind:     {}", if m.is_dir() { "folder" } else if m.is_symlink() { "link" } else { "file" }),
-                        format!("Size:     {}{}", human(size), if left == 0 { " or more" } else { "" }),
-                        format!("Owner:    {}", owner(m.uid())),
-                        format!("Rights:   {:o}", m.mode() & 0o7777),
-                    ]
-                });
+            Do::Terminal => {
+                let dir = paths.iter().find(|p| p.is_dir()).cloned().unwrap_or_else(|| self.dir());
+                let command = format!("cd {} && exec sh -l", quote(&dir.to_string_lossy()));
+                if let Err(e) = ipc::open(&["term", &command]) {
+                    self.message = e;
+                }
             }
+            Do::AddBookmark(path) => self.bookmark(path, true),
+            Do::RemoveBookmark(path) => self.bookmark(path, false),
+            Do::SortBy(s) => self.sort_by(s),
+            Do::Hidden => {
+                self.hidden = !self.hidden;
+                self.refresh();
+            }
+            Do::Eject(path) => self.eject(&path),
+            Do::Properties => self.show_properties(paths.first().cloned().unwrap_or_else(|| self.dir())),
         }
     }
 
-    fn actions(&self, on_item: bool) -> Vec<Do> {
-        if !on_item {
-            let mut v = vec![Do::NewFolder, Do::Paste, Do::SelectAll, Do::Properties];
-            if self.in_trash() {
-                v.push(Do::EmptyTrash);
-            }
-            return v;
-        }
+    fn sort_by(&mut self, s: Sort) {
+        // The same column again turns the order round.
+        self.reverse = self.sort == s && !self.reverse;
+        self.sort = s;
+        self.refresh();
+    }
+
+    fn show_properties(&mut self, path: PathBuf) {
+        let Ok(m) = fs::symlink_metadata(&path) else { return };
+        let mut left = 20_000;
+        let size = tree_size(&path, &mut left);
+        let owner = |uid| moorust_users::all().into_iter().find(|u| u.uid == uid).map_or_else(|| uid.to_string(), |u| u.name);
+        let name = path.file_name().map_or("/".into(), |n| n.to_string_lossy().into_owned());
+        let kind = if m.is_symlink() { "Link".into() } else { type_label(&name, kind_of(&name, m.is_dir())) };
+        self.properties = Some(vec![
+            format!("Name:      {}", name),
+            format!("Type:      {}", kind),
+            format!("Location:  {}", path.parent().map_or("/".into(), |p| p.display().to_string())),
+            format!("Size:      {}{}", human(size), if left == 0 { " or more" } else { "" }),
+            format!("Modified:  {}", date(m.mtime())),
+            format!("Owner:     {}", owner(m.uid())),
+            format!("Rights:    {:o}", m.mode() & 0o7777),
+            format!("Free:      {}", free_space(&path).map_or("?".into(), human)),
+        ]);
+    }
+
+    fn item_menu(&self, i: usize) -> Vec<Option<Do>> {
         if self.in_trash() {
-            return vec![Do::Restore, Do::Delete, Do::Properties];
+            return vec![Some(Do::Restore), Some(Do::Delete), None, Some(Do::Properties)];
         }
-        let mut v = vec![Do::Open, Do::Cut, Do::Copy, Do::Rename, Do::Trash, Do::Delete, Do::Properties];
-        if self.chosen.iter().next().is_some_and(|&i| self.entries[i].kind == Kind::Archive) {
-            v.insert(1, Do::Extract);
+        let e = &self.entries[i];
+        let path = self.dir().join(&e.name);
+        let mut v = vec![Some(Do::Open)];
+        if e.kind == Kind::Folder {
+            v.push(Some(Do::OpenTab(path.clone())));
+            v.push(Some(Do::Terminal));
+        } else {
+            v.push(Some(Do::OpenWithEditor));
+        }
+        if e.kind == Kind::Archive {
+            v.push(Some(Do::Extract));
+        }
+        v.extend([None, Some(Do::Cut), Some(Do::Copy), None, Some(Do::Rename), Some(Do::Trash), Some(Do::Delete), None]);
+        if e.kind == Kind::Folder {
+            v.push(Some(Do::AddBookmark(path)));
+        }
+        v.push(Some(Do::Properties));
+        v
+    }
+
+    fn background_menu(&self) -> Vec<Option<Do>> {
+        let mut v = vec![Some(Do::NewFolder), Some(Do::NewDocument), None, Some(Do::Paste), Some(Do::SelectAll), None, Some(Do::Terminal), Some(Do::AddBookmark(self.dir())), None];
+        v.extend([Sort::Name, Sort::Size, Sort::Type, Sort::Modified].map(|s| Some(Do::SortBy(s))));
+        v.extend([Some(Do::Hidden), None, Some(Do::Properties)]);
+        if self.in_trash() {
+            v.push(Some(Do::EmptyTrash));
         }
         v
     }
 
-    fn typed(&mut self, bytes: &[u8]) {
-        let text = match &mut self.typing {
-            Typing::NewFolder(t) | Typing::Rename(_, t) => t,
-            Typing::None => return,
-        };
-        match bytes {
-            [b'\r'] => {
-                let name = std::mem::take(text);
-                let was = std::mem::replace(&mut self.typing, Typing::None);
-                if name.is_empty() || name.contains('/') || name == "." || name == ".." {
-                    self.message = "not a usable name".into();
-                    return;
-                }
-                let to = self.dir.join(&name);
-                let result = match was {
-                    Typing::Rename(i, _) if self.entries.get(i).is_some_and(|e| e.name != name) => move_to(&self.dir.join(&self.entries[i].name), &to),
-                    Typing::NewFolder(_) => fs::create_dir(&to),
-                    _ => Ok(()),
-                };
-                self.reload();
-                self.message = result.err().map(|e| e.to_string()).unwrap_or_default();
-                if let Some(i) = self.entries.iter().position(|e| e.name == name) {
-                    self.cursor = i;
-                    self.chosen = [i].into();
-                    self.follow();
-                }
+    fn popup_rect(&self) -> Option<Rect> {
+        let p = self.popup.as_ref()?;
+        let h = p.items.iter().map(|i| if i.is_some() { MENU_ROW } else { 9 }).sum::<i32>() + 8;
+        Some(Rect { x: p.x.min(self.size.0 - MENU_W - 2), y: p.y.min(self.size.1 - h - 2).max(0), w: MENU_W, h })
+    }
+
+    /// The menu entry at a point.
+    fn popup_hit(&self, x: i32, y: i32) -> Option<Do> {
+        let r = self.popup_rect()?;
+        if !r.has(x, y) {
+            return None;
+        }
+        let mut at = r.y + 4;
+        for item in &self.popup.as_ref()?.items {
+            let h = if item.is_some() { MENU_ROW } else { 9 };
+            if y >= at && y < at + h {
+                return item.clone();
             }
-            [0x1b] => self.typing = Typing::None,
+            at += h;
+        }
+        None
+    }
+
+    /// Typing into a line of text. True when Enter was pressed.
+    fn edit(text: &mut String, bytes: &[u8], ctrl_v: bool) -> Option<bool> {
+        if ctrl_v {
+            text.push_str(clip::paste().lines().next().unwrap_or(""));
+            return None;
+        }
+        match bytes {
+            [b'\r'] => return Some(true),
+            [0x1b] => return Some(false),
             [0x7f] => {
                 text.pop();
             }
-            [b] if (32..127).contains(b) => text.push(*b as char),
+            [b] if (32..127).contains(b) && text.len() < 255 => text.push(*b as char),
             _ => {}
+        }
+        None
+    }
+
+    fn typed(&mut self, bytes: &[u8], ctrl_v: bool) {
+        match std::mem::replace(&mut self.typing, Typing::None) {
+            Typing::None => {}
+            Typing::Search => {
+                let mut text = self.tab().search.clone();
+                let done = Self::edit(&mut text, bytes, ctrl_v);
+                if done == Some(false) {
+                    text.clear();
+                }
+                self.tab_mut().search = text;
+                self.refresh();
+                match done {
+                    None => self.typing = Typing::Search,
+                    Some(true) if !self.entries.is_empty() => self.select_only(0),
+                    _ => {}
+                }
+            }
+            Typing::Location(mut text) => match Self::edit(&mut text, bytes, ctrl_v) {
+                None => self.typing = Typing::Location(text),
+                Some(false) => {}
+                Some(true) => {
+                    let path = match text.strip_prefix('~') {
+                        Some(rest) => self.home.join(rest.trim_start_matches('/')),
+                        None => PathBuf::from(&text),
+                    };
+                    if path.is_dir() {
+                        self.go(path, true);
+                    } else {
+                        self.message = format!("{} is not a folder", text);
+                    }
+                }
+            },
+            Typing::Rename(i, mut text) => match Self::edit(&mut text, bytes, ctrl_v) {
+                None => self.typing = Typing::Rename(i, text),
+                Some(false) => {}
+                Some(true) => {
+                    let name = text;
+                    if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+                        self.message = "not a usable name".into();
+                        return;
+                    }
+                    let dir = self.dir();
+                    let result = match self.entries.get(i) {
+                        Some(e) if e.name != name => move_to(&dir.join(&e.name), &dir.join(&name)),
+                        _ => Ok(()),
+                    };
+                    self.reload();
+                    self.message = result.err().map(|e| e.to_string()).unwrap_or_default();
+                    if let Some(i) = self.entries.iter().position(|e| e.name == name) {
+                        self.select_only(i);
+                    }
+                }
+            },
         }
     }
 
-    fn popup_rect(&self) -> Option<Rect> {
-        let (x, y, items) = self.popup.as_ref()?;
-        let h = items.len() as i32 * 22 + 8;
-        Some(Rect { x: (*x).min(self.size.0 - MENU_W), y: (*y).min(self.size.1 - h).max(0), w: MENU_W, h })
+    fn status(&self) -> String {
+        if !self.message.is_empty() {
+            return self.message.clone();
+        }
+        if self.chosen.is_empty() {
+            let free = free_space(&self.dir()).map_or_else(String::new, |f| format!(", Free space: {}", human(f)));
+            return format!("{} items{}", self.entries.len(), free);
+        }
+        let files: u64 = self.chosen.iter().filter_map(|&i| self.entries.get(i)).filter(|e| e.kind != Kind::Folder).map(|e| e.size).sum();
+        let one = (self.chosen.len() == 1).then(|| self.chosen.iter().next().and_then(|&i| self.entries.get(i))).flatten();
+        match one {
+            Some(e) if e.kind == Kind::Folder => format!("\"{}\" selected", e.name),
+            Some(e) => format!("\"{}\" selected ({})", e.name, human(e.size)),
+            None if files > 0 => format!("{} items selected ({})", self.chosen.len(), human(files)),
+            None => format!("{} items selected", self.chosen.len()),
+        }
+    }
+
+    fn click_content(&mut self, x: i32, y: i32, double: bool) {
+        if self.view == View::List && y >= self.top() && y < self.top() + HEADER_H {
+            let right = self.size.0 - 8;
+            let s = if x >= right - 168 {
+                Sort::Modified
+            } else if x >= right - 308 {
+                Sort::Type
+            } else if x >= right - 398 {
+                Sort::Size
+            } else {
+                Sort::Name
+            };
+            return self.sort_by(s);
+        }
+        let Some(i) = self.at(x, y) else {
+            self.chosen.clear();
+            return;
+        };
+        let cursor = self.tab().cursor;
+        if self.mods & 4 != 0 {
+            if !self.chosen.remove(&i) {
+                self.chosen.insert(i);
+            }
+        } else if self.mods & 1 != 0 {
+            self.chosen.extend(cursor.min(i)..=cursor.max(i));
+        } else {
+            self.chosen = [i].into();
+        }
+        self.tab_mut().cursor = i;
+        if double && self.mods & 5 == 0 {
+            self.open(i);
+        }
     }
 }
 
-fn icon(c: &mut Canvas, x: i32, y: i32, kind: Kind, s: i32) {
-    // Drawn on a 20 x 18 grid, `s` pixels per square.
-    let mut part = |a: i32, b: i32, w: i32, h: i32, colour: u32| c.fill(x + a * s, y + b * s, w * s, h * s, colour);
+/// Icons on a grid of 20 by 18 squares, `u` pixels each.
+fn icon(c: &mut Canvas, x: i32, y: i32, kind: Kind, u: i32) {
+    let mut part = |a: i32, b: i32, w: i32, h: i32, colour: u32| c.fill(x + a * u, y + b * u, w * u, h * u, colour);
     match kind {
         Kind::Folder => {
-            part(1, 2, 7, 3, 0xc8932f);
-            part(1, 4, 18, 12, 0xe2b04a);
+            // Mint-Y: a green folder, its tab at the back and a lighter front.
+            part(1, 2, 7, 2, 0x6f8a58);
+            part(1, 3, 18, 13, 0x6f8a58);
+            part(2, 5, 16, 1, 0xe8ecef);
+            part(1, 6, 18, 11, 0x8fa876);
+            part(1, 6, 18, 1, 0xa9c08f);
+            part(1, 16, 18, 1, 0x7a9363);
         }
         Kind::Picture => {
-            part(2, 1, 16, 16, 0xe6e9ef);
-            part(4, 3, 12, 12, 0x6aa5e0);
-            part(11, 4, 3, 3, 0xf4d35e);
-            part(5, 10, 10, 5, 0x4e9a4e);
+            part(2, 1, 16, 16, 0xd9dde3);
+            part(3, 2, 14, 14, 0x5f93c9);
+            part(12, 4, 3, 3, 0xf4d35e);
+            part(3, 11, 14, 5, 0x5e9b5a);
+            part(6, 9, 4, 2, 0x5e9b5a);
         }
         Kind::Archive => {
-            part(3, 1, 14, 16, 0xa4784e);
-            part(9, 1, 2, 10, 0xdfe3ea);
+            part(3, 1, 14, 16, 0xb08a5a);
+            part(3, 1, 14, 1, 0xc9a36f);
+            part(9, 1, 2, 9, 0x5c4a35);
+            part(8, 9, 4, 3, 0xdfe3ea);
         }
         Kind::Text | Kind::Other => {
-            part(4, 1, 12, 16, 0xe6e9ef);
+            part(4, 1, 10, 16, 0xeeeeec);
+            part(14, 4, 2, 13, 0xeeeeec);
+            part(14, 1, 2, 3, 0xbfc3c8);
             if kind == Kind::Text {
-                for line in [4, 7, 10, 13] {
-                    part(6, line, 8, 1, 0x707888);
+                for line in [5, 8, 11, 14] {
+                    part(6, line, 8, 1, 0x8a919c);
                 }
+            } else {
+                part(6, 7, 8, 6, 0xbfc3c8);
             }
         }
     }
+}
+
+/// A disk drive, 20 by 18.
+fn drive(c: &mut Canvas, x: i32, y: i32) {
+    c.fill(x + 1, y + 5, 18, 10, 0x9aa1ab);
+    c.fill(x + 1, y + 5, 18, 2, 0xc3c8cf);
+    c.fill(x + 3, y + 10, 10, 2, 0x5d636c);
+    c.fill(x + 15, y + 10, 2, 2, 0x8fa876);
+}
+
+/// A chevron (`dx` -1 left, 1 right) or, with `dx` 0, one pointing up.
+fn arrow(c: &mut Canvas, r: Rect, dx: i32, colour: u32) {
+    let (cx, cy) = (r.x + r.w / 2, r.y + r.h / 2);
+    for k in -5..=5i32 {
+        let d = 5 - k.abs();
+        if dx == 0 {
+            c.fill(cx + k - 1, cy + 2 - d, 3, 2, colour);
+        } else {
+            c.fill(cx + dx * (d - 2) - 1, cy + k, 2, 1, colour);
+        }
+    }
+}
+
+fn house(c: &mut Canvas, r: Rect, colour: u32) {
+    let (cx, cy) = (r.x + r.w / 2, r.y + r.h / 2);
+    for k in 0..6 {
+        c.fill(cx - k - 1, cy - 6 + k, 2 * k + 2, 1, colour);
+    }
+    c.fill(cx - 5, cy, 10, 6, colour);
+    c.fill(cx - 1, cy + 2, 3, 4, ui::BAR);
 }
 
 impl App for Files {
     fn size(&self) -> (i32, i32) {
-        (760, 480)
+        (900, 560)
     }
 
     fn resizable(&self) -> bool {
@@ -616,14 +1227,15 @@ impl App for Files {
     }
 
     fn resize(&mut self, w: i32, h: i32) {
-        self.size = (w.max(480), h.max(240));
+        self.size = (w.max(640), h.max(320));
         self.popup = None;
         self.follow();
     }
 
     fn title(&self) -> String {
-        let name = self.dir.file_name().map_or("Computer".into(), |n| n.to_string_lossy().into_owned());
-        format!("{} - Files", if self.in_trash() { "Trash".into() } else { name })
+        let dir = self.dir();
+        let name = if self.in_trash() { "Trash".into() } else if dir == self.home { "Home".into() } else { dir.file_name().map_or("File System".into(), |n| n.to_string_lossy().into_owned()) };
+        format!("{} - Files", name)
     }
 
     fn tick(&self) -> Option<std::time::Duration> {
@@ -633,92 +1245,288 @@ impl App for Files {
     fn ready(&mut self) -> bool {
         // Sticks come and go on their own.
         let sticks = Self::sticks();
-        let changed = sticks != self.shown_sticks;
-        if changed {
-            self.shown_sticks = sticks;
-            if !self.dir.exists() || (self.dir.starts_with("/media") && !self.shown_sticks.iter().any(|s| self.dir.starts_with(Path::new("/media").join(s)))) {
-                self.go(self.home.clone(), false);
+        if sticks == self.shown_sticks {
+            return false;
+        }
+        self.shown_sticks = sticks;
+        for i in 0..self.tabs.len() {
+            let d = &self.tabs[i].dir;
+            if !d.exists() || (d.starts_with("/media") && !self.shown_sticks.iter().any(|s| d.starts_with(Path::new("/media").join(s)))) {
+                self.tabs[i] = Tab::at(self.home.clone());
             }
         }
-        changed
+        self.reload();
+        true
     }
 
     fn draw(&mut self, c: &mut Canvas) {
         let (w, h) = (c.w, c.h);
+        let gw = glyph_w();
+        let dir = self.dir();
         c.fill(0, 0, w, h, ui::FIELD);
+        let rename = match &self.typing {
+            Typing::Rename(i, t) => Some((*i, t.clone())),
+            _ => None,
+        };
+        // The files.
+        let list = self.view == View::List;
+        let right = w - 8;
         for (i, e) in self.entries.iter().enumerate() {
             let Some(r) = self.cell(i) else { continue };
-            if self.chosen.contains(&i) {
-                c.fill(r.x + 2, r.y + 1, r.w - 4, r.h - 2, 0x35567f);
-            } else if i == self.cursor {
-                c.fill(r.x + 2, r.y + r.h - 3, r.w - 4, 2, 0x35567f);
-            }
-            let name = match &self.typing {
-                Typing::Rename(j, t) if *j == i => format!("{}_", t),
+            let chosen = self.chosen.contains(&i);
+            let name = match &rename {
+                Some((j, t)) if *j == i => format!("{}_", t),
                 _ => e.name.clone(),
             };
-            if self.list {
-                icon(c, r.x + 8, r.y + 2, e.kind, 1);
-                c.text(r.x + 36, r.y + 3, &ui::clip(&name, ((r.w - 140) / glyph_w()).max(4) as usize), ui::TEXT);
-                let size = if e.kind == Kind::Folder { "folder".into() } else { human(e.size) };
-                c.text(r.x + r.w - 90, r.y + 3, &size, ui::DIM);
-            } else {
-                icon(c, r.x + (r.w - 40) / 2, r.y + 8, e.kind, 2);
-                let shown = ui::clip(&name, (r.w / glyph_w() - 1) as usize);
-                c.text(r.x + (r.w - shown.chars().count() as i32 * glyph_w()) / 2, r.y + 52, &shown, ui::TEXT);
+            match self.view {
+                View::List => {
+                    if chosen {
+                        c.fill(r.x, r.y, r.w, r.h, ui::ACCENT);
+                    } else if i % 2 == 1 {
+                        c.fill(r.x, r.y, r.w, r.h, ui::BACK);
+                    }
+                    let iy = r.y + (r.h - 18) / 2;
+                    icon(c, r.x + 8, iy, e.kind, 1);
+                    let ty = r.y + (r.h - GLYPH_H) / 2;
+                    c.text(r.x + 36, ty, &ui::clip(&name, ((right - 390 - r.x - 44) / gw).max(4) as usize), ui::TEXT);
+                    let size = if e.kind == Kind::Folder { String::new() } else { human(e.size) };
+                    let dim = if chosen { ui::TEXT } else { ui::DIM };
+                    c.text(right - 390, ty, &size, dim);
+                    c.text(right - 300, ty, &ui::clip(&type_label(&e.name, e.kind), 18), dim);
+                    c.text(right - 160, ty, &date(e.modified), dim);
+                }
+                View::Compact => {
+                    if chosen {
+                        c.fill(r.x + 2, r.y + 1, r.w - 4, r.h - 2, ui::ACCENT);
+                    }
+                    icon(c, r.x + 6, r.y + 3, e.kind, 1);
+                    c.text(r.x + 32, r.y + 4, &ui::clip(&name, ((r.w - 38) / gw) as usize), ui::TEXT);
+                }
+                View::Icons => {
+                    let u = self.zoom;
+                    let (iw, ih) = (20 * u, 18 * u);
+                    let ix = r.x + (r.w - iw) / 2;
+                    if chosen {
+                        c.fill(ix - 4, r.y + 4, iw + 8, ih + 8, ui::BUTTON);
+                    }
+                    icon(c, ix, r.y + 8, e.kind, u);
+                    // The name in up to two lines under the icon.
+                    let room = ((r.w - 6) / gw).max(4) as usize;
+                    let chars: Vec<char> = name.chars().collect();
+                    let lines: Vec<String> = if chars.len() <= room {
+                        vec![name.clone()]
+                    } else {
+                        let rest: String = chars[room..].iter().collect();
+                        vec![chars[..room].iter().collect(), ui::clip(&rest, room)]
+                    };
+                    let ty = r.y + ih + 16;
+                    for (k, line) in lines.iter().enumerate() {
+                        let lw = line.chars().count() as i32 * gw;
+                        let lx = r.x + (r.w - lw) / 2;
+                        let ly = ty + k as i32 * GLYPH_H;
+                        if chosen {
+                            c.fill(lx - 3, ly - 1, lw + 6, GLYPH_H + 2, ui::ACCENT);
+                        }
+                        c.text(lx, ly, line, ui::TEXT);
+                    }
+                }
             }
         }
         if self.entries.is_empty() {
-            c.text(SIDE + 20, TOP + 20, if self.in_trash() { "The trash is empty" } else { "This folder is empty" }, ui::DIM);
+            let text = if !self.tab().search.is_empty() {
+                "No files match the search"
+            } else if self.in_trash() {
+                "The trash is empty"
+            } else {
+                "This folder is empty"
+            };
+            let x = SIDE + (w - SIDE - text.len() as i32 * gw) / 2;
+            c.text(x, self.content_top() + 60, text, ui::DIM);
         }
-        // Toolbar and path.
-        c.fill(0, 0, w, TOP, ui::BAR);
-        for (r, label) in ui::row(8, 6, &TOOLS).into_iter().zip(TOOLS) {
-            let on = (label == "Hidden" && self.hidden) || (label == "Icons/List" && self.list);
-            ui::button(c, r, label, if on { ui::ACCENT } else { ui::BUTTON });
-        }
-        c.fill(8, 38, w - 16, 26, ui::FIELD);
-        c.text(16, 43, &ui::clip(&self.dir.display().to_string(), ((w - 32) / glyph_w()) as usize), ui::TEXT);
-        if self.list {
-            c.text(SIDE + 36, TOP + 3, "Name", ui::DIM);
-            c.text(w - 90, TOP + 3, "Size", ui::DIM);
-        }
-        // Places.
-        c.fill(0, TOP, SIDE, h - TOP, ui::BACK);
-        for (i, (name, path)) in self.places().into_iter().enumerate() {
-            let y = TOP + 6 + i as i32 * 26;
-            if path == self.dir {
-                c.fill(4, y, SIDE - 8, 24, ui::ACCENT);
-            }
-            c.text(14, y + 4, &name, ui::TEXT);
-            if name.starts_with("USB ") {
-                // Eject.
-                c.fill(SIDE - 22, y + 15, 12, 3, ui::TEXT);
-                c.glyph(SIDE - 20, y + 1, '^', ui::TEXT, true);
+        if list {
+            let y = self.top();
+            c.fill(SIDE, y, w - SIDE, HEADER_H, ui::BACK);
+            c.fill(SIDE, y + HEADER_H - 1, w - SIDE, 1, ui::BUTTON);
+            for (s, x) in [(Sort::Name, SIDE + 36), (Sort::Size, right - 390), (Sort::Type, right - 300), (Sort::Modified, right - 160)] {
+                let label = format!("{}{}", sort_name(s), if self.sort == s { if self.reverse { " v" } else { " ^" } } else { "" });
+                c.text(x, y + 4, &label, if self.sort == s { ui::TEXT } else { ui::DIM });
+                if s != Sort::Name {
+                    c.fill(x - 8, y + 4, 1, HEADER_H - 8, ui::BUTTON);
+                }
             }
         }
-        c.fill(SIDE, h - BOTTOM, w - SIDE, BOTTOM, ui::BAR);
+        // Tabs.
+        if self.tabs.len() > 1 {
+            c.fill(0, TOOL_H, w, TAB_H, ui::BAR);
+            for (i, r) in self.tab_rects().into_iter().enumerate() {
+                let on = i == self.active;
+                c.fill(r.x + 1, r.y + 2, r.w - 2, r.h - 2, if on { ui::FIELD } else { ui::BACK });
+                if on {
+                    c.fill(r.x + 1, r.y + 2, r.w - 2, 2, ui::ACCENT);
+                }
+                let d = &self.tabs[i].dir;
+                let name = if *d == self.home { "Home".into() } else { d.file_name().map_or("File System".into(), |n| n.to_string_lossy().into_owned()) };
+                c.text(r.x + 10, r.y + 7, &ui::clip(&name, ((r.w - 34) / gw).max(2) as usize), if on { ui::TEXT } else { ui::DIM });
+                c.text(r.x + r.w - 18, r.y + 7, "x", ui::DIM);
+            }
+        }
+        // The side panel.
+        let top = self.top();
+        c.fill(0, top, SIDE, h - top - STATUS_H, ui::BACK);
+        c.fill(SIDE - 1, top, 1, h - top - STATUS_H, ui::BAR);
+        for (k, row) in self.side_rows().into_iter().enumerate() {
+            let y = top + 6 + k as i32 * SIDE_ROW;
+            if y + SIDE_ROW > h - STATUS_H {
+                break;
+            }
+            match &row {
+                Side::Heading(t) => c.text(10, y + 6, t, ui::DIM),
+                _ => {
+                    let path = Self::side_path(&row).unwrap_or_default();
+                    if path == dir {
+                        c.fill(4, y, SIDE - 9, SIDE_ROW, ui::ACCENT);
+                    }
+                    let (label, kind) = match &row {
+                        Side::Place(n, _, k) => (n.clone(), *k),
+                        Side::Bookmark(p) => (p.file_name().map_or("/".into(), |n| n.to_string_lossy().into_owned()), Kind::Folder),
+                        Side::Stick(s) => (format!("USB {}", s), Kind::Other),
+                        Side::Heading(_) => unreachable!(),
+                    };
+                    if matches!(row, Side::Stick(_)) || (kind == Kind::Other && path == Path::new("/")) {
+                        drive(c, 14, y + 3);
+                    } else {
+                        icon(c, 14, y + 3, kind, 1);
+                    }
+                    let room = if matches!(row, Side::Stick(_)) { SIDE - 72 } else { SIDE - 50 };
+                    c.text(40, y + 4, &ui::clip(&label, (room / gw) as usize), ui::TEXT);
+                    if matches!(row, Side::Stick(_)) {
+                        // Eject: a triangle on a bar.
+                        let ex = SIDE - 24;
+                        for k in 0..5 {
+                            c.fill(ex + 5 - k, y + 6 + k, 2 * k + 2, 1, ui::TEXT);
+                        }
+                        c.fill(ex, y + 13, 12, 2, ui::TEXT);
+                    }
+                }
+            }
+        }
+        // The toolbar.
+        c.fill(0, 0, w, TOOL_H, ui::BAR);
+        c.fill(0, TOOL_H - 1, w, 1, ui::BACK);
+        let t = self.toolbar();
+        let can = [!self.tab().past.is_empty(), !self.tab().future.is_empty(), dir.parent().is_some(), true];
+        for (k, r) in t.nav.iter().enumerate() {
+            ui::button(c, *r, "", ui::BUTTON);
+            let colour = if can[k] { ui::TEXT } else { ui::DIM };
+            match k {
+                0 => arrow(c, *r, -1, colour),
+                1 => arrow(c, *r, 1, colour),
+                2 => arrow(c, *r, 0, colour),
+                _ => house(c, *r, colour),
+            }
+        }
+        match &self.typing {
+            Typing::Location(text) => {
+                let r = t.path;
+                c.fill(r.x, r.y + 2, r.w, r.h - 4, ui::FIELD);
+                c.fill(r.x, r.y + r.h - 4, r.w, 2, ui::ACCENT);
+                let shown: String = format!("{}_", text);
+                let room = ((r.w - 12) / gw).max(4) as usize;
+                let tail: String = shown.chars().skip(shown.chars().count().saturating_sub(room)).collect();
+                c.text(r.x + 6, r.y + 6, &tail, ui::TEXT);
+            }
+            _ => {
+                let rects = self.crumb_rects();
+                let last = rects.len().saturating_sub(1);
+                for (k, (r, name, _)) in rects.into_iter().enumerate() {
+                    ui::button(c, r, &ui::clip(&name, ((r.w - 12) / gw).max(1) as usize), if k == last { ui::ACCENT } else { ui::BUTTON });
+                }
+            }
+        }
+        if let Some(r) = t.search {
+            c.fill(r.x, r.y, r.w, r.h, ui::FIELD);
+            let focused = matches!(self.typing, Typing::Search);
+            if focused {
+                c.fill(r.x, r.y + r.h - 2, r.w, 2, ui::ACCENT);
+            }
+            let text = &self.tab().search;
+            let shown = if text.is_empty() && !focused { "Search".to_string() } else { format!("{}{}", text, if focused { "_" } else { "" }) };
+            c.text(r.x + 6, r.y + 4, &ui::clip(&shown, ((r.w - 12) / gw) as usize), if text.is_empty() && !focused { ui::DIM } else { ui::TEXT });
+        }
+        for (k, r) in t.views.iter().enumerate() {
+            let on = [View::Icons, View::List, View::Compact][k] == self.view;
+            ui::button(c, *r, "", if on { ui::ACCENT } else { ui::BUTTON });
+            let (x, y) = (r.x + 8, r.y + 7);
+            match k {
+                0 => {
+                    for (a, b) in [(0, 0), (8, 0), (0, 8), (8, 8)] {
+                        c.fill(x + a, y + b, 6, 6, ui::TEXT);
+                    }
+                }
+                1 => {
+                    for b in [0, 5, 10] {
+                        c.fill(x, y + b, 14, 2, ui::TEXT);
+                    }
+                }
+                _ => {
+                    for (a, b) in [(0, 0), (0, 5), (0, 10), (8, 0), (8, 5), (8, 10)] {
+                        c.fill(x + a, y + b, 6, 2, ui::TEXT);
+                    }
+                }
+            }
+        }
+        ui::button(c, t.find, "", if t.search.is_some() { ui::ACCENT } else { ui::BUTTON });
+        // A magnifying glass.
+        let (gx, gy) = (t.find.x + 8, t.find.y + 6);
+        c.fill(gx + 2, gy, 6, 2, ui::TEXT);
+        c.fill(gx + 2, gy + 8, 6, 2, ui::TEXT);
+        c.fill(gx, gy + 2, 2, 6, ui::TEXT);
+        c.fill(gx + 8, gy + 2, 2, 6, ui::TEXT);
+        for k in 0..5 {
+            c.fill(gx + 9 + k, gy + 9 + k, 2, 2, ui::TEXT);
+        }
+        // The status bar with the zoom.
+        let sy = h - STATUS_H;
+        c.fill(0, sy, w, STATUS_H, ui::BAR);
         let status = match &self.typing {
-            Typing::NewFolder(t) => format!("New folder: {}_   (Enter, Esc)", t),
-            Typing::Rename(..) => "Type the new name, then Enter (Esc cancels)".into(),
-            Typing::None if !self.message.is_empty() => self.message.clone(),
-            Typing::None if self.chosen.is_empty() => format!("{} items", self.entries.len()),
-            Typing::None => format!("{} of {} selected", self.chosen.len(), self.entries.len()),
+            Typing::Rename(..) => "Type the new name, then Enter (Esc cancels)".to_string(),
+            Typing::Location(_) => "Type a folder, then Enter (Esc cancels)".to_string(),
+            _ => self.status(),
         };
-        c.text(SIDE + 8, h - BOTTOM + 4, &ui::clip(&status, ((w - SIDE - 16) / glyph_w()) as usize), ui::TEXT);
-        if let (Some(r), Some((_, _, items))) = (self.popup_rect(), &self.popup) {
-            c.fill(r.x - 1, r.y - 1, r.w + 2, r.h + 2, 0x6a7080);
+        c.text(10, sy + 5, &ui::clip(&status, ((w - 160) / gw).max(4) as usize), ui::TEXT);
+        let [minus, plus] = self.zoom_rects();
+        c.text(minus.x + 7, sy + 5, "-", ui::TEXT);
+        c.text(plus.x + 7, sy + 5, "+", ui::TEXT);
+        let (tx, tw) = (minus.x + minus.w + 6, plus.x - minus.x - minus.w - 12);
+        c.fill(tx, sy + 12, tw, 2, ui::BUTTON);
+        let knob = tx + (self.zoom - 1) * (tw - 8) / 3;
+        c.fill(knob, sy + 7, 8, 12, ui::TEXT);
+        // Menus and dialogs on top.
+        if let (Some(r), Some(p)) = (self.popup_rect(), &self.popup) {
+            c.fill(r.x - 1, r.y - 1, r.w + 2, r.h + 2, ui::BUTTON);
             c.fill(r.x, r.y, r.w, r.h, ui::BACK);
-            for (i, d) in items.iter().enumerate() {
-                c.text(r.x + 12, r.y + 7 + i as i32 * 22, d.label(), ui::TEXT);
+            let mut y = r.y + 4;
+            for item in &p.items {
+                match item {
+                    Some(d) => {
+                        c.text(r.x + 12, y + 3, &d.label(self), ui::TEXT);
+                        y += MENU_ROW;
+                    }
+                    None => {
+                        c.fill(r.x + 8, y + 4, r.w - 16, 1, ui::BUTTON);
+                        y += 9;
+                    }
+                }
             }
         }
         if let Some(lines) = &self.properties {
-            let r = Rect { x: w / 2 - 190, y: h / 2 - 90, w: 380, h: 180 };
-            c.fill(r.x - 1, r.y - 1, r.w + 2, r.h + 2, 0x6a7080);
+            let r = Rect { x: w / 2 - 210, y: h / 2 - 120, w: 420, h: 240 };
+            c.fill(r.x - 1, r.y - 1, r.w + 2, r.h + 2, ui::BUTTON);
             c.fill(r.x, r.y, r.w, r.h, ui::BACK);
+            c.fill(r.x, r.y, r.w, 30, ui::BAR);
+            c.text(r.x + 14, r.y + 7, "Properties", ui::TEXT);
             for (i, line) in lines.iter().enumerate() {
-                c.text(r.x + 14, r.y + 14 + i as i32 * (GLYPH_H + 4), &ui::clip(line, ((r.w - 28) / glyph_w()) as usize), ui::TEXT);
+                c.text(r.x + 14, r.y + 42 + i as i32 * (GLYPH_H + 5), &ui::clip(line, ((r.w - 28) / gw) as usize), ui::TEXT);
             }
             c.text(r.x + 14, r.y + r.h - 24, "click or Esc to close", ui::DIM);
         }
@@ -730,28 +1538,74 @@ impl App for Files {
 
     fn key(&mut self, p: Press) {
         let bytes = bytes_for(p.code, p.mods, p.locked, false);
+        let (ctrl, shift, alt) = (p.mods & 4 != 0, p.mods & 1 != 0, p.mods & 8 != 0);
         if self.properties.take().is_some() || (self.popup.take().is_some() && bytes == [0x1b]) {
             return;
         }
         if !matches!(self.typing, Typing::None) {
-            return self.typed(&bytes);
+            // Ctrl+F leaves the search, or moves into it; other Ctrl keys still work.
+            if !(ctrl && matches!(p.code, 33 | 38 | 20 | 17)) {
+                return self.typed(&bytes, ctrl && p.code == 47);
+            }
+            if matches!(self.typing, Typing::Search) && p.code == 33 {
+                self.typing = Typing::None;
+                return;
+            }
+            self.typing = Typing::None;
         }
         self.message.clear();
+        if ctrl {
+            match p.code {
+                46 => self.act(Do::Copy),
+                45 => self.act(Do::Cut),
+                47 => self.act(Do::Paste),
+                30 => self.act(Do::SelectAll),
+                35 => self.act(Do::Hidden),
+                38 => self.typing = Typing::Location(self.dir().display().to_string()),
+                33 => self.typing = Typing::Search,
+                20 => self.new_tab(self.dir()),
+                17 => self.close_tab(self.active),
+                15 => self.switch((self.active + if shift { self.tabs.len() - 1 } else { 1 }) % self.tabs.len()),
+                32 => self.act(Do::AddBookmark(self.dir())),
+                49 if shift => self.act(Do::NewFolder),
+                2 => self.view = View::Icons,
+                3 => self.view = View::List,
+                4 => self.view = View::Compact,
+                13 | 78 => self.set_zoom(1),
+                12 | 74 => self.set_zoom(-1),
+                11 => self.zoom = 2,
+                _ => {}
+            }
+            self.follow();
+            return;
+        }
+        if alt {
+            match p.code {
+                105 => self.back(),
+                106 => self.forward(),
+                103 => self.up(),
+                102 => self.go(self.home.clone(), true),
+                _ => {}
+            }
+            return;
+        }
         let columns = self.columns();
         let last = self.entries.len().saturating_sub(1);
+        let cursor = self.tab().cursor;
         let to = match p.code {
-            103 => Some(self.cursor.saturating_sub(columns)),
-            108 => Some((self.cursor + columns).min(last)),
-            105 if p.mods & 8 != 0 => return self.tool(0),
-            105 => Some(self.cursor.saturating_sub(1)),
-            106 => Some((self.cursor + 1).min(last)),
+            103 => Some(cursor.saturating_sub(columns)),
+            108 => Some((cursor + columns).min(last)),
+            105 => Some(cursor.saturating_sub(1)),
+            106 => Some((cursor + 1).min(last)),
+            104 => Some(cursor.saturating_sub(columns * self.rows_shown())),
+            109 => Some((cursor + columns * self.rows_shown()).min(last)),
             102 => Some(0),
             107 => Some(last),
             _ => None,
         };
         if let Some(to) = to {
-            self.cursor = to;
-            if p.mods & 1 == 0 {
+            self.tab_mut().cursor = to;
+            if !shift {
                 self.chosen.clear();
             }
             if !self.entries.is_empty() {
@@ -761,23 +1615,25 @@ impl App for Files {
             return;
         }
         match (p.code, bytes.as_slice()) {
-            (28, _) => self.act(Do::Open),
-            (14, _) => self.tool(1),
+            (28, _) | (96, _) => self.act(Do::Open),
+            (14, _) => self.up(),
             (60, _) => self.act(Do::Rename),
-            (111, _) if p.mods & 1 != 0 || self.in_trash() => self.act(Do::Delete),
+            (63, _) => self.reload(),
+            (111, _) if shift || self.in_trash() => self.act(Do::Delete),
             (111, _) => self.act(Do::Trash),
-            (_, [3]) => self.act(Do::Copy),
-            (_, [24]) => self.act(Do::Cut),
-            (_, [22]) => self.act(Do::Paste),
-            (_, [1]) => self.act(Do::SelectAll),
-            (_, [8]) => self.tool(4),
+            (1, _) => {
+                self.chosen.clear();
+                if !self.tab().search.is_empty() {
+                    self.tab_mut().search.clear();
+                    self.refresh();
+                }
+            }
             (_, [b]) if b.is_ascii_graphic() => {
                 // Typing a letter jumps to the next name that starts with it.
                 let want = (*b as char).to_ascii_lowercase();
                 let n = self.entries.len();
-                if let Some(i) = (1..=n).map(|k| (self.cursor + k) % n).find(|&i| self.entries[i].name.to_lowercase().starts_with(want)) {
-                    (self.cursor, self.chosen) = (i, [i].into());
-                    self.follow();
+                if let Some(i) = (1..=n).map(|k| (cursor + k) % n).find(|&i| self.entries[i].name.to_lowercase().starts_with(want)) {
+                    self.select_only(i);
                 }
             }
             _ => {}
@@ -788,93 +1644,141 @@ impl App for Files {
         if self.properties.take().is_some() {
             return;
         }
-        if let Some(r) = self.popup_rect() {
-            let chosen = self.popup.take().and_then(|(_, _, items)| r.has(x, y).then(|| items.get(((y - r.y - 4) / 22) as usize).copied()).flatten());
+        if self.popup.is_some() {
+            let chosen = self.popup_hit(x, y);
+            self.popup = None;
             if let Some(d) = chosen {
                 self.act(d);
             }
             return;
         }
-        self.typing = Typing::None;
-        self.message.clear();
-        if let Some(i) = ui::row(8, 6, &TOOLS).iter().position(|r| r.has(x, y)) {
-            return self.tool(i);
+        let typing_search = matches!(self.typing, Typing::Search);
+        if !typing_search {
+            self.typing = Typing::None;
         }
-        if x < SIDE {
-            if let Some((_, path)) = self.places().into_iter().nth(((y - TOP - 6) / 26).max(0) as usize).filter(|_| y >= TOP + 6) {
-                if path.starts_with("/media") && x >= SIDE - 30 {
-                    self.eject(&path);
+        self.message.clear();
+        if y < TOOL_H {
+            let t = self.toolbar();
+            if let Some(k) = t.nav.iter().position(|r| r.has(x, y)) {
+                self.typing = Typing::None;
+                return match k {
+                    0 => self.back(),
+                    1 => self.forward(),
+                    2 => self.up(),
+                    _ => self.go(self.home.clone(), true),
+                };
+            }
+            if let Some(k) = t.views.iter().position(|r| r.has(x, y)) {
+                self.view = [View::Icons, View::List, View::Compact][k];
+                self.tab_mut().top = 0;
+                return self.follow();
+            }
+            if t.find.has(x, y) {
+                if t.search.is_some() {
+                    self.typing = Typing::None;
+                    self.tab_mut().search.clear();
+                    self.refresh();
                 } else {
-                    self.go(path, true);
+                    self.typing = Typing::Search;
+                }
+                return;
+            }
+            if t.search.is_some_and(|r| r.has(x, y)) {
+                self.typing = Typing::Search;
+                return;
+            }
+            self.typing = Typing::None;
+            if let Some((_, _, path)) = self.crumb_rects().into_iter().find(|(r, _, _)| r.has(x, y)) {
+                return self.go(path, true);
+            }
+            if t.path.has(x, y) {
+                // The empty part of the path bar: type a place.
+                self.typing = Typing::Location(self.dir().display().to_string());
+            }
+            return;
+        }
+        if typing_search {
+            self.typing = Typing::None;
+        }
+        if self.tabs.len() > 1 && y < TOOL_H + TAB_H {
+            if let Some(i) = self.tab_rects().iter().position(|r| r.has(x, y)) {
+                let r = self.tab_rects()[i];
+                if x >= r.x + r.w - 24 {
+                    self.close_tab(i);
+                } else {
+                    self.switch(i);
                 }
             }
             return;
         }
-        let Some(i) = self.at(x, y) else {
-            self.chosen.clear();
-            return;
-        };
-        if self.mods & 4 != 0 {
-            if !self.chosen.remove(&i) {
-                self.chosen.insert(i);
+        if y >= self.size.1 - STATUS_H {
+            let [minus, plus] = self.zoom_rects();
+            if minus.has(x, y) {
+                self.set_zoom(-1);
+            } else if plus.has(x, y) {
+                self.set_zoom(1);
             }
-        } else if self.mods & 1 != 0 {
-            self.chosen.extend(self.cursor.min(i)..=self.cursor.max(i));
-        } else {
-            self.chosen = [i].into();
+            return;
         }
-        self.cursor = i;
-        if double && self.mods & 5 == 0 {
-            self.open(i);
+        if x < SIDE {
+            let Some(row) = self.side_at(y) else { return };
+            let Some(path) = Self::side_path(&row) else { return };
+            if matches!(row, Side::Stick(_)) && x >= SIDE - 30 {
+                self.eject(&path);
+            } else {
+                self.go(path, true);
+            }
+            return;
         }
+        self.click_content(x, y, double);
     }
 
     fn menu(&mut self, x: i32, y: i32) {
         (self.properties, self.typing) = (None, Typing::None);
-        if x < SIDE || y < TOP {
-            self.popup = None;
+        self.popup = None;
+        if y < self.top() || y >= self.size.1 - STATUS_H {
             return;
         }
-        let item = self.at(x, y);
-        match item {
-            Some(i) if !self.chosen.contains(&i) => (self.chosen, self.cursor) = ([i].into(), i),
-            None => self.chosen.clear(),
-            _ => {}
-        }
-        self.popup = Some((x, y, self.actions(item.is_some())));
+        let items = if x < SIDE {
+            match self.side_at(y) {
+                Some(Side::Bookmark(p)) => vec![Some(Do::Go(p.clone())), Some(Do::OpenTab(p.clone())), None, Some(Do::RemoveBookmark(p))],
+                Some(Side::Stick(s)) => {
+                    let p = Path::new("/media").join(s);
+                    vec![Some(Do::Go(p.clone())), Some(Do::OpenTab(p.clone())), None, Some(Do::Eject(p))]
+                }
+                Some(row @ Side::Place(..)) => {
+                    let p = Self::side_path(&row).unwrap_or_default();
+                    vec![Some(Do::Go(p.clone())), Some(Do::OpenTab(p.clone())), Some(Do::AddBookmark(p))]
+                }
+                _ => return,
+            }
+        } else {
+            match self.at(x, y) {
+                Some(i) => {
+                    if !self.chosen.contains(&i) {
+                        self.select_only(i);
+                    }
+                    self.item_menu(i)
+                }
+                None => {
+                    self.chosen.clear();
+                    self.background_menu()
+                }
+            }
+        };
+        self.popup = Some(Popup { x, y, items });
     }
 
     fn scroll(&mut self, steps: i32) {
-        let rows = self.entries.len().div_ceil(self.columns());
-        self.top = (self.top as i64 + steps as i64).clamp(0, rows.saturating_sub(self.rows_shown()) as i64) as usize;
         self.popup = None;
-    }
-}
-
-impl Files {
-    fn tool(&mut self, i: usize) {
-        match i {
-            0 => {
-                if let Some(p) = self.past.pop() {
-                    self.go(p, false);
-                }
-            }
-            1 => {
-                if let Some(p) = self.dir.parent().map(Path::to_path_buf) {
-                    self.go(p, true);
-                }
-            }
-            2 => self.act(Do::NewFolder),
-            3 => {
-                self.list = !self.list;
-                self.top = 0;
-                self.follow();
-            }
-            _ => {
-                self.hidden = !self.hidden;
-                self.reload();
-            }
+        if self.mods & 4 != 0 {
+            return self.set_zoom(-steps.signum());
         }
+        let rows = self.entries.len().div_ceil(self.columns());
+        let step = if self.view == View::Icons { 1 } else { 3 };
+        let most = rows.saturating_sub(self.rows_shown()) as i64;
+        let tab = self.tab_mut();
+        tab.top = (tab.top as i64 + (steps * step) as i64).clamp(0, most) as usize;
     }
 }
 
@@ -927,5 +1831,50 @@ mod tests {
         assert_eq!(kind_of("a.tar.gz", false), Kind::Archive);
         assert_eq!(kind_of("README", false), Kind::Text);
         assert_eq!(kind_of("a.bin", false), Kind::Other);
+    }
+
+    #[test]
+    fn sorting_keeps_folders_first() {
+        let e = |name: &str, kind, size, modified| Entry { name: name.into(), kind, size, modified };
+        let mut v = vec![e("b.txt", Kind::Text, 5, 3), e("Zeta", Kind::Folder, 0, 1), e("a.png", Kind::Picture, 9, 2), e("alpha", Kind::Folder, 0, 2)];
+        sort_entries(&mut v, Sort::Name, false);
+        assert_eq!(v.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["alpha", "Zeta", "a.png", "b.txt"]);
+        sort_entries(&mut v, Sort::Size, true);
+        assert_eq!(v.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["Zeta", "alpha", "a.png", "b.txt"]);
+        sort_entries(&mut v, Sort::Modified, true);
+        assert_eq!(v.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["alpha", "Zeta", "b.txt", "a.png"]);
+        sort_entries(&mut v, Sort::Type, false);
+        assert_eq!(v[2].name, "a.png");
+    }
+
+    #[test]
+    fn path_buttons() {
+        let home = Path::new("/data/home/budi");
+        let names = |d: &str| crumbs(Path::new(d), home).into_iter().map(|c| c.0).collect::<Vec<_>>();
+        assert_eq!(names("/data/home/budi/Documents/x"), ["Home", "Documents", "x"]);
+        assert_eq!(names("/data/home/budi"), ["Home"]);
+        assert_eq!(names("/etc/ssh"), ["File System", "etc", "ssh"]);
+        assert_eq!(names("/"), ["File System"]);
+        assert_eq!(crumbs(Path::new("/etc/ssh"), home)[1].1, Path::new("/etc"));
+    }
+
+    #[test]
+    fn bookmarks_file_round_trip() {
+        let home = scratch("marks");
+        assert!(load_bookmarks(&home).is_empty());
+        let list = vec![PathBuf::from("/data"), PathBuf::from("/media/sda")];
+        save_bookmarks(&home, &list).unwrap();
+        fs::write(bookmarks_file(&home), "/data\nnot a path\n/media/sda\n").unwrap();
+        assert_eq!(load_bookmarks(&home), list);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn shell_quoting_and_types() {
+        assert_eq!(quote("/a b/it's"), "'/a b/it'\\''s'");
+        assert_eq!(type_label("x.PNG", Kind::Picture), "PNG image");
+        assert_eq!(type_label("run.sh", Kind::Text), "Shell script");
+        assert_eq!(type_label("a.bin", Kind::Other), "BIN file");
+        assert_eq!(type_label("docs", Kind::Folder), "Folder");
     }
 }

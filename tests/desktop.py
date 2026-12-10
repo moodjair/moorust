@@ -178,7 +178,7 @@ def desktop():
         key('ctrl-c', 'ctrl-v', wait=2)
         expect(vm, 'files: copy and paste', 'ls ' + home, 'c (2).txt')
         screen('files')
-        click(92 + 120, 88 + 270, 4)       # the eject mark beside the stick
+        click(92 + 156, 88 + 326, 4)       # the eject mark beside the stick (SIDE-20, Devices row)
         out = vm.run('grep -c " /media/sda " /proc/mounts')
         check('files: eject unmounts the stick', out.split()[:1] == ['0'], out)
         key('alt-f4')

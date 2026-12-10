@@ -355,6 +355,8 @@ pub fn run_on(conn: Connection, app: &mut dyn App) -> Result<(), String> {
         }
         let wheel = std::mem::take(&mut s.wheel);
         if wheel != 0 {
+            // Ctrl with the wheel zooms in some applications.
+            app.modifiers(s.mods);
             app.scroll(wheel);
             dirty = true;
         }

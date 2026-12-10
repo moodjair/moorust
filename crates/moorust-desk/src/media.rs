@@ -24,7 +24,7 @@ fn removable() -> Vec<String> {
         let name = disk.file_name().to_string_lossy().into_owned();
         let path = disk.path();
         let attached = fs::read_to_string(path.join("removable")).is_ok_and(|v| v.trim() == "1") || fs::canonicalize(&path).is_ok_and(|p| p.to_string_lossy().contains("/usb"));
-        if !attached || name.starts_with("sr") || name.starts_with("loop") || own.iter().any(|o| o.starts_with(&name)) {
+        if !attached || name.starts_with("sr") || name.starts_with("loop") || own.iter().any(|o| o.starts_with(&name)) || holds_system(&name) {
             continue;
         }
         let parts: Vec<String> = fs::read_dir(&path).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|p| p.starts_with(&name)).collect();
@@ -38,6 +38,12 @@ fn removable() -> Vec<String> {
         }
     }
     found
+}
+
+/// A stick written with an ISO (ours, to boot from) is not a place for files.
+fn holds_system(disk: &str) -> bool {
+    let mut magic = [0u8; 5];
+    fs::File::open(format!("/dev/{}", disk)).and_then(|f| std::os::unix::fs::FileExt::read_exact_at(&f, &mut magic, 32769)).is_ok() && &magic == b"CD001"
 }
 
 fn mounted_somewhere(device: &str) -> bool {

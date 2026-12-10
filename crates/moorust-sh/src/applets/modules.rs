@@ -14,6 +14,10 @@ use std::time::{Duration, Instant};
 use rustix::system::init_module;
 
 const DIR: &str = "/lib/modules";
+/// Parameters some drivers need on this system. Intel laptops and mini PCs: the plain HDA
+/// driver rather than the sound DSP one, and no waiting for the Intel graphics driver,
+/// which is not included (so there is no sound over HDMI).
+const DEFAULTS: [(&str, &std::ffi::CStr); 2] = [("snd_intel_dspcfg", c"dsp_driver=1"), ("snd_hda_core", c"gpu_bind=0")];
 /// Written once the drivers for the hardware present at boot are in.
 const SETTLED: &str = "/run/modules.settled";
 
@@ -146,7 +150,8 @@ impl Index {
         if Path::new("/sys/module").join(name).join("initstate").exists() {
             return Ok(());
         }
-        insert(&Path::new(DIR).join(format!("{}.ko.gz", name)), c"")
+        let params = DEFAULTS.iter().find(|d| d.0 == normalize(name)).map_or(c"", |d| d.1);
+        insert(&Path::new(DIR).join(format!("{}.ko.gz", name)), params)
     }
 }
 

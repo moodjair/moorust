@@ -367,7 +367,7 @@ Compositor Wayland sendiri (`crates/moorust-desk`, Rust, tanpa libwayland/xkbcom
 - **Task manager** (`desk tasks`): CPU, memori, disk, daftar proses; End / Force quit (proses milik akun lain meminta kata sandi administrator).
 - **Flashdisk**: otomatis dipasang di `/media/NAMA` (FAT, exFAT, NTFS, ext4; tanpa izin eksekusi), muncul di File explorer, dilepas lewat tanda eject.
 - **Jaringan**: indikator di panel (LAN/WiFi/offline); klik untuk jendela Network (`desk network`: pindai, sambung, lupakan; WPA2/WPA3/PEAP).
-- **Suara**: "Sound" di panel, tombol volume keyboard, Settings → Sound. Di konsol: `sound volume [N|+N|-N]`, `sound mute|unmute`, `sound play FILE.wav`. **Halaman web belum bersuara.**
+- **Suara**: "Sound" di panel, tombol volume keyboard, Settings → Sound. Di konsol: `sound volume [N|+N|-N]`, `sound mute|unmute`, `sound play FILE.wav`. **Halaman web belum bersuara.** Di mesin Intel dipakai driver HDA biasa; audio lewat HDMI belum ada (butuh driver grafis `i915`).
 - **Layar** (Settings → Screen): resolusi, skala 200% (layar lebar), layout keyboard US/Dvorak/Colemak.
 
 ## Backup dan update

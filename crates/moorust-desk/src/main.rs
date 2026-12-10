@@ -3,6 +3,7 @@
 mod admin;
 mod browser;
 mod calc;
+mod disks;
 mod download;
 mod media;
 mod network;
@@ -11,6 +12,9 @@ mod files;
 mod grid;
 mod input;
 mod output;
+mod panel;
+mod pdf;
+mod play;
 mod server;
 mod session;
 mod settings;
@@ -20,7 +24,7 @@ mod screenshot;
 mod term;
 mod viewer;
 
-use moorust_desk::{app, canvas, clip, ipc, keys, ui};
+use moorust_desk::{app, canvas, clip, dialog, ipc, keys, ui};
 
 use std::process::Command;
 
@@ -35,11 +39,17 @@ fn run() -> Result<(), String> {
         Some("tasks") => app::run(&mut tasks::Tasks::new()),
         Some("kill") => tasks::kill_command(&args[1..]),
         Some("screenshot") => ipc::screenshot(),
+        // Run for the user by the desktop: things it does from the panel and the desktop menu.
+        Some("set-setting") if args.len() == 3 => settings::save_setting(&args[1], &args[2]),
+        Some("new-folder") => files::new_folder_in_home(),
         Some("open") => ipc::open_remote(&args[1..]),
         Some("save-png") => screenshot::save(&args[1..]),
         Some("network") => app::run(&mut network::Network::new()),
         Some("store") => app::run(&mut store::Store::new()),
+        Some("play") => app::run(&mut play::Player::new(args.get(1).map(String::as_str))),
+        Some("pdf") => app::run(&mut pdf::PdfViewer::new(args.get(1).map(String::as_str))),
         Some("view") => app::run(&mut viewer::Viewer::new(args.get(1).map(String::as_str))),
+        Some("disks") => app::run(&mut disks::Disks::new()),
         Some("settings") => app::run(&mut settings::Settings::new(args.get(1).map(String::as_str))),
         Some("browser") => browser::run(args.get(1).map(String::as_str), args.get(2).map(String::as_str)),
         Some("-h" | "--help") => {

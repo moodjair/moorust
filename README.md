@@ -368,7 +368,10 @@ Compositor Wayland sendiri (`crates/moorust-desk`, Rust, tanpa libwayland/xkbcom
 - Jendela: geser, perbesar, kecilkan, tutup (Alt+F4), Alt+Tab; digeser ke tepi kiri/kanan = setengah layar, ke tepi atas = penuh.
 - **File explorer** (`desk files`): panel tempat (Home, Documents, Downloads, Pictures, Data, Computer, Trash), tampilan ikon/daftar, pilih banyak (Ctrl/Shift+klik, Ctrl+A), klik kanan untuk menu, salin/potong/tempel, ganti nama (F2), Trash (Delete) dan Restore, hapus permanen (Shift+Delete), Properties, ekstrak tar/tar.gz, buka sesuai jenis berkas.
 - **Penampil gambar** (`desk view`): PNG/JPEG, sebelumnya/berikutnya, zoom, geser.
-- Text editor, terminal, kalkulator.
+- **Pemutar media** (`desk play [BERKAS]`): MP3, OGG/Vorbis, FLAC, WAV (symphonia, Rust murni); main/jeda (Spasi), geser posisi (panah kiri/kanan, klik bilah), volume (panah atas/bawah), berikutnya/sebelumnya (N/P), daftar putar satu folder, lanjut otomatis. Video belum didukung.
+- **Penampil dokumen** (`desk pdf [BERKAS]`): PDF (hayro, Rust murni); halaman (panah kiri/kanan, PageUp/PageDown, gulir melewati tepi halaman), zoom dan "Fit width", cari teks (Ctrl+F, Enter, F3).
+- Text editor (`desk edit`: Ctrl+O buka, Ctrl+S simpan, Ctrl+Shift+S simpan sebagai), terminal, kalkulator. Editor dan penampil gambar memakai **dialog Buka/Simpan** bersama (`moorust_desk::dialog`): tempat (Home, Documents, Downloads, flashdisk, Computer), folder baru, filter jenis berkas, konfirmasi sebelum menimpa.
+- **Disks** (`desk disks`): daftar disk dan partisi (ukuran, sistem berkas, terpasang di mana, sisa ruang), Mount/Unmount flashdisk, Format partisi atau seluruh disk (satu partisi GPT baru) sebagai **ext4** atau **FAT32**. Format dijalankan `moorust disk format` sebagai root (administrator memasukkan kata sandinya) dan harus dikonfirmasi dengan mengetik nama disk; disk sistem MooRust (media ISO, partisi boot terpasang, data persisten) selalu ditolak. exFAT belum bisa dibuat.
 - **Software** (`desk store`): pasang/hapus paket `moorust pkg`.
 - **Settings**: About, zona waktu, latar belakang (per user), jaringan (DHCP/IP tetap, DNS, WiFi), user (tambah, hapus, ganti kata sandi), restart/mati. Perubahan sistem oleh non-root meminta kata sandi administrator.
 - Keluar sesi: menu "Log out"; darurat Ctrl+Alt+Backspace.

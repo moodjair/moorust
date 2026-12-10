@@ -127,6 +127,20 @@ impl Media {
         }
     }
 
+    /// Mount a stick again after an eject or a format, as if it had just been plugged in.
+    pub fn remount(&mut self, device: &str, uid: u32, gid: u32) -> String {
+        if !removable().iter().any(|d| d == device) {
+            return format!("{} is not a removable disk", device);
+        }
+        if mounted_somewhere(device) {
+            return format!("{} is mounted already", device);
+        }
+        let at = mount(device, uid, gid);
+        let said = if at.is_some() { format!("{} is ready in File explorer", device) } else { format!("{} has no filesystem that can be read", device) };
+        self.seen.insert(device.to_string(), at);
+        said
+    }
+
     /// At logout: the next user gets them freshly.
     pub fn release(&mut self) {
         for at in self.seen.values().flatten() {

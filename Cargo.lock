@@ -1581,6 +1581,7 @@ dependencies = [
  "drm",
  "hayro",
  "libc",
+ "moorust-fetch",
  "moorust-picture",
  "moorust-sound",
  "moorust-users",

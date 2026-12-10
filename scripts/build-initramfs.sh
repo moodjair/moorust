@@ -44,6 +44,8 @@ cp "$BIN_DIR/sshd" "$ROOTFS_DIR/bin/sshd"
 if [ "$EDITION" = gui ]; then
     cp "$BIN_DIR/desk" "$ROOTFS_DIR/bin/desk"
     chmod 0755 "$ROOTFS_DIR/bin/desk"
+    # `print` is desk under another name (IPP printing needs desk's PDF reader).
+    ln -sf desk "$ROOTFS_DIR/bin/print"
 fi
 cp "$BIN_DIR/svc" "$ROOTFS_DIR/bin/svc"
 cp "$BIN_DIR/box" "$ROOTFS_DIR/bin/box"

@@ -20,7 +20,7 @@ const BAR: i32 = 40;
 const DESK: u32 = 0x262626;
 /// Largest side of a drawn page, in pixels: memory stays bounded at any zoom.
 const MOST: f32 = 5000.0;
-const LABELS: [&str; 6] = ["<", ">", "-", "+", "Fit width", "Find"];
+const LABELS: [&str; 7] = ["<", ">", "-", "+", "Fit width", "Find", "Print"];
 
 pub fn is_pdf(name: &str) -> bool {
     name.to_lowercase().ends_with(".pdf")
@@ -75,6 +75,8 @@ fn draw_page(pdf: &Pdf, page: usize, scale: f32) -> Option<(Vec<u32>, i32, i32)>
 
 pub struct PdfViewer {
     name: String,
+    /// The file, for printing.
+    path: String,
     pdf: Option<Pdf>,
     page: usize,
     count: usize,
@@ -97,7 +99,7 @@ fn buttons() -> Vec<Rect> {
 
 impl PdfViewer {
     pub fn new(path: Option<&str>) -> PdfViewer {
-        let mut v = PdfViewer { name: String::new(), pdf: None, page: 0, count: 0, zoom: 0, scroll: 0, size: (760, 640), shown: None, message: String::new(), finding: None, sought: String::new(), texts: Vec::new() };
+        let mut v = PdfViewer { name: String::new(), path: path.unwrap_or("").to_string(), pdf: None, page: 0, count: 0, zoom: 0, scroll: 0, size: (760, 640), shown: None, message: String::new(), finding: None, sought: String::new(), texts: Vec::new() };
         match path {
             Some(p) => v.open(Path::new(p)),
             None => v.message = "Open a PDF from the file explorer.".into(),
@@ -153,7 +155,8 @@ impl PdfViewer {
             2 => self.zoom_by(false),
             3 => self.zoom_by(true),
             4 => (self.zoom, self.scroll) = (0, 0),
-            _ => self.finding = Some(String::new()),
+            5 => self.finding = Some(String::new()),
+            _ => self.print(),
         }
     }
 
@@ -179,6 +182,14 @@ impl PdfViewer {
             }
         }
         self.message = format!("\"{}\" is not in this document", self.sought);
+    }
+
+    fn print(&mut self) {
+        if self.pdf.is_none() {
+            self.message = "nothing to print".into();
+        } else if let Err(e) = crate::printdlg::launch(&self.path, &self.name, false) {
+            self.message = e;
+        }
     }
 
     fn area_h(&self) -> i32 {
@@ -245,7 +256,7 @@ impl App for PdfViewer {
             let fit = label == "Fit width" && self.zoom == 0;
             ui::button(c, *r, label, if fit { ui::ACCENT } else { ui::BUTTON });
         }
-        let x = all[5].x + all[5].w + 14;
+        let x = all[6].x + all[6].w + 14;
         let zoom = if self.zoom == 0 { "fit".to_string() } else { format!("{}%", self.zoom) };
         let mut info = if self.count > 0 { format!("Page {} of {}   {}", self.page + 1, self.count, zoom) } else { String::new() };
         if let Some(f) = &self.finding {
@@ -283,6 +294,7 @@ impl App for PdfViewer {
         let step = self.area_h() - 60;
         match p.code {
             33 if ctrl => self.finding = Some(String::new()),
+            25 if ctrl => self.print(),
             61 => self.find_next(true),
             104 => self.scroll_by(-step),
             109 | 57 => self.scroll_by(step),

@@ -6,4 +6,5 @@ pub mod clip;
 pub mod dialog;
 pub mod ipc;
 pub mod keys;
+pub mod print;
 pub mod ui;

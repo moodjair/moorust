@@ -1,6 +1,7 @@
 //! Multi-call applets: every command here is reachable as `/bin/<name>` (symlink to `sh`).
 
 mod archive;
+mod fetch;
 mod files;
 mod modules;
 mod system;
@@ -16,7 +17,7 @@ pub const APPLETS: &[&str] = &[
     "dmesg", "du", "echo", "edit", "fbview", "env", "false", "find", "free", "grep", "halt", "head",
     "htop", "id", "insmod", "kill", "killall", "less", "ln", "ls", "lsmod", "mc", "mkdir",
     "modprobe",
-    "more", "mount", "mv", "nano", "poweroff", "printf", "ps", "pwd", "readlink", "realpath",
+    "more", "mount", "mv", "nano", "neofetch", "poweroff", "printf", "ps", "pwd", "readlink", "realpath",
     "reboot", "rm", "rmdir", "rmmod", "sed", "seq", "sha256sum", "sleep", "sort", "stat",
     "sync", "tail", "tee", "test", "timezone", "top", "touch", "tr", "true", "umount", "uname", "uniq",
     "uptime", "wc", "which", "whoami", "xargs", "yes",
@@ -137,6 +138,7 @@ pub fn run(name: &str, args: &[String]) -> Option<i32> {
     let res = files::run(name, args)
         .or_else(|| text::run(name, args))
         .or_else(|| archive::run(name, args))
+        .or_else(|| (name == "neofetch").then(|| fetch::neofetch(args)))
         .or_else(|| system::run(name, args))?;
     let _ = io::stdout().flush();
     Some(res.unwrap_or_else(|e| {

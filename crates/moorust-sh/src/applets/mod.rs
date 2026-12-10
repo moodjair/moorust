@@ -1,6 +1,11 @@
 //! Multi-call applets: every command here is reachable as `/bin/<name>` (symlink to `sh`).
 
 mod archive;
+// Script commands: awk, expr, bc, mktemp, timeout, nohup, pgrep, pkill, watch, cmp, comm, file.
+mod awk;
+mod calc;
+mod compare;
+mod procs;
 mod fetch;
 mod files;
 mod modules;
@@ -21,6 +26,11 @@ pub const APPLETS: &[&str] = &[
     "reboot", "rm", "rmdir", "rmmod", "sed", "seq", "sha256sum", "sleep", "sort", "stat",
     "sync", "tail", "tee", "test", "timezone", "top", "touch", "tr", "true", "umount", "uname", "uniq",
     "uptime", "wc", "which", "whoami", "xargs", "yes",
+    // Script commands (awk.rs, calc.rs, procs.rs, compare.rs)
+    "awk",
+    "expr", "bc",
+    "mktemp", "timeout", "nohup", "pgrep", "pkill", "watch",
+    "cmp", "comm", "file",
 ];
 
 pub fn is_applet(name: &str) -> bool {
@@ -139,7 +149,11 @@ pub fn run(name: &str, args: &[String]) -> Option<i32> {
         .or_else(|| text::run(name, args))
         .or_else(|| archive::run(name, args))
         .or_else(|| (name == "neofetch").then(|| fetch::neofetch(args)))
-        .or_else(|| system::run(name, args))?;
+        .or_else(|| system::run(name, args))
+        .or_else(|| awk::run(name, args))
+        .or_else(|| calc::run(name, args))
+        .or_else(|| procs::run(name, args))
+        .or_else(|| compare::run(name, args))?;
     let _ = io::stdout().flush();
     Some(res.unwrap_or_else(|e| {
         eprintln!("{}: {}", name, e);

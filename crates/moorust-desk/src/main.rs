@@ -3,6 +3,7 @@
 mod admin;
 mod browser;
 mod calc;
+mod disks;
 mod download;
 mod media;
 mod network;
@@ -20,7 +21,7 @@ mod screenshot;
 mod term;
 mod viewer;
 
-use moorust_desk::{app, canvas, clip, ipc, keys, ui};
+use moorust_desk::{app, canvas, clip, dialog, ipc, keys, ui};
 
 use std::process::Command;
 
@@ -40,6 +41,7 @@ fn run() -> Result<(), String> {
         Some("network") => app::run(&mut network::Network::new()),
         Some("store") => app::run(&mut store::Store::new()),
         Some("view") => app::run(&mut viewer::Viewer::new(args.get(1).map(String::as_str))),
+        Some("disks") => app::run(&mut disks::Disks::new()),
         Some("settings") => app::run(&mut settings::Settings::new(args.get(1).map(String::as_str))),
         Some("browser") => browser::run(args.get(1).map(String::as_str), args.get(2).map(String::as_str)),
         Some("-h" | "--help") => {

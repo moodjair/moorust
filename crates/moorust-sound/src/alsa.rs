@@ -197,6 +197,36 @@ impl Pcm {
         Ok(())
     }
 
+    /// Get ready to take samples (again, after `stop`).
+    pub fn start(&self) -> io::Result<()> {
+        self.command(0x40)
+    }
+
+    /// Write interleaved stereo samples, waiting while the card's buffer is full.
+    pub fn write(&self, samples: &[i16]) -> io::Result<()> {
+        let mut done = 0;
+        while done < samples.len() {
+            let mut t = Transfer { result: 0, buffer: samples[done..].as_ptr(), frames: ((samples.len() - done) / 2) as u64 };
+            match ioctl(&self.0, ioc(1, b'A', 0x50, size_of::<Transfer>()), &mut t) {
+                Ok(()) if t.result > 0 => done += t.result as usize * 2,
+                Ok(()) => return Ok(()),
+                Err(e) if e.raw_os_error() == Some(libc::EPIPE) => self.command(0x40)?,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Stop at once, dropping what is still in the buffer (pause, seek, next file).
+    pub fn stop(&self) -> io::Result<()> {
+        self.command(0x43)
+    }
+
+    /// Wait until the buffer has played out.
+    pub fn drain(&self) -> io::Result<()> {
+        self.command(0x44)
+    }
+
     /// Play interleaved stereo samples to the end.
     pub fn play(&self, samples: &[i16]) -> io::Result<()> {
         self.command(0x40)?; // prepare

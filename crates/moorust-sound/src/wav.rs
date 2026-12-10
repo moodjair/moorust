@@ -2,7 +2,7 @@
 
 use std::io::Read;
 
-use crate::alsa::RATE;
+use crate::RATE;
 
 /// Longest file taken, in bytes (about 8 minutes of CD audio).
 const LIMIT: u64 = 90 << 20;

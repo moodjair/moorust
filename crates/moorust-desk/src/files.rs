@@ -755,8 +755,11 @@ impl Files {
             self.message = "this is not an ordinary file".into();
             return;
         }
+        let name = e.name.clone();
         let app = match kind {
             Kind::Picture => "view",
+            _ if crate::play::is_audio(&name) || crate::play::is_video(&name) => "play",
+            _ if crate::pdf::is_pdf(&name) => "pdf",
             Kind::Text => "edit",
             Kind::Archive => return self.extract(&path),
             _ => {

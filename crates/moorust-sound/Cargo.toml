@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2021"
 description = "Volume and WAV playback straight on the kernel's ALSA interface"
 
+[lib]
+path = "src/lib.rs"
+
 [[bin]]
 name = "sound"
 path = "src/main.rs"

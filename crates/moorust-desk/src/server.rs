@@ -35,11 +35,13 @@ const MIN_W: i32 = 360;
 const MIN_H: i32 = 200;
 const GRIP: i32 = 14;
 /// Menu entries: label and the arguments `desk` is started with.
-const MENU: [(&str, &[&str]); 14] = [
+const MENU: [(&str, &[&str]); 16] = [
     ("Web browser", &["browser"]),
     ("File explorer", &["files"]),
     ("Text editor", &["edit"]),
     ("Image viewer", &["view"]),
+    ("Media player", &["play"]),
+    ("Document viewer", &["pdf"]),
     ("Terminal", &["term"]),
     ("Calculator", &["calc"]),
     ("Network", &["network"]),

@@ -11,6 +11,8 @@ mod files;
 mod grid;
 mod input;
 mod output;
+mod pdf;
+mod play;
 mod server;
 mod session;
 mod settings;
@@ -39,6 +41,8 @@ fn run() -> Result<(), String> {
         Some("save-png") => screenshot::save(&args[1..]),
         Some("network") => app::run(&mut network::Network::new()),
         Some("store") => app::run(&mut store::Store::new()),
+        Some("play") => app::run(&mut play::Player::new(args.get(1).map(String::as_str))),
+        Some("pdf") => app::run(&mut pdf::PdfViewer::new(args.get(1).map(String::as_str))),
         Some("view") => app::run(&mut viewer::Viewer::new(args.get(1).map(String::as_str))),
         Some("settings") => app::run(&mut settings::Settings::new(args.get(1).map(String::as_str))),
         Some("browser") => browser::run(args.get(1).map(String::as_str), args.get(2).map(String::as_str)),

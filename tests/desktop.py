@@ -6,14 +6,16 @@ only when build/moorust-browser.tar.gz is there. DESK_SHOTS=DIR keeps the screen
 """
 import functools
 import http.server
+import io
+import math
 import os
 import shutil
 import struct
 import subprocess
 import tempfile
-import wave
 import threading
 import time
+import wave
 import zlib
 
 from common import ROOT, check, finish
@@ -78,6 +80,49 @@ def count(shot, rgb):
     return sum(pixels[i:i + 3] == wanted for i in range(0, len(pixels), 3))
 
 
+def tone_wav(seconds=4, rate=22050, hz=1000):
+    """A loud tone as WAV bytes, mono: 1000 Hz, apart from the 440 Hz of `sound test`."""
+    out = io.BytesIO()
+    with wave.open(out, 'wb') as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(b''.join(struct.pack('<h', int(20000 * math.sin(i * hz * 2 * math.pi / rate))) for i in range(seconds * rate)))
+    return out.getvalue()
+
+
+def red_pdf():
+    """One page with a big red square and a line of text."""
+    body = '1 0 0 rg 60 200 300 300 re f 0 g BT /F1 28 Tf 60 120 Td (MooRust PDF) Tj ET'
+    objects = ['<< /Type /Catalog /Pages 2 0 R >>', '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+               '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 420 595] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>',
+               '<< /Length %d >>\nstream\n%s\nendstream' % (len(body), body),
+               '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>']
+    out, offsets = b'%PDF-1.4\n', []
+    for i, o in enumerate(objects):
+        offsets.append(len(out))
+        out += ('%d 0 obj\n%s\nendobj\n' % (i + 1, o)).encode()
+    xref = len(out)
+    out += ('xref\n0 %d\n0000000000 65535 f \n' % (len(objects) + 1)).encode()
+    out += b''.join(('%010d 00000 n \n' % o).encode() for o in offsets)
+    out += ('trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n' % (len(objects) + 1, xref)).encode()
+    return out
+
+
+def heard_tone(path, hz):
+    """Whether a recording has a tenth of a second of a loud tone near `hz`."""
+    with wave.open(path) as w:
+        rate, channels, data = w.getframerate(), w.getnchannels(), w.readframes(w.getnframes())
+    left = [int.from_bytes(data[i:i + 2], 'little', signed=True) for i in range(0, len(data), 2 * channels)]
+    size = rate // 10
+    for start in range(0, len(left) - size, size):
+        part = left[start:start + size]
+        crossings = sum((a < 0) != (b < 0) for a, b in zip(part, part[1:]))
+        if max(map(abs, part)) > 1000 and abs(crossings * 5 - hz) < hz * 0.05:
+            return True
+    return False
+
+
 def machine(initrd, console, extra=()):
     return VM(nics=[], extra=list(extra), boot=[
         '-kernel', KERNEL, '-initrd', initrd, '-m', '3G', '-smp', '4', '-append', console + ' panic=10',
@@ -101,7 +146,8 @@ def expect(vm, name, command, wanted, seconds=20):
 
 
 def desktop():
-    initrd = initrd_with(WORK, {'usr/share/test/red.png': png(200, 120, (220, 20, 30))}, base=INITRD)
+    initrd = initrd_with(WORK, {'usr/share/test/red.png': png(200, 120, (220, 20, 30)),
+                                'usr/share/test/tone.wav': tone_wav(), 'usr/share/test/doc.pdf': red_pdf()}, base=INITRD)
     web = WORK + '/web'
     os.makedirs(web)
     with open(web + '/hello.zip', 'wb') as f:
@@ -243,6 +289,15 @@ def desktop():
             screen('browser')
             key('alt-f4', wait=3)
 
+        # After the clicked windows, so that their places stay as they were.
+        type_text('desk pdf /usr/share/test/doc.pdf &\n', 8)
+        shot = screen('pdf')
+        check('document viewer shows the page', count(shot, (255, 0, 0)) > 20000, 'red pixels %d' % count(shot, (255, 0, 0)))
+        key('alt-f4')
+        type_text('desk play /usr/share/test/tone.wav &\n', 6)  # four seconds of 1000 Hz, checked below
+        screen('player')
+        key('alt-f4', wait=2)
+
         click(40, 783)                      # menu
         click(60, 800 - 34 - 28 // 2, 4)    # its last entry: log out
         out = vm.run('ps | grep -c "[d]esk term"')
@@ -260,6 +315,7 @@ def desktop():
         data = w.readframes(w.getnframes())
     loud = max((abs(int.from_bytes(data[i:i + 2], 'little', signed=True)) for i in range(0, len(data), 2)), default=0)
     check('sound reaches the card', loud > 1000, 'loudest sample %d' % loud)
+    check('media player: its tone reaches the card', heard_tone(heard, 1000))
 
 
 def autostart():

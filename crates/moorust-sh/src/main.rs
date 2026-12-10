@@ -1,6 +1,7 @@
 mod applets;
 mod cmds;
 mod fbview;
+mod help_pages;
 mod line_edit;
 mod mc;
 mod motd;
@@ -40,6 +41,8 @@ pub fn print_help() {
     println!("          telnet nc ssh ssh-keygen  (see `netctl help`)");
     println!("Develop:  moorust dev install (python3 pip git node npm bash)");
     println!("          moorust dev claude (Claude Code)  moorust dev agy (Antigravity CLI)");
+    println!();
+    println!("help COMMAND shows details (also: man COMMAND)");
 }
 
 fn interactive(sh: &mut Shell) -> i32 {

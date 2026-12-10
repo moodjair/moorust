@@ -228,6 +228,11 @@ impl SshHandler {
 
         let child = cmd.spawn().map_err(|e| format!("spawn /bin/sh: {}", e))?;
         drop(slave_file);
+        // For `who` and `last`: the address without the port, the terminal without /dev/.
+        let shell_pid = child.id();
+        let from = self.peer.rsplit_once(':').map_or(self.peer.as_str(), |(host, _)| host);
+        let tty = slave_path.strip_prefix("/dev/").unwrap_or(&slave_path);
+        users::sessions::start(&account.name, tty, from.trim_matches(['[', ']']), shell_pid);
 
         let master_file = File::from(master_fd);
         let mut reader = master_file
@@ -264,6 +269,8 @@ impl SshHandler {
                     }
                 }
             }
+            // The terminal closed: the shell has ended (or was ended by channel_eof).
+            users::sessions::end(shell_pid);
             let h = handle.clone();
             let _ = tokio::runtime::Handle::current().block_on(async move {
                 let _ = h.eof(channel).await;

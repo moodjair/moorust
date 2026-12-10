@@ -9,6 +9,9 @@ use std::path::Path;
 use argon2::password_hash::{rand_core::OsRng, PasswordHash, SaltString};
 use argon2::{Argon2, PasswordHasher, PasswordVerifier};
 
+/// Login records for `who`, `w` and `last`.
+pub mod sessions;
+
 const PASSWD: &str = "/etc/passwd";
 const HOMES: &str = "/data/home";
 

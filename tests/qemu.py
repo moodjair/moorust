@@ -62,10 +62,26 @@ def basic():
     with open(key + '.pub', 'rb') as f:
         initrd = initrd_with(WORK, {'etc/ssh/authorized_keys': f.read()})
     port = free_port()
-    vm = VM(nics=user_nic(ssh_port=port), initrd=initrd)
+    # A small labelled disk for lsblk/blkid (any label but MOOPERSIST is left alone at boot).
+    disk = WORK + '/blk.img'
+    with open(disk, 'wb') as f:
+        f.truncate(8 << 20)
+    subprocess.run(['/usr/sbin/mkfs.ext4', '-q', '-F', '-L', 'UJIBLK', disk], check=True)
+    vm = VM(nics=user_nic(ssh_port=port), initrd=initrd,
+            extra=['-drive', 'file=%s,format=raw,if=virtio' % disk])
     try:
         if not check('boots to a shell', vm.wait_boot(), vm.log):
             return
+        out = vm.run('lsblk')
+        check('lsblk shows the disk', 'vda' in out and 'disk' in out and '8M' in out, out)
+        out = vm.run('blkid /dev/vda')
+        check('blkid reads the label', 'LABEL="UJIBLK"' in out and 'TYPE="ext4"' in out, out)
+        out = vm.run('lspci')
+        check('lspci lists devices', 'Host bridge' in out and 'Red Hat' in out, out)
+        out = vm.run('help awk')
+        check('help pages', 'usage: awk' in out, out)
+        out = vm.run('who; last')
+        check('who and last show the console login', 'ttyS0' in out and 'still logged in' in out, out)
         raw = vm.keys('\r', 1.5)
         check('the prompt is coloured', '\x1b[1;32mroot@' in raw and '\x1b[1;34m' in raw, repr(raw))
         check('the login introduction is shown',
@@ -117,6 +133,8 @@ def basic():
         vm.send('\x03', 2, None)
         out = vm.send('uji-sandi-123\r', 60)
         check('the right password opens the shell (Ctrl+C did not)', out.rstrip().endswith('#'), out)
+        out = vm.run('last')
+        check('last records the logout of the first shell', '(00:' in out and 'still logged in' in out, out)
         vm.run('passwd -d')
         r = ssh_run(port, 'true', password='uji-sandi-123')
         check('passwd -d turns password login off', r.returncode != 0)

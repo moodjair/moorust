@@ -305,6 +305,18 @@ fn watch() -> Result<(), String> {
     }
 }
 
+/// For `lspci -k`: the modules that could drive a device, by its modalias. On MooRust the
+/// index is in /lib/modules itself; elsewhere (a test on another Linux) in /lib/modules/RELEASE.
+pub fn alias_index() -> impl Fn(&str) -> Vec<String> {
+    let mut index = Index::load_index();
+    if index.aliases.is_empty() {
+        let release = rustix::system::uname().release().to_string_lossy().into_owned();
+        let read = |name: &str| fs::read_to_string(Path::new(DIR).join(&release).join(name)).unwrap_or_default();
+        index = Index::parse(&read("modules.dep"), &read("modules.alias"));
+    }
+    move |alias: &str| if alias.is_empty() { Vec::new() } else { index.resolve(alias).into_iter().map(str::to_string).collect() }
+}
+
 pub fn modprobe(args: &[String]) -> Result<i32, String> {
     if args.first().is_some_and(|a| a == "--watch") {
         watch()?;

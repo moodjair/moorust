@@ -2615,8 +2615,12 @@ impl Shell {
                 126
             }
             "help" => {
-                crate::print_help();
-                0
+                if args.is_empty() {
+                    crate::print_help();
+                    0
+                } else {
+                    crate::help_pages::man(args)
+                }
             }
             _ => 127,
         }

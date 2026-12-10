@@ -40,6 +40,8 @@ impl Session {
         let _ = std::fs::create_dir_all(&user.home);
         // Whoever sits at the machine may use its speakers.
         give_sound(user.uid, user.gid);
+        // For `who` and `last`; the desktop process lives as long as the session.
+        users::sessions::start(&user.name, "seat0", "-", std::process::id());
         Ok(Session { user, requests, runtime })
     }
 

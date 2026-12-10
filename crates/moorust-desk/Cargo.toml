@@ -18,3 +18,6 @@ wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["server", "client", "staging", "unstable"] }
 noto-sans-mono-bitmap = { version = "0.3", default-features = false, features = ["regular", "bold", "size_16", "unicode-basic-latin", "unicode-latin-1-supplement"] }
 vte = "0.13"
+moorust-sound = { path = "../moorust-sound" }
+symphonia = { version = "0.6", default-features = false, features = ["mp3", "ogg", "vorbis", "flac", "wav", "pcm", "adpcm"] }
+hayro = "0.10"

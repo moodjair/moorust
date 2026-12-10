@@ -72,6 +72,7 @@ enum Do {
     Paste,
     Rename,
     Extract,
+    Compress,
     Trash,
     Restore,
     Delete,
@@ -101,6 +102,7 @@ impl Do {
             Do::Paste => "Paste".into(),
             Do::Rename => "Rename...".into(),
             Do::Extract => "Extract Here".into(),
+            Do::Compress => "Compress...".into(),
             Do::Trash => "Move to Trash".into(),
             Do::Restore => "Restore".into(),
             Do::Delete => "Delete Permanently".into(),
@@ -366,6 +368,22 @@ fn move_to(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 /// A name in `folder` that is free: "name", "name (2)", ...
+/// `desk new-folder`: an empty folder with a free name in the home folder.
+pub fn new_folder_in_home() -> Result<(), String> {
+    let home = PathBuf::from(std::env::var("HOME").map_err(|_| "no home folder".to_string())?);
+    let to = free_name(&home, "New Folder");
+    fs::create_dir(&to).map_err(|e| format!("{}: {}", to.display(), e))
+}
+
+/// "notes.tar.gz" for one item, "Archive.tar.gz" for several.
+fn archive_name(count: usize, first: &str) -> String {
+    if count == 1 {
+        format!("{}.tar.gz", first.trim_end_matches('/'))
+    } else {
+        "Archive.tar.gz".into()
+    }
+}
+
 fn free_name(folder: &Path, name: &str) -> PathBuf {
     let mut to = folder.join(name);
     let (stem, ext) = match name.rfind('.') {
@@ -755,8 +773,11 @@ impl Files {
             self.message = "this is not an ordinary file".into();
             return;
         }
+        let name = e.name.clone();
         let app = match kind {
             Kind::Picture => "view",
+            _ if crate::play::is_audio(&name) || crate::play::is_video(&name) => "play",
+            _ if crate::pdf::is_pdf(&name) => "pdf",
             Kind::Text => "edit",
             Kind::Archive => return self.extract(&path),
             _ => {
@@ -785,6 +806,23 @@ impl Files {
             && Command::new("/bin/tar").arg(flags).arg(path).arg("-C").arg(&to).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
         self.reload();
         self.message = if done { format!("extracted into {}", to.display()) } else { "could not extract".into() };
+    }
+
+    /// Pack the chosen items into a .tar.gz beside them, named after the first one.
+    fn compress(&mut self, paths: &[PathBuf]) {
+        let Some(first) = paths.first() else { return };
+        let dir = self.dir();
+        let name = archive_name(paths.len(), &first.file_name().unwrap_or_default().to_string_lossy());
+        let to = free_name(&dir, &name);
+        let names: Vec<String> = paths.iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
+        let done = Command::new("/bin/tar").arg("-czf").arg(&to).arg("-C").arg(&dir).args(&names).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+        self.reload();
+        self.message = if done {
+            format!("{} item(s) packed into {}", names.len(), to.file_name().unwrap_or_default().to_string_lossy())
+        } else {
+            let _ = fs::remove_file(&to);
+            "could not compress".into()
+        };
     }
 
     fn eject(&mut self, path: &Path) {
@@ -885,6 +923,7 @@ impl Files {
                     self.extract(p);
                 }
             }
+            Do::Compress => self.compress(&paths),
             Do::Trash if !self.in_trash() => {
                 let failed = paths.iter().filter_map(|p| trash(&self.home, p).err()).fold(None, |_, e| Some(e));
                 self.reload();
@@ -978,6 +1017,7 @@ impl Files {
         if e.kind == Kind::Archive {
             v.push(Some(Do::Extract));
         }
+        v.push(Some(Do::Compress));
         v.extend([None, Some(Do::Cut), Some(Do::Copy), None, Some(Do::Rename), Some(Do::Trash), Some(Do::Delete), None]);
         if e.kind == Kind::Folder {
             v.push(Some(Do::AddBookmark(path)));
@@ -1784,6 +1824,14 @@ impl App for Files {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn archive_names() {
+        assert_eq!(super::archive_name(1, "notes"), "notes.tar.gz");
+        assert_eq!(super::archive_name(1, "Pictures/"), "Pictures.tar.gz");
+        assert_eq!(super::archive_name(3, "a.txt"), "Archive.tar.gz");
+    }
+
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {

@@ -6,6 +6,8 @@ use moorust_picture::{decode, fit, is_image, Picture};
 
 use crate::app::{App, Press};
 use crate::canvas::{glyph_w, Canvas};
+use crate::dialog::{Dialog, Outcome};
+use crate::keys::bytes_for;
 use crate::ui::{self, Rect};
 
 const BAR: i32 = 36;
@@ -22,6 +24,7 @@ pub struct Viewer {
     pan: (i32, i32),
     grab: Option<(i32, i32)>,
     message: String,
+    dialog: Option<Dialog>,
 }
 
 /// The pictures next to `path` (or in it, if it is a folder), by name.
@@ -35,15 +38,17 @@ fn around(path: &Path) -> (Vec<PathBuf>, usize) {
     (files, at)
 }
 
+const BUTTONS: [&str; 7] = ["<", ">", "Fit", "100%", "-", "+", "Open"];
+
 fn buttons() -> Vec<Rect> {
-    ui::row(8, 6, &["<", ">", "Fit", "100%", "-", "+"])
+    ui::row(8, 6, &BUTTONS)
 }
 
 impl Viewer {
     pub fn new(path: Option<&str>) -> Viewer {
         let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
         let (files, at) = around(Path::new(path.unwrap_or(&home)));
-        let mut v = Viewer { files, at, picture: None, shown: None, zoom: 0, size: (720, 500), pan: (0, 0), grab: None, message: String::new() };
+        let mut v = Viewer { files, at, picture: None, shown: None, zoom: 0, size: (720, 500), pan: (0, 0), grab: None, message: String::new(), dialog: None };
         v.load();
         v
     }
@@ -57,6 +62,18 @@ impl Viewer {
         match decode(&path.to_string_lossy()) {
             Ok(p) => (self.message, self.picture) = (format!("{} x {}", p.width, p.height), Some(p)),
             Err(e) => self.message = e,
+        }
+    }
+
+    fn finished(&mut self, outcome: Outcome) {
+        match outcome {
+            Outcome::Stay => {}
+            Outcome::Cancel => self.dialog = None,
+            Outcome::Pick(path) => {
+                let size = self.size;
+                *self = Viewer::new(Some(&path.to_string_lossy()));
+                self.size = size;
+            }
         }
     }
 
@@ -75,7 +92,11 @@ impl Viewer {
             2 => (self.zoom, self.pan) = (0, (0, 0)),
             3 => (self.zoom, self.pan) = (100, (0, 0)),
             4 => self.zoom = (now * 4 / 5).max(10),
-            _ => self.zoom = (now * 5 / 4).min(400),
+            5 => self.zoom = (now * 5 / 4).min(400),
+            _ => {
+                let here = self.files.get(self.at).cloned().unwrap_or_else(|| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into())));
+                self.dialog = Some(Dialog::open(&here, &["png", "jpg", "jpeg"]));
+            }
         }
     }
 
@@ -136,16 +157,27 @@ impl App for Viewer {
         }
         c.fill(0, 0, c.w, BAR, ui::BAR);
         let all = buttons();
-        for (r, label) in all.iter().zip(["<", ">", "Fit", "100%", "-", "+"]) {
+        for (r, label) in all.iter().zip(BUTTONS) {
             ui::button(c, *r, label, ui::BUTTON);
         }
-        let x = all[5].x + all[5].w + 14;
+        let x = all[6].x + all[6].w + 14;
         let zoom = if self.zoom == 0 { "fit".into() } else { format!("{}%", self.zoom) };
         let text = format!("{}/{}   {}   {}", (self.at + 1).min(self.files.len()), self.files.len(), self.message, zoom);
         c.text(x, 10, &ui::clip(&text, ((c.w - x) / glyph_w()).max(0) as usize), ui::TEXT);
+        if let Some(d) = &mut self.dialog {
+            d.draw(c);
+        }
     }
 
     fn key(&mut self, p: Press) {
+        if let Some(d) = &mut self.dialog {
+            let outcome = d.key(&bytes_for(p.code, p.mods, p.locked, false));
+            return self.finished(outcome);
+        }
+        // Ctrl+O
+        if p.code == 24 && p.mods & 4 != 0 {
+            return self.action(6);
+        }
         match p.code {
             105 | 14 => self.action(0),
             106 | 57 => self.action(1),
@@ -157,7 +189,11 @@ impl App for Viewer {
         }
     }
 
-    fn click(&mut self, x: i32, y: i32, _: bool) {
+    fn click(&mut self, x: i32, y: i32, double: bool) {
+        if let Some(d) = &mut self.dialog {
+            let outcome = d.click(x, y, double);
+            return self.finished(outcome);
+        }
         if let Some(i) = buttons().iter().position(|r| r.has(x, y)) {
             self.action(i);
         } else if y > BAR {
@@ -176,6 +212,9 @@ impl App for Viewer {
     }
 
     fn scroll(&mut self, steps: i32) {
+        if let Some(d) = &mut self.dialog {
+            return d.scroll(steps);
+        }
         self.action(if steps < 0 { 5 } else { 4 });
     }
 }

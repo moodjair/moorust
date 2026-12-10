@@ -151,7 +151,7 @@ impl State {
     }
 
     /// A button press: into a popup, or outside open menus, which closes them.
-    pub(super) fn popup_click(&mut self) -> bool {
+    pub(super) fn client_popup_click(&mut self) -> bool {
         if self.ext.popups.is_empty() {
             return false;
         }

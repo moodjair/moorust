@@ -2,6 +2,7 @@
 
 mod backup;
 mod disk;
+mod diskmgr;
 mod gpt;
 mod curl;
 mod install;
@@ -18,6 +19,7 @@ const USAGE: &str = "usage:
   moorust pkg list|install|remove|info  extra programs (rg, fd, bat, ...)
   moorust backup FILE.tar.gz             save accounts, settings and personal files
   moorust restore FILE.tar.gz            put them back
+  moorust disk format DEVICE ext4|fat32 [LABEL] --yes   ERASES a stick or partition
   moorust status
   moorust rollback                       boot the other slot from now on";
 
@@ -43,6 +45,7 @@ fn main() {
         Some("update") => slots::update(rest),
         Some("pkg") => pkg::run(rest),
         Some("curl") => curl::run(rest),
+        Some("disk") => diskmgr::run(rest),
         Some("status") => slots::status(),
         Some("usb-data") => usb::run(rest),
         Some("rollback") => slots::rollback(),

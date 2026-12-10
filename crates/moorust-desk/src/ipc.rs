@@ -25,6 +25,11 @@ pub fn power(how: &str) -> Result<(), String> {
     send(&["power", how])
 }
 
+/// Ask the desktop to mount a stick again, by device name.
+pub fn mount(device: &str) -> Result<(), String> {
+    send(&["mount", device])
+}
+
 /// Ask the desktop to unmount a stick, by device name.
 pub fn eject(device: &str) -> Result<(), String> {
     send(&["eject", device])

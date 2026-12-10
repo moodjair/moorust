@@ -125,6 +125,24 @@ pub fn icon(c: &mut Canvas, kind: &str, x: i32, y: i32, s: i32) {
             }
             c.circle(x + p(20), y + p(20), p(6), 0x383838);
         }
+        "play" => {
+            c.round(x + p(4), y + p(4), p(32), p(32), p(6), 0xd25454);
+            c.circle(x + p(16), y + p(28), p(5), 0xffffff);
+            c.fill(x + p(19), y + p(10), p(3).max(1), p(18), 0xffffff);
+            c.fill(x + p(19), y + p(10), p(10), p(3).max(1), 0xffffff);
+            c.fill(x + p(27), y + p(10), p(3).max(1), p(14), 0xffffff);
+            c.circle(x + p(25), y + p(24), p(4), 0xffffff);
+        }
+        "pdf" => {
+            c.round(x + p(7), y + p(3), p(26), p(34), p(3), 0xf0f0f0);
+            c.round(x + p(4), y + p(20), p(24), p(11), p(2), 0xd25454);
+            if s >= 30 {
+                c.text(x + p(5), y + p(18), "PDF", 0xffffff);
+            }
+            for k in [8, 13] {
+                c.fill(x + p(11), y + p(k), p(18), p(2).max(1), 0x9a9a9a);
+            }
+        }
         "edit" | "view" | "store" | "calc" => {
             let (back, mark) = match kind {
                 "edit" => (0xf0f0f0, 0x8a8a8a),
@@ -138,6 +156,11 @@ pub fn icon(c: &mut Canvas, kind: &str, x: i32, y: i32, s: i32) {
                     for k in [10, 15, 20, 25] {
                         c.fill(x + p(10), y + p(k), p(20), p(2).max(1), mark);
                     }
+                    // A pencil across the page.
+                    for k in 0..p(18) {
+                        c.fill(x + p(16) + k, y + p(32) - k, p(4).max(2), p(4).max(2), 0xd8a03a);
+                    }
+                    c.fill(x + p(15), y + p(33), p(3).max(1), p(3).max(1), 0x3a3a3a);
                 }
                 "view" => {
                     c.circle(x + p(25), y + p(12), p(4), mark);
@@ -158,6 +181,12 @@ pub fn icon(c: &mut Canvas, kind: &str, x: i32, y: i32, s: i32) {
                     c.fill(x + p(10), y + p(7), p(20), p(5), 0x8fa876);
                 }
             }
+        }
+        "disks" => {
+            c.round(x + p(4), y + p(10), p(32), p(22), p(4), 0x6a6a6a);
+            c.round(x + p(6), y + p(12), p(28), p(18), p(3), 0x8a8a8a);
+            c.circle(x + p(28), y + p(25), p(2).max(1), 0x8fd16f);
+            c.fill(x + p(9), y + p(16), p(14), p(2).max(1), 0x5a5a5a);
         }
         "lock" => {
             c.round(x + p(13), y + p(6), p(14), p(18), p(7), 0xb5b5b5);

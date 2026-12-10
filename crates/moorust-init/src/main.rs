@@ -472,9 +472,10 @@ fn supervise_forever(mut bootlog: bootlog::BootLog) -> ! {
 }
 
 fn main() {
-    // The kernel never kills PID 1 for memory; say so explicitly all the same.
-    set_oom_score(c"-1000");
     mount_filesystems();
+    // The kernel never kills PID 1 for memory; say so explicitly all the same (once /proc
+    // is mounted, or there is nowhere to say it).
+    set_oom_score(c"-1000");
     let _ = sethostname(b"moorust");
     let _ = fs::create_dir_all("/root");
     for signal in [libc::SIGUSR2, libc::SIGTERM] {

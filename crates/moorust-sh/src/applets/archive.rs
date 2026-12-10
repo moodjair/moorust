@@ -383,41 +383,97 @@ pub fn unified(old_name: &str, new_name: &str, old: &str, new: &str, context: us
     out
 }
 
-fn read_text(path: &str) -> Result<String, String> {
-    let mut data = Vec::new();
-    input(path).and_then(|mut r| r.read_to_end(&mut data)).map_err(|e| format!("diff: {}: {}", path, e))?;
-    Ok(String::from_utf8_lossy(&data).into_owned())
-}
-
 fn diff(args: &[String]) -> Res {
-    let mut context = 3;
-    let mut brief = false;
+    let mut options = Diff { context: 3, brief: false, recursive: false };
     let mut files = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "-u" | "--unified" => {}
-            "-q" | "--brief" => brief = true,
-            "-U" => context = it.next().and_then(|v| v.parse().ok()).ok_or("diff: -U needs a number")?,
-            s if s.starts_with("-U") => context = s[2..].parse().map_err(|_| "diff: -U needs a number")?,
+            "-q" | "--brief" => options.brief = true,
+            "-r" | "--recursive" => options.recursive = true,
+            "-ru" | "-ur" => options.recursive = true,
+            "-rq" | "-qr" => (options.recursive, options.brief) = (true, true),
+            "-U" => options.context = it.next().and_then(|v| v.parse().ok()).ok_or("diff: -U needs a number")?,
+            s if s.starts_with("-U") => options.context = s[2..].parse().map_err(|_| "diff: -U needs a number")?,
             s if s.starts_with('-') && s != "-" => return Err(format!("diff: unknown option {} (only unified output is available)", s)),
             s => files.push(s.to_string()),
         }
     }
     let [old, new] = files.as_slice() else {
-        return Err("usage: diff [-q] [-U N] FILE1 FILE2".into());
+        return Err("usage: diff [-r] [-q] [-U N] FILE1 FILE2".into());
     };
-    let (a, b) = (read_text(old)?, read_text(new)?);
-    let text = unified(old, new, &a, &b, context);
-    if text.is_empty() {
-        return Ok(0);
+    if std::path::Path::new(old).is_dir() && std::path::Path::new(new).is_dir() {
+        return options.directories(old, new);
     }
-    if brief {
-        println!("Files {} and {} differ", old, new);
-    } else {
-        print!("{}", text);
+    options.files(old, new)
+}
+
+struct Diff {
+    context: usize,
+    brief: bool,
+    recursive: bool,
+}
+
+impl Diff {
+    /// Compare two files: 0 when they are the same, 1 when they differ.
+    fn files(&self, old: &str, new: &str) -> Res {
+        let bytes = |path: &str| {
+            let mut data = Vec::new();
+            input(path).and_then(|mut r| r.read_to_end(&mut data)).map_err(|e| format!("diff: {}: {}", path, e))?;
+            Ok::<_, String>(data)
+        };
+        let (a, b) = (bytes(old)?, bytes(new)?);
+        if a == b {
+            return Ok(0);
+        }
+        let binary = |d: &[u8]| d.contains(&0) || std::str::from_utf8(d).is_err();
+        if self.brief {
+            println!("Files {} and {} differ", old, new);
+        } else if binary(&a) || binary(&b) {
+            println!("Binary files {} and {} differ", old, new);
+        } else {
+            print!("{}", unified(old, new, &String::from_utf8_lossy(&a), &String::from_utf8_lossy(&b), self.context));
+        }
+        Ok(1)
     }
-    Ok(1)
+
+    /// Compare what two directories hold; below them too with -r. Links to directories
+    /// are not followed, so a loop cannot trap the walk.
+    fn directories(&self, old: &str, new: &str) -> Res {
+        let names = |dir: &str| {
+            let mut out = std::collections::BTreeSet::new();
+            for entry in std::fs::read_dir(dir).map_err(|e| format!("diff: {}: {}", dir, e))? {
+                out.insert(entry.map_err(|e| format!("diff: {}: {}", dir, e))?.file_name().to_string_lossy().into_owned());
+            }
+            Ok::<_, String>(out)
+        };
+        let (a, b) = (names(old)?, names(new)?);
+        let mut status = 0;
+        for name in a.union(&b) {
+            if !b.contains(name) || !a.contains(name) {
+                println!("Only in {}: {}", if a.contains(name) { old } else { new }, name);
+                status = 1;
+                continue;
+            }
+            let (x, y) = (format!("{}/{}", old.trim_end_matches('/'), name), format!("{}/{}", new.trim_end_matches('/'), name));
+            let real_dir = |p: &str| std::fs::symlink_metadata(p).map(|m| m.is_dir()).unwrap_or(false);
+            let found = match (real_dir(&x), real_dir(&y)) {
+                (true, true) if self.recursive => self.directories(&x, &y)?,
+                (true, true) => {
+                    println!("Common subdirectories: {} and {}", x, y);
+                    0
+                }
+                (false, false) => self.files(&x, &y)?,
+                _ => {
+                    println!("File {} and {} are of different types", x, y);
+                    1
+                }
+            };
+            status = status.max(found);
+        }
+        Ok(status)
+    }
 }
 
 // ───────────── patch ─────────────

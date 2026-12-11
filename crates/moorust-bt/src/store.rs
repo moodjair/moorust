@@ -10,8 +10,8 @@
 //! hid AA:BB:CC:DD:EE:FF PARSER SUBCLASS COUNTRY VENDOR PRODUCT VERSION DESCRIPTOR
 //! ```
 //!
-//! Numbers are hexadecimal; `hid` keeps what SDP said about a classic HID device, so that
-//! it can reconnect without asking again.
+//! Numbers are hexadecimal; `hid` keeps what SDP said about a classic HID device when the
+//! user connected it. A device without one cannot connect by itself.
 
 use std::fs;
 use std::io::Write;
@@ -184,6 +184,14 @@ impl Store {
         }
     }
 
+    /// A device of unknown kind that proved to be a HID device when the user connected
+    /// it. Phones, headsets and computers keep their kind.
+    pub fn mark_input(&mut self, addr: Addr) {
+        if let Some(d) = self.devices.iter_mut().find(|d| d.addr == addr && d.what == "other") {
+            d.what = "input".into();
+        }
+    }
+
     pub fn add_link_key(&mut self, k: LinkKey) {
         self.link_keys.retain(|x| x.addr != k.addr);
         self.link_keys.push(k);
@@ -306,6 +314,12 @@ mod tests {
         // An empty name does not wipe a known one.
         s.add_device(Device { addr: a, kind: AddrType::BrEdr, what: "other".into(), name: "".into() });
         assert_eq!((s.devices[0].name.as_str(), s.devices[0].what.as_str()), ("Wireless Controller", "gamepad"));
+        // Only an unknown kind becomes "input".
+        s.mark_input(a);
+        assert_eq!(s.devices[0].what, "gamepad");
+        s.devices[0].what = "other".into();
+        s.mark_input(a);
+        assert_eq!(s.devices[0].what, "input");
         assert!(s.remove(a));
         assert!(s.device(a).is_none() && s.hid(a).is_none() && s.link_keys.is_empty());
         assert!(!s.remove(a));

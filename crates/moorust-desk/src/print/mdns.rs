@@ -46,6 +46,17 @@ pub fn key(labels: &[String]) -> String {
     labels.iter().map(|l| l.to_lowercase()).collect::<Vec<_>>().join("\u{1f}")
 }
 
+/// Anyone on the network can announce anything: keep control characters (line breaks,
+/// terminal escapes) out of what is shown and saved.
+fn clean(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// An announced address that can be a printer: not this machine, not a group of hosts.
+fn usable(ip: Ipv4Addr) -> bool {
+    !(ip.is_loopback() || ip.octets()[0] == 0 || ip.is_multicast() || ip.is_broadcast())
+}
+
 fn labels(name: &str) -> Vec<String> {
     name.trim_end_matches('.').split('.').filter(|l| !l.is_empty()).map(String::from).collect()
 }
@@ -225,7 +236,9 @@ impl Found {
     /// need multicast DNS to resolve, which the C library's resolver does not do.
     pub fn uri(&self) -> String {
         let host = self.address.map_or_else(|| self.host.clone(), |a| a.to_string());
-        let path = self.txt("rp").unwrap_or("ipp/print").trim_start_matches('/');
+        // A path with spaces or line breaks is not a path; the usual one is used instead.
+        let rp = self.txt("rp").filter(|p| !p.chars().any(|c| c.is_control() || c.is_whitespace()));
+        let path = rp.unwrap_or("ipp/print").trim_start_matches('/');
         format!("{}://{}:{}/{}", if self.secure { "ipps" } else { "ipp" }, host, self.port, path)
     }
 
@@ -283,9 +296,10 @@ impl Collected {
                 Data::Txt(items) => {
                     self.txt.insert(name, items.clone());
                 }
-                Data::A(ip) => {
+                Data::A(ip) if usable(*ip) => {
                     self.a.insert(name, *ip);
                 }
+                Data::A(_) => {}
                 Data::Other(_) => {}
             }
         }
@@ -316,12 +330,21 @@ impl Collected {
             let k = key(instance);
             let Some((port, host)) = self.srv.get(&k) else { continue };
             let txt = self.txt.get(&k).map(|items| {
-                items.iter().map(|i| i.split_once('=').map_or((i.to_lowercase(), String::new()), |(a, b)| (a.to_lowercase(), b.to_string()))).collect()
+                items
+                    .iter()
+                    .map(|i| {
+                        let (k, v) = i.split_once('=').unwrap_or((i, ""));
+                        // `rp` is kept as sent, so that `uri` can refuse a bad one whole.
+                        let k = k.to_lowercase();
+                        let v = if k == "rp" { v.to_string() } else { clean(v) };
+                        (k, v)
+                    })
+                    .collect()
             });
             let found = Found {
-                name: instance.first().cloned().unwrap_or_default(),
+                name: instance.first().map(|n| clean(n)).unwrap_or_default(),
                 secure: *secure,
-                host: host.join("."),
+                host: clean(&host.join(".")),
                 address: self.a.get(&key(host)).copied().or_else(|| self.from.get(&k).copied()),
                 port: *port,
                 txt: txt.unwrap_or_default(),
@@ -450,7 +473,7 @@ pub fn resolve(host: &str, wait: Duration) -> Option<Ipv4Addr> {
         let Ok((n, _)) = socket.recv_from(&mut buffer) else { continue };
         for r in parse(&buffer[..n]).unwrap_or_default() {
             if let Data::A(ip) = r.data {
-                if key(&r.name) == key(&name) {
+                if key(&r.name) == key(&name) && usable(ip) {
                     return Some(ip);
                 }
             }
@@ -559,5 +582,29 @@ mod tests {
         thread.join().unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].uri(), "ipp://127.0.0.1:8631/ipp/print");
+    }
+
+    #[test]
+    fn hostile_announcements_are_cleaned() {
+        let mut records = printer_records("Evil\n\u{1b}[2J printer", "_ipp._tcp.local", "e.local", Ipv4Addr::new(10, 0, 0, 7), 631);
+        for rp in ["rp=x\nprinter evil ipp://6.6.6.6/", "rp=x HTTP/1.1\r\nHost: y", "rp=a b", "rp=a\u{2028}b", "rp=a\0"] {
+            records[2].data = Data::Txt(vec![rp.into(), "ty=Bad\u{1b}]0;title\u{7}".into()]);
+            let mut c = Collected::default();
+            c.add(&records, None);
+            let p = &c.printers()[0];
+            assert_eq!(p.uri(), "ipp://10.0.0.7:631/ipp/print", "{:?}", rp);
+            assert_eq!(p.name, "Evil[2J printer");
+            assert_eq!(p.model(), "Bad]0;title");
+        }
+    }
+
+    #[test]
+    fn addresses_that_cannot_be_a_printer_are_ignored() {
+        let source = Ipv4Addr::new(10, 0, 0, 5);
+        for ip in [Ipv4Addr::LOCALHOST, Ipv4Addr::new(127, 1, 2, 3), Ipv4Addr::UNSPECIFIED, GROUP, Ipv4Addr::BROADCAST] {
+            let mut c = Collected::default();
+            c.add(&printer_records("P", "_ipp._tcp.local", "p.local", ip, 631), Some(source));
+            assert_eq!(c.printers()[0].address, Some(source), "{}", ip);
+        }
     }
 }

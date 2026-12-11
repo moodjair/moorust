@@ -2,7 +2,7 @@
 //! Only `root` exists until `adduser` makes another.
 
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{chown, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
@@ -67,7 +67,25 @@ pub fn authorized_keys(u: &User) -> Vec<String> {
     if u.uid == 0 {
         paths.push("/etc/ssh/authorized_keys".into());
     }
-    paths.iter().filter_map(|p| fs::read_to_string(p).ok()).collect()
+    paths.iter().filter_map(|p| read_keys_file(p)).collect()
+}
+
+/// The largest authorized_keys file that is read.
+const MAX_KEYS_FILE: u64 = 64 * 1024;
+
+/// Read a file whose path the user controls, as root and before authentication: it must
+/// be a regular file (a FIFO would block, a link to /dev/zero never ends) and not too big.
+fn read_keys_file(path: &str) -> Option<String> {
+    // Linux x86_64 values; non-blocking so that opening a FIFO returns at once.
+    const O_NOCTTY: i32 = 0o400;
+    const O_NONBLOCK: i32 = 0o4000;
+    let file = fs::OpenOptions::new().read(true).custom_flags(O_NONBLOCK | O_NOCTTY).open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(MAX_KEYS_FILE + 1).read_to_string(&mut text).ok()?;
+    (text.len() as u64 <= MAX_KEYS_FILE).then_some(text)
 }
 
 fn next_uid(users: &[User]) -> u32 {
@@ -185,6 +203,25 @@ mod tests {
         assert_eq!(u[1].home, "/data/home/budi");
         assert_eq!(next_uid(&u), 1002);
         assert!(valid_name("budi-2") && !valid_name("Budi") && !valid_name("../x") && !valid_name(""));
+    }
+
+    #[test]
+    fn keys_file_must_be_small_and_regular() {
+        let dir = std::env::temp_dir().join(format!("moorust-keys-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = |n: &str| dir.join(n).to_str().unwrap().to_string();
+        fs::write(path("ok"), "ssh-ed25519 AAAA\n").unwrap();
+        std::os::unix::fs::symlink(path("ok"), path("link")).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", path("zero")).unwrap();
+        fs::write(path("big"), vec![b'a'; MAX_KEYS_FILE as usize + 1]).unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(path("fifo")).status().unwrap().success());
+        assert_eq!(read_keys_file(&path("ok")).unwrap(), "ssh-ed25519 AAAA\n");
+        assert!(read_keys_file(&path("link")).is_some());
+        for bad in ["zero", "big", "fifo", "missing"] {
+            assert!(read_keys_file(&path(bad)).is_none(), "{}", bad);
+        }
+        assert!(read_keys_file(dir.to_str().unwrap()).is_none());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

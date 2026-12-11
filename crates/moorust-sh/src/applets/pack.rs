@@ -686,10 +686,35 @@ fn add_item<W: Write + io::Seek>(w: &mut ZipWriter<W>, o: &ZipOpts, it: &Item) -
     }
 }
 
-/// Write the new archive to `tmp`: what `old` had that is not replaced, then `items`.
+/// A new private file next to the archive. The name can be guessed, so whatever is already
+/// there (a planted link, say) is left alone and another name is taken.
+fn temp_beside(archive: &Path) -> io::Result<(File, PathBuf)> {
+    let dir = archive.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let base = archive.file_name().unwrap_or_default().to_string_lossy();
+    let pid = std::process::id();
+    for n in 0..1000 {
+        let tmp = dir.join(if n == 0 { format!(".zi{}-{}", pid, base) } else { format!(".zi{}.{}-{}", pid, n, base) });
+        match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp) {
+            Ok(f) => return Ok((f, tmp)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::other("no free name for a temporary file"))
+}
+
+/// The mode an ordinary new file gets. Read from /proc, as `umask()` can only be asked by
+/// changing it.
+fn new_file_mode() -> u32 {
+    let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let umask = status.lines().find_map(|l| l.strip_prefix("Umask:")).and_then(|v| u32::from_str_radix(v.trim(), 8).ok());
+    0o666 & !umask.unwrap_or(0o022)
+}
+
+/// Write the new archive to `out`: what `old` had that is not replaced, then `items`.
 /// Returns the names that replaced old entries.
-fn write_zip(o: &ZipOpts, items: &[Item], old: Option<&mut ZipArchive<BufReader<File>>>, tmp: &Path) -> Result<HashSet<String>, String> {
-    let mut w = ZipWriter::new(BufWriter::new(File::create(tmp).map_err(|e| format!("{}: {}", tmp.display(), e))?));
+fn write_zip(o: &ZipOpts, items: &[Item], old: Option<&mut ZipArchive<BufReader<File>>>, out: File) -> Result<HashSet<String>, String> {
+    let mut w = ZipWriter::new(BufWriter::new(out));
     let names: HashSet<&str> = items.iter().map(|i| i.name.as_str()).collect();
     let mut replaced = HashSet::new();
     if let Some(old) = old {
@@ -734,6 +759,7 @@ fn zip(args: &[String]) -> Res {
     }
     let existing = fs::metadata(&archive).ok();
     let skip = existing.as_ref().map(|m| (m.dev(), m.ino()));
+    let mode = existing.as_ref().map_or_else(new_file_mode, |m| m.mode() & 0o777);
     let mut items = Vec::new();
     let mut seen = HashSet::new();
     for f in &files {
@@ -750,9 +776,10 @@ fn zip(args: &[String]) -> Res {
         None => None,
     };
     let path = Path::new(&archive);
-    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let tmp = dir.join(format!(".zi{}-{}", std::process::id(), path.file_name().unwrap_or_default().to_string_lossy()));
-    let replaced = match write_zip(&o, &items, old.as_mut(), &tmp) {
+    let (out, tmp) = temp_beside(path).map_err(|e| format!("zip error: {}: {}", archive, e))?;
+    // Kept open to set the mode by handle, not by name.
+    let keep = out.try_clone().map_err(ze)?;
+    let replaced = match write_zip(&o, &items, old.as_mut(), out) {
         Ok(r) => r,
         Err(e) => {
             let _ = fs::remove_file(&tmp);
@@ -770,7 +797,7 @@ fn zip(args: &[String]) -> Res {
             }
         }
     }
-    fs::rename(&tmp, &archive).map_err(|e| {
+    keep.set_permissions(fs::Permissions::from_mode(mode)).and_then(|()| fs::rename(&tmp, &archive)).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("zip error: {}: {}", archive, e)
     })?;
@@ -1324,6 +1351,36 @@ mod tests {
         assert_eq!(fs::read_to_string(small.join("n.txt")).unwrap(), "second");
         // A name that matches nothing is reported.
         assert_eq!(unzip(&args(&["-qo", &p(&one), "absent", "-d", &p(&small)])).unwrap(), 11);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn zip_temporary_file_does_not_follow_links() {
+        let base = scratch("ziptmp");
+        let (data, victim, archive) = (base.join("data"), base.join("victim"), base.join("a.zip"));
+        fs::write(&data, "x").unwrap();
+        fs::write(&victim, "keep").unwrap();
+        let mode = |f: &Path| fs::metadata(f).unwrap().permissions().mode() & 0o777;
+        let first = base.join(format!(".zi{}-a.zip", std::process::id()));
+        let second = base.join(format!(".zi{}.1-a.zip", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &first).unwrap();
+        std::os::unix::fs::symlink(base.join("nothing"), &second).unwrap();
+        // A new archive gets the mode any new file would.
+        assert_eq!(zip(&args(&["-qj", &p(&archive), &p(&data)])).unwrap(), 0);
+        let plain = base.join("plain");
+        File::create(&plain).unwrap();
+        assert_eq!(mode(&archive), mode(&plain));
+        assert!(fs::symlink_metadata(&archive).unwrap().is_file());
+        // An updated one keeps the mode it had.
+        for m in [0o600, 0o640] {
+            fs::set_permissions(&archive, fs::Permissions::from_mode(m)).unwrap();
+            assert_eq!(zip(&args(&["-qj", &p(&archive), &p(&data)])).unwrap(), 0);
+            assert_eq!(mode(&archive), m);
+        }
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
+        assert!(!base.join("nothing").exists());
+        assert_eq!(fs::read_link(&first).unwrap(), victim);
+        assert!(fs::symlink_metadata(&second).unwrap().file_type().is_symlink());
         let _ = fs::remove_dir_all(&base);
     }
 

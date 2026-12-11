@@ -45,6 +45,10 @@ pub fn parse_url(text: &str) -> Result<Url, String> {
     if host.is_empty() {
         return Err(format!("no host in {}", text));
     }
+    // Both go into the request line and headers as they are.
+    if host.bytes().chain(path.bytes()).any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(format!("spaces or control characters in the address {:?} (write a space as %20)", text));
+    }
     Ok(Url { https, host, port, path })
 }
 
@@ -236,11 +240,9 @@ impl Read for Response {
                 }
                 if *left == 0 {
                     if *started {
-                        let mut crlf = String::new();
-                        self.reader.read_line(&mut crlf)?;
+                        read_line_capped(&mut self.reader, MAX_CHUNK_LINE)?;
                     }
-                    let mut line = String::new();
-                    self.reader.read_line(&mut line)?;
+                    let line = read_line_capped(&mut self.reader, MAX_CHUNK_LINE)?;
                     let size = u64::from_str_radix(line.trim().split(';').next().unwrap_or("0"), 16)
                         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad chunk size"))?;
                     *started = true;
@@ -262,15 +264,27 @@ impl Read for Response {
     }
 }
 
+const MAX_HEAD: usize = 65536;
+const MAX_CHUNK_LINE: usize = 4096;
+
+/// `read_line` that gives up on a line longer than `max`, instead of growing without end.
+fn read_line_capped(reader: &mut impl BufRead, max: usize) -> io::Result<String> {
+    let mut line = String::new();
+    reader.take(max as u64 + 1).read_line(&mut line)?;
+    if line.len() > max {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "a line of the answer is too long"));
+    }
+    Ok(line)
+}
+
 fn read_head(reader: &mut BufReader<Stream>) -> Result<String, String> {
     let mut head = String::new();
     loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).map_err(|e| format!("reading the answer: {}", e))?;
-        if n == 0 {
+        let line = read_line_capped(reader, MAX_HEAD).map_err(|e| format!("reading the answer: {}", e))?;
+        if line.is_empty() {
             return Err("the server closed the connection without answering".into());
         }
-        if head.len() > 65536 {
+        if head.len() + line.len() > MAX_HEAD {
             return Err("the answer header is too long".into());
         }
         let blank = line.trim_end_matches(['\r', '\n']).is_empty();
@@ -366,5 +380,60 @@ mod tests {
         assert_eq!(resolve(&base, "https://b.example/x"), "https://b.example/x");
         assert_eq!(resolve(&base, "/abs"), "https://a.example:443/abs");
         assert_eq!(resolve(&base, "next"), "https://a.example:443/dir/next");
+    }
+
+    #[test]
+    fn spaces_and_control_characters_are_refused() {
+        for bad in [
+            "http://h/a b",
+            "http://h/ HTTP/1.1\r\nHost: x",
+            "http://h/a\nb",
+            "http://h/\t",
+            "http://h/\0",
+            "http://h/\u{7f}",
+            "http://h\r\nX: y/",
+            "http://h h/",
+            "http://h?a b",
+        ] {
+            assert!(parse_url(bad).is_err(), "{:?}", bad);
+        }
+        let base = parse_url("http://h/").unwrap();
+        assert!(parse_url(&resolve(&base, "/x\ry")).is_err());
+        assert_eq!(parse_url("http://h/a%20b/\u{e9}").unwrap().path, "/a%20b/\u{e9}");
+    }
+
+    /// A server on loopback that sends `answer` to the one request it gets.
+    fn serve(answer: Vec<u8>) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(&answer);
+            // Hold on until the client goes, so that nothing is lost to a reset.
+            while s.read(&mut buf).is_ok_and(|n| n > 0) {}
+        });
+        url
+    }
+
+    #[test]
+    fn endless_lines_are_refused() {
+        let long = "a".repeat(MAX_HEAD + 10);
+        let error = get(&serve(format!("HTTP/1.1 200 OK\r\nX: {}", long).into_bytes())).err().unwrap();
+        assert!(error.contains("too long"), "{}", error);
+
+        let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let ext = "a".repeat(MAX_CHUNK_LINE + 10);
+        for body in [format!("1;{}", ext), format!("1\r\nx{}", ext)] {
+            let mut response = get(&serve(format!("{}{}", chunked, body).into_bytes())).unwrap();
+            let error = response.read_to_end(&mut Vec::new()).unwrap_err();
+            assert!(error.to_string().contains("too long"), "{}", error);
+        }
+
+        let mut response = get(&serve(format!("{}3;x=y\r\nabc\r\n0\r\n\r\n", chunked).into_bytes())).unwrap();
+        let mut body = String::new();
+        response.read_to_string(&mut body).unwrap();
+        assert_eq!(body, "abc");
     }
 }

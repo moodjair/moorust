@@ -15,6 +15,7 @@ mod uhid;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, IsTerminal, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -44,7 +45,7 @@ pub fn log(text: &str) {
     let up = fs::read_to_string("/proc/uptime").ok().and_then(|u| u.split('.').next()?.parse::<u64>().ok()).unwrap_or(0);
     if DAEMON.load(Ordering::Relaxed) {
         println!("[bt +{}s] {}", up, text);
-    } else if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(LOG) {
+    } else if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).mode(0o600).open(LOG) {
         let _ = writeln!(f, "[bt cmd +{}s] {}", up, text);
     }
 }
@@ -312,7 +313,7 @@ fn pair(addr: Addr) -> Result<(), String> {
     if eir::is_input(&device.what) || device.what == "other" {
         match daemon::ask(&format!("connect {}", id)) {
             Some(Ok(t)) => println!("bt: {}", t),
-            Some(Err(e)) => println!("bt: paired, but not connected: {}", e),
+            Some(Err(e)) => println!("bt: paired, but not connected: {}\nbt: wake it and run: bt connect {}", e, id),
             None => println!("bt: the Bluetooth daemon is not running (bt on starts it)"),
         }
     }

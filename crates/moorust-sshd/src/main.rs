@@ -1,5 +1,6 @@
 mod password;
 mod accounts_cli;
+mod input;
 
 use moorust_users as users;
 mod ssh_config;
@@ -14,9 +15,11 @@ use std::env;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use russh::keys::ssh_encoding::bytes::Bytes;
@@ -29,9 +32,17 @@ use russh::{Channel, ChannelId, Pty};
 use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
 use rustix::termios::{tcsetwinsize, Winsize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
-use tokio::sync::mpsc;
 
 const HOST_KEY_PATH: &str = "/etc/ssh/ssh_host_ed25519_key";
+
+/// How much a client may send on a channel before the window is opened again.
+const WINDOW: u32 = 2 * 1024 * 1024;
+/// Unread input per connection above which the window is no longer opened again.
+const INPUT_SOFT: usize = 4 * 1024 * 1024;
+/// More unread input than a client that respects its windows can cause: disconnect.
+const INPUT_HARD: usize = 48 * 1024 * 1024;
+/// Open channels per connection (each starts with its own window).
+const MAX_CHANNELS: usize = 16;
 
 /// Where sshd listens and finds its files. The defaults are the real system; the options
 /// exist so the tests can run a private sshd as an ordinary user on 127.0.0.1 (only whoever
@@ -135,7 +146,7 @@ fn load_or_generate_host_key() -> PrivateKey {
 struct PtySession {
     master: File,
     child: Child,
-    tx: mpsc::UnboundedSender<Vec<u8>>,
+    input: input::InputTx,
 }
 
 struct SshServer;
@@ -147,6 +158,10 @@ impl russh::server::Server for SshServer {
         SshHandler {
             peer: peer_addr.map_or_else(|| "?".into(), |a| a.to_string()),
             inputs: HashMap::new(),
+            slots: HashMap::new(),
+            open_channels: Arc::default(),
+            unread: Arc::default(),
+            writers: Vec::new(),
             pty_sessions: HashMap::new(),
             pty_size: (80, 24),
             user: "root".into(),
@@ -156,11 +171,49 @@ impl russh::server::Server for SshServer {
 
 struct SshHandler {
     peer: String,
-    inputs: HashMap<ChannelId, mpsc::UnboundedSender<Vec<u8>>>,
+    inputs: HashMap<ChannelId, input::InputTx>,
+    /// Open channels that have not started anything yet.
+    slots: HashMap<ChannelId, Slot>,
+    open_channels: Arc<AtomicUsize>,
+    /// Input received and not yet taken by the programs, in bytes.
+    unread: Arc<AtomicUsize>,
+    /// The tasks writing to commands' standard input.
+    writers: Vec<tokio::task::AbortHandle>,
     pty_sessions: HashMap<ChannelId, PtySession>,
     pty_size: (u16, u16),
     /// Who logged in; the shell runs as them.
     user: String,
+}
+
+/// One of the MAX_CHANNELS places of a connection, free again when dropped.
+struct Slot(Arc<AtomicUsize>);
+
+impl Slot {
+    fn take(open: &Arc<AtomicUsize>) -> Option<Slot> {
+        open.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < MAX_CHANNELS).then_some(n + 1))
+            .ok()
+            .map(|_| Slot(open.clone()))
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Drop for SshHandler {
+    fn drop(&mut self) {
+        // The connection has gone. Commands get a while to take the input already
+        // received; after that it is thrown away rather than held for ever.
+        let writers = std::mem::take(&mut self.writers);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                writers.iter().for_each(|w| w.abort());
+            });
+        }
+    }
 }
 
 /// Relay a command's output to the SSH channel as it appears.
@@ -196,6 +249,54 @@ fn normal_oom_score() {
             libc::close(fd);
         }
     }
+}
+
+/// Give up root for good, in the child between fork and exec. This is done here rather
+/// than with Command::uid(), which switches before pre_exec runs: too late for
+/// normal_oom_score(). Async-signal-safe.
+fn become_user(uid: u32, gid: u32) -> std::io::Result<()> {
+    // SAFETY: plain system calls; the null list is valid for a length of zero.
+    unsafe {
+        // Without root (a test sshd) the groups cannot be changed, and need not be.
+        if libc::setgroups(0, std::ptr::null()) != 0 && libc::geteuid() == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if libc::setgid(gid) != 0 || libc::setuid(uid) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Make `cmd`'s child an ordinary process of this account, in `dir`.
+///
+/// # Safety
+/// Only async-signal-safe calls are made between fork and exec.
+unsafe fn run_as(cmd: &mut Command, uid: u32, gid: u32, dir: &str) -> std::io::Result<()> {
+    let dir = std::ffi::CString::new(dir)?;
+    cmd.pre_exec(move || {
+        normal_oom_score();
+        if uid != 0 {
+            become_user(uid, gid)?;
+        }
+        // After the switch, so that the directory is entered with the user's rights.
+        if libc::chdir(dir.as_ptr()) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    });
+    Ok(())
+}
+
+/// A new pseudo-terminal: its master and the slave's path. The master must not be
+/// inherited: whoever holds it can type into this terminal.
+fn open_pty() -> Result<(OwnedFd, String), String> {
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)
+        .map_err(|e| format!("openpt: {}", e))?;
+    grantpt(&master).map_err(|e| format!("grantpt: {}", e))?;
+    unlockpt(&master).map_err(|e| format!("unlockpt: {}", e))?;
+    let name = ptsname(&master, Vec::new()).map_err(|e| format!("ptsname: {}", e))?;
+    Ok((master, name.to_string_lossy().into_owned()))
 }
 
 /// Append to the authentication log.
@@ -240,12 +341,13 @@ impl SshHandler {
         channel: ChannelId,
         session: &mut Session,
     ) -> Result<(), String> {
-        let master_fd: OwnedFd = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY)
-            .map_err(|e| format!("openpt: {}", e))?;
-        grantpt(&master_fd).map_err(|e| format!("grantpt: {}", e))?;
-        unlockpt(&master_fd).map_err(|e| format!("unlockpt: {}", e))?;
-        let slave_name = ptsname(&master_fd, Vec::new()).map_err(|e| format!("ptsname: {}", e))?;
-        let slave_path = slave_name.to_string_lossy().into_owned();
+        // Shells that have ended leave their entry behind: russh reports nothing for a
+        // channel that we closed.
+        self.pty_sessions.retain(|_, p| !p.input.is_dead() || !matches!(p.child.try_wait(), Ok(Some(_))));
+        let Some(slot) = self.slots.remove(&channel) else {
+            return Err("this channel already runs something".into());
+        };
+        let (master_fd, slave_path) = open_pty()?;
 
         let _ = tcsetwinsize(
             &master_fd,
@@ -257,9 +359,12 @@ impl SshHandler {
             },
         );
 
+        // O_NOCTTY: this is the shell's controlling terminal, not sshd's (an sshd that
+        // leads a session would otherwise take it, and the shell would get none).
         let slave_file = fs::OpenOptions::new()
             .read(true)
             .write(true)
+            .custom_flags(libc::O_NOCTTY)
             .open(&slave_path)
             .map_err(|e| format!("open slave {}: {}", slave_path, e))?;
         let slave_raw = slave_file.as_raw_fd();
@@ -271,11 +376,9 @@ impl SshHandler {
             // SAFETY: the terminal belongs to the person who logged in.
             let c = std::ffi::CString::new(slave_path.clone()).map_err(|e| e.to_string())?;
             unsafe { libc::chown(c.as_ptr(), account.uid, account.gid) };
-            unsafe { cmd.pre_exec(|| { libc::setgroups(0, std::ptr::null()); Ok(()) }) };
-            cmd.uid(account.uid).gid(account.gid);
         }
+        let slave = || slave_file.try_clone().map_err(|e| format!("clone slave: {}", e));
         cmd.arg("-l")
-            .current_dir(&account.home)
             .env("HOME", &account.home)
             .env("USER", &account.name)
             .env("LOGNAME", &account.name)
@@ -283,18 +386,18 @@ impl SshHandler {
             .env("PATH", "/bin")
             // UTF-8 text for the session and the programs it starts.
             .env("LANG", "C.UTF-8")
-            .stdin(Stdio::from(rustix::io::dup(&slave_file).unwrap()))
-            .stdout(Stdio::from(rustix::io::dup(&slave_file).unwrap()))
-            .stderr(Stdio::from(rustix::io::dup(&slave_file).unwrap()));
+            .stdin(Stdio::from(slave()?))
+            .stdout(Stdio::from(slave()?))
+            .stderr(Stdio::from(slave()?));
 
         unsafe {
             cmd.pre_exec(move || {
-                normal_oom_score();
                 let _ = rustix::process::setsid();
                 let borrowed = rustix::fd::BorrowedFd::borrow_raw(slave_raw);
                 let _ = rustix::process::ioctl_tiocsctty(borrowed);
                 Ok(())
             });
+            run_as(&mut cmd, account.uid, account.gid, &account.home).map_err(|e| e.to_string())?;
         }
 
         let child = cmd.spawn().map_err(|e| format!("spawn /bin/sh: {}", e))?;
@@ -311,15 +414,17 @@ impl SshHandler {
             .map_err(|e| format!("clone master: {}", e))?;
 
         let handle = session.handle();
-        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (tx, mut rx) = input::channel(self.unread.clone(), slot);
+        let stopper = rx.stopper();
 
         // Write from SSH channel -> PTY master
         let mut writer = master_file
             .try_clone()
             .map_err(|e| format!("clone master writer: {}", e))?;
+        let runtime = tokio::runtime::Handle::current();
         std::thread::spawn(move || {
-            while let Some(data) = rx.blocking_recv() {
-                if writer.write_all(&data).is_err() {
+            while let Some(chunk) = runtime.block_on(rx.recv()) {
+                if writer.write_all(&chunk.data).is_err() {
                     break;
                 }
             }
@@ -342,6 +447,7 @@ impl SshHandler {
             }
             // The terminal closed: the shell has ended (or was ended by channel_eof).
             users::sessions::end(shell_pid);
+            stopper.stop();
             let h = handle.clone();
             let _ = tokio::runtime::Handle::current().block_on(async move {
                 let _ = h.eof(channel).await;
@@ -354,7 +460,7 @@ impl SshHandler {
             PtySession {
                 master: master_file,
                 child,
-                tx,
+                input: tx,
             },
         );
         Ok(())
@@ -369,6 +475,11 @@ impl SshHandler {
     fn start_command(&mut self, channel: ChannelId, session: &mut Session, command: Option<String>) {
         let handle = session.handle();
         let sftp = command.is_none();
+        self.inputs.retain(|_, input| !input.is_dead());
+        self.writers.retain(|w| !w.is_finished());
+        let Some(slot) = self.slots.remove(&channel) else {
+            return; // this channel already runs something
+        };
         let Some(account) = account(&self.user) else {
             // The account vanished after login: run nothing (certainly not as root).
             tokio::spawn(async move {
@@ -405,25 +516,13 @@ impl SshHandler {
             .env("USER", &account.name)
             .env("LOGNAME", &account.name)
             .env("LANG", "C.UTF-8")
-            .current_dir(home)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(false);
-        if account.uid != 0 {
-            // SAFETY: setgroups only drops privileges before exec (std also clears the
-            // supplementary groups when it switches uid as root; this is belt and braces).
-            unsafe { cmd.pre_exec(|| { libc::setgroups(0, std::ptr::null()); Ok(()) }) };
-            cmd.uid(account.uid).gid(account.gid);
-        }
-        // SAFETY: only async-signal-safe calls between fork and exec.
-        unsafe {
-            cmd.pre_exec(|| {
-                normal_oom_score();
-                Ok(())
-            })
-        };
-        let mut child = match cmd.spawn() {
+        // SAFETY: see run_as.
+        let prepared = unsafe { run_as(cmd.as_std_mut(), account.uid, account.gid, home) };
+        let mut child = match prepared.and_then(|()| cmd.spawn()) {
             Ok(child) => child,
             Err(e) => {
                 let msg = format!("sshd: exec failed: {}\n", e).into_bytes();
@@ -435,17 +534,20 @@ impl SshHandler {
                 return;
             }
         };
-        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (tx, mut rx) = input::channel(self.unread.clone(), slot);
         self.inputs.insert(channel, tx);
-        if let Some(mut stdin) = child.stdin.take() {
-            tokio::spawn(async move {
-                while let Some(data) = rx.recv().await {
-                    if stdin.write_all(&data).await.is_err() {
+        let stopper = rx.stopper();
+        let writer = child.stdin.take().map(|mut stdin| {
+            let writer = tokio::spawn(async move {
+                while let Some(chunk) = rx.recv().await {
+                    if stdin.write_all(&chunk.data).await.is_err() {
                         break;
                     }
                 }
             });
-        }
+            writer.abort_handle()
+        });
+        self.writers.extend(writer.clone());
         let out = child.stdout.take().map(|o| tokio::spawn(forward(o, handle.clone(), channel, false)));
         // The SFTP server's error output is its log of what was done: into sshd.log, under
         // the user's name (it cannot write the log itself, it runs as the user).
@@ -461,6 +563,11 @@ impl SshHandler {
             for task in [out, err].into_iter().flatten() {
                 task.await.ok();
             }
+            // The command is done: input it did not take has nowhere to go.
+            stopper.stop();
+            if let Some(writer) = writer {
+                writer.abort();
+            }
             handle.exit_status_request(channel, code as u32).await.ok();
             handle.eof(channel).await.ok();
             handle.close(channel).await.ok();
@@ -473,12 +580,39 @@ impl SshHandler {
 async fn log_lines(from: impl tokio::io::AsyncRead + Unpin, prefix: String) {
     let mut reader = tokio::io::BufReader::new(from);
     let mut buf = Vec::new();
-    while reader.read_until(b'\n', &mut buf).await.is_ok_and(|n| n > 0) {
+    while read_line_capped(&mut reader, &mut buf).await.is_ok_and(|more| more) {
         let text: String = String::from_utf8_lossy(&buf).chars().filter(|c| !c.is_control()).take(500).collect();
         if !text.is_empty() {
             audit(format!("{} {}", prefix, text));
         }
         buf.clear();
+    }
+}
+
+/// The longest part of a log line that is kept (500 characters of any width).
+const MAX_LINE: usize = 2000;
+
+/// Read one line into `line`, keeping only its first MAX_LINE bytes however long it is.
+/// False at the end of the input.
+async fn read_line_capped(
+    from: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    line: &mut Vec<u8>,
+) -> std::io::Result<bool> {
+    let mut any = false;
+    loop {
+        let available = from.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(any);
+        }
+        any = true;
+        let newline = available.iter().position(|&b| b == b'\n');
+        let used = newline.map_or(available.len(), |i| i + 1);
+        let keep = used.min(MAX_LINE - line.len());
+        line.extend_from_slice(&available[..keep]);
+        from.consume(used);
+        if newline.is_some() {
+            return Ok(true);
+        }
     }
 }
 
@@ -526,12 +660,30 @@ impl russh::server::Handler for SshHandler {
 
     async fn channel_open_session(
         &mut self,
-        _channel: Channel<Msg>,
+        channel: Channel<Msg>,
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        reply.accept().await;
+        match Slot::take(&self.open_channels) {
+            Some(slot) => {
+                self.slots.insert(channel.id(), slot);
+                reply.accept().await;
+            }
+            None => reply.reject(russh::ChannelOpenFailure::ResourceShortage).await,
+        }
         Ok(())
+    }
+
+    /// russh has just opened a channel's window again; this chooses how far it opens the
+    /// next time. With much input unread, 2 means: only when the client has used it all
+    /// up, and then by 2 bytes. That holds the client back without stopping the session
+    /// loop, and each such packet brings us here to look again.
+    fn adjust_window(&mut self, _channel: ChannelId, _current: u32) -> u32 {
+        if self.unread.load(Ordering::SeqCst) < INPUT_SOFT {
+            WINDOW
+        } else {
+            2
+        }
     }
 
     async fn pty_request(
@@ -627,10 +779,17 @@ impl russh::server::Handler for SshHandler {
         data: &[u8],
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if let Some(pty) = self.pty_sessions.get(&channel) {
-            let _ = pty.tx.send(data.to_vec());
-        } else if let Some(input) = self.inputs.get(&channel) {
-            let _ = input.send(data.to_vec());
+        let input = match self.pty_sessions.get(&channel) {
+            Some(pty) => Some(&pty.input),
+            None => self.inputs.get(&channel),
+        };
+        if let Some(input) = input {
+            // russh delivers data even beyond the window, so a client can ignore it.
+            if self.unread.load(Ordering::SeqCst) + data.len() > INPUT_HARD {
+                audit(format!("disconnected {:?} from {}: input beyond the window", self.user, self.peer));
+                return Err(russh::Error::Pending);
+            }
+            input.push(data);
         }
         Ok(())
     }
@@ -642,6 +801,7 @@ impl russh::server::Handler for SshHandler {
     ) -> Result<(), Self::Error> {
         // A client may close without sending EOF first: let the command see its input end.
         self.inputs.remove(&channel);
+        self.slots.remove(&channel);
         Ok(())
     }
 
@@ -701,6 +861,7 @@ async fn main() {
         auth_rejection_time: std::time::Duration::from_millis(250),
         auth_rejection_time_initial: Some(std::time::Duration::from_millis(0)),
         keys: vec![host_key],
+        window_size: WINDOW,
         ..Default::default()
     });
 
@@ -721,5 +882,66 @@ async fn main() {
     if let Err(e) = server.run_on_address(config, (opts.listen.as_str(), opts.port)).await {
         eprintln!("[sshd] server error: {}", e);
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_child_does_not_inherit_a_terminal_master() {
+        let (master, _slave) = open_pty().unwrap();
+        let _clone = File::from(master.try_clone().unwrap());
+        let out = Command::new("/bin/sh").args(["-c", "ls -l /proc/$$/fd"]).output().unwrap();
+        let list = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && list.contains("->"), "{}", list);
+        assert!(!list.contains("ptmx"), "{}", list);
+    }
+
+    #[test]
+    fn the_oom_score_is_reset_before_the_user_switch() {
+        // Raise our own score, as the harmless stand-in for sshd's protected one.
+        fs::write("/proc/self/oom_score_adj", "300").unwrap();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "cat /proc/$$/oom_score_adj; id -u; pwd"]);
+        // SAFETY: only the ids we already have are set.
+        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+        unsafe { run_as(&mut cmd, uid, gid, "/") }.unwrap();
+        let out = cmd.output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), format!("0\n{}\n/\n", uid));
+        // An ordinary user cannot become another: the command must not run at all.
+        if uid != 0 {
+            let mut cmd = Command::new("/bin/true");
+            unsafe { run_as(&mut cmd, uid + 1, gid, "/") }.unwrap();
+            assert!(cmd.output().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn long_log_lines_are_cut() {
+        let text = [vec![b'a'; 100_000], b"\nnext\nlast".to_vec()].concat();
+        let mut from = tokio::io::BufReader::new(&text[..]);
+        let mut lines = Vec::new();
+        let mut line = Vec::new();
+        while read_line_capped(&mut from, &mut line).await.unwrap() {
+            lines.push(std::mem::take(&mut line));
+        }
+        assert_eq!(lines, [vec![b'a'; MAX_LINE], b"next\n".to_vec(), b"last".to_vec()]);
+    }
+
+    #[test]
+    fn unread_input_closes_the_window_and_channels_are_limited() {
+        let mut handler = SshServer.new_client(None);
+        let id = unsafe { std::mem::zeroed::<ChannelId>() };
+        assert_eq!(russh::server::Handler::adjust_window(&mut handler, id, 0), WINDOW);
+        handler.unread.store(INPUT_SOFT, Ordering::SeqCst);
+        assert_eq!(russh::server::Handler::adjust_window(&mut handler, id, WINDOW), 2);
+
+        let open = Arc::new(AtomicUsize::new(0));
+        let mut slots: Vec<Slot> = (0..MAX_CHANNELS).map(|_| Slot::take(&open).unwrap()).collect();
+        assert!(Slot::take(&open).is_none());
+        slots.pop();
+        assert!(Slot::take(&open).is_some());
     }
 }

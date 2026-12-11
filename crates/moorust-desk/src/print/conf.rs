@@ -78,6 +78,10 @@ impl Conf {
         if !valid_name(name) {
             return Err("printer names: letters, digits, '-', '_' and '.'".into());
         }
+        // A line break in the address would add lines of its own to the file.
+        if uri.is_empty() || uri.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(format!("not a printer address: {:?}", uri));
+        }
         match self.printers.iter_mut().find(|(n, _)| n == name) {
             Some(p) => p.1 = uri.into(),
             None => self.printers.push((name.into(), uri.into())),
@@ -114,5 +118,14 @@ mod tests {
         assert_eq!(c.default, None);
         assert!(c.remove("b").is_err());
         assert!(c.add("bad name", "x").is_err());
+    }
+
+    #[test]
+    fn addresses_cannot_add_lines() {
+        let mut c = Conf::default();
+        for bad in ["", "ipp://p/\ndefault evil", "ipp://p/\r", "ipp://p/a b", "ipp://p/\u{1b}"] {
+            assert!(c.add("a", bad).is_err(), "{:?}", bad);
+        }
+        assert_eq!(c, Conf::default());
     }
 }

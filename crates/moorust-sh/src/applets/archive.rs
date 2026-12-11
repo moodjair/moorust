@@ -2,7 +2,8 @@
 
 use std::fs;
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
 
 use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
@@ -106,15 +107,23 @@ fn gzip(args: &[String], decompress: bool, to_stdout: bool) -> Res {
             } else {
                 format!("{}.gz", p)
             };
-            if Path::new(&target).exists() && !o.has('f') {
-                return Err(io::Error::other(format!("{} already exists (use -f)", target)));
+            let mode = src.metadata()?.permissions().mode() & 0o777;
+            // A link counts as being there even when it points nowhere.
+            if fs::symlink_metadata(&target).is_ok() {
+                if !o.has('f') {
+                    return Err(io::Error::other(format!("{} already exists (use -f)", target)));
+                }
+                fs::remove_file(&target)?;
             }
-            let mut dst = fs::File::create(&target)?;
-            if let Err(e) = process(&mut src, &mut dst) {
+            // Private until the data is in; `create_new` never writes through a link.
+            let mut dst = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&target)?;
+            let done = process(&mut src, &mut dst)
+                .and_then(|()| dst.flush())
+                .and_then(|()| dst.set_permissions(fs::Permissions::from_mode(mode)));
+            if let Err(e) = done {
                 let _ = fs::remove_file(&target);
                 return Err(e);
             }
-            dst.flush()?;
             if !o.has('k') {
                 fs::remove_file(p)?;
             }
@@ -567,58 +576,133 @@ fn apply(lines: &mut Vec<String>, hunks: &[Hunk], reverse: bool) -> Vec<usize> {
     failed
 }
 
-fn patch(args: &[String]) -> Res {
-    let o = Opts::parse(args, "Rpu", "ipN").map_err(|e| format!("patch: {}", e))?;
-    let strip: usize = o.value('p').and_then(|v| v.parse().ok()).unwrap_or(0);
-    let reverse = o.has('R');
-    let mut text = String::new();
-    let patch_file = o.value('i').unwrap_or("-");
-    input(patch_file)
-        .and_then(|mut r| r.read_to_string(&mut text))
-        .map_err(|e| format!("patch: {}: {}", patch_file, e))?;
-    let dry = args.iter().any(|a| a == "--dry-run");
+/// A file name taken from a patch, which is not to be trusted: it must stay below `root`,
+/// by its spelling and without passing through (or being) a symbolic link.
+fn patch_path(root: &Path, name: &str) -> Result<PathBuf, &'static str> {
+    let mut path = root.to_path_buf();
+    let mut named = false;
+    for c in Path::new(name).components() {
+        match c {
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                path.push(part);
+                named = true;
+                if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return Err("it goes through a symbolic link");
+                }
+            }
+            Component::ParentDir => return Err("'..' is not allowed"),
+            Component::RootDir | Component::Prefix(_) => return Err("it is an absolute path"),
+        }
+    }
+    if named {
+        Ok(path)
+    } else {
+        Err("it names no file")
+    }
+}
+
+struct PatchOpts {
+    strip: usize,
+    reverse: bool,
+    dry: bool,
+    /// The FILE argument: the user's own choice, so taken as it is.
+    file: Option<String>,
+}
+
+/// Apply each file's hunks; names from the patch are looked up under `root`.
+fn patch_files(root: &Path, files: &[FilePatch], o: &PatchOpts) -> Res {
     let mut status = 0;
-    for fp in parse_patch(&text)? {
-        let pick = |n: &str| -> String { n.split('/').skip(strip).collect::<Vec<_>>().join("/") };
-        let creating = fp.old_name == "/dev/null";
-        let deleting = fp.new_name == "/dev/null";
-        let target = match o.args.first() {
-            Some(t) => t.clone(),
-            None if deleting => pick(&fp.old_name),
+    for fp in files {
+        let pick = |n: &str| -> String { n.split('/').skip(o.strip).collect::<Vec<_>>().join("/") };
+        // Reversed, the patch goes from the "new" side to the "old" one.
+        let (before, after) = if o.reverse { (&fp.new_name, &fp.old_name) } else { (&fp.old_name, &fp.new_name) };
+        let creating = before == "/dev/null";
+        let deleting = after == "/dev/null";
+        let name = match &o.file {
+            Some(f) => f.clone(),
+            None if deleting => pick(before),
+            None if creating => pick(after),
             None => pick(&fp.new_name),
         };
-        if target.is_empty() {
+        if name.is_empty() {
             return Err(format!("patch: cannot work out the file name from '{}' (try -p1)", fp.new_name));
         }
-        let original = if creating { String::new() } else { fs::read_to_string(&target).map_err(|e| format!("patch: {}: {}", target, e))? };
+        if fp.hunks.is_empty() {
+            eprintln!("patch: {}: no hunks, skipped", name);
+            status = 1;
+            continue;
+        }
+        let path = match &o.file {
+            Some(f) => root.join(f),
+            None => match patch_path(root, &name) {
+                Ok(p) => p,
+                Err(why) => {
+                    eprintln!("patch: {}: refused ({})", name, why);
+                    status = 1;
+                    continue;
+                }
+            },
+        };
+        if creating && fs::symlink_metadata(&path).is_ok() {
+            eprintln!("patch: {}: already exists, not created over", name);
+            status = 1;
+            continue;
+        }
+        let original = if creating { String::new() } else { fs::read_to_string(&path).map_err(|e| format!("patch: {}: {}", name, e))? };
         let mut lines: Vec<String> = original.lines().map(String::from).collect();
-        let failed = apply(&mut lines, &fp.hunks, reverse);
+        let failed = apply(&mut lines, &fp.hunks, o.reverse);
         if failed.is_empty() {
-            println!("patching file {}", target);
+            println!("patching file {}", name);
         } else {
             status = 1;
             for h in &failed {
-                eprintln!("patch: Hunk #{} FAILED for {}", h, target);
+                eprintln!("patch: Hunk #{} FAILED for {}", h, name);
             }
             continue;
         }
-        if dry {
+        if deleting && !lines.is_empty() {
+            eprintln!("patch: {}: not deleted, it holds more than the patch removes", name);
+            status = 1;
+        }
+        if o.dry {
             continue;
         }
-        if deleting && !reverse {
-            fs::remove_file(&target).map_err(|e| format!("patch: {}: {}", target, e))?;
+        if deleting && lines.is_empty() {
+            fs::remove_file(&path).map_err(|e| format!("patch: {}: {}", name, e))?;
             continue;
         }
         let mut out = lines.join("\n");
         if !lines.is_empty() && (original.ends_with('\n') || original.is_empty()) {
             out.push('\n');
         }
-        if let Some(dir) = Path::new(&target).parent().filter(|d| !d.as_os_str().is_empty()) {
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             fs::create_dir_all(dir).map_err(|e| format!("patch: {}: {}", dir.display(), e))?;
         }
-        fs::write(&target, out).map_err(|e| format!("patch: {}: {}", target, e))?;
+        let written = if creating {
+            fs::OpenOptions::new().write(true).create_new(true).open(&path).and_then(|mut f| f.write_all(out.as_bytes()))
+        } else {
+            fs::write(&path, out)
+        };
+        written.map_err(|e| format!("patch: {}: {}", name, e))?;
     }
     Ok(status)
+}
+
+fn patch(args: &[String]) -> Res {
+    let o = Opts::parse(args, "Rpu", "ipN").map_err(|e| format!("patch: {}", e))?;
+    let opts = PatchOpts {
+        strip: o.value('p').and_then(|v| v.parse().ok()).unwrap_or(0),
+        reverse: o.has('R'),
+        dry: args.iter().any(|a| a == "--dry-run"),
+        file: o.args.first().cloned(),
+    };
+    let mut text = String::new();
+    let patch_file = o.value('i').unwrap_or("-");
+    input(patch_file)
+        .and_then(|mut r| r.read_to_string(&mut text))
+        .map_err(|e| format!("patch: {}: {}", patch_file, e))?;
+    patch_files(Path::new(""), &parse_patch(&text)?, &opts)
 }
 
 #[cfg(test)]
@@ -676,6 +760,126 @@ mod tests {
         let mut back = String::new();
         MultiGzDecoder::new(&z[..]).read_to_string(&mut back).unwrap();
         assert_eq!(back, "hello hello hello");
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let base = std::env::temp_dir().join(format!("sh-archive-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        base
+    }
+
+    fn patched(root: &Path, text: &str, strip: usize, reverse: bool) -> i32 {
+        let o = PatchOpts { strip, reverse, dry: false, file: None };
+        patch_files(root, &parse_patch(text).unwrap(), &o).unwrap()
+    }
+
+    fn read(path: &Path) -> String {
+        fs::read_to_string(path).unwrap()
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn patch_keeps_names_inside_the_folder() {
+        let base = scratch("patch-escape");
+        let (root, outside) = (base.join("root"), base.join("outside"));
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let victim = outside.join("victim");
+        fs::write(&victim, "keep\n").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("dir")).unwrap();
+        std::os::unix::fs::symlink(&victim, root.join("file")).unwrap();
+        std::os::unix::fs::symlink(outside.join("nothing"), root.join("dangling")).unwrap();
+        let absolute = victim.to_string_lossy().into_owned();
+        for name in [absolute.as_str(), "../outside/victim", "x/../../outside/victim", "dir/victim", "./dir/victim", "file"] {
+            let change = format!("--- {0}\n+++ {0}\n@@ -1 +1 @@\n-keep\n+owned\n", name);
+            assert_eq!(patched(&root, &change, 0, false), 1, "{}", name);
+            let delete = format!("--- {}\n+++ /dev/null\n@@ -1 +0,0 @@\n-keep\n", name);
+            assert_eq!(patched(&root, &delete, 0, false), 1, "{}", name);
+            assert_eq!(read(&victim), "keep\n", "{}", name);
+        }
+        for name in ["dir/new", "dangling", "../outside/new", "a//outside/new"] {
+            let create = format!("--- /dev/null\n+++ {}\n@@ -0,0 +1 @@\n+owned\n", name);
+            assert_eq!(patched(&root, &create, usize::from(name.starts_with("a//")), false), 1, "{}", name);
+        }
+        assert!(!outside.join("new").exists() && !outside.join("nothing").exists());
+        // A FILE argument is the user's own choice and is not checked.
+        let o = PatchOpts { strip: 0, reverse: false, dry: false, file: Some(absolute) };
+        let files = parse_patch("--- ../x\n+++ ../x\n@@ -1 +1 @@\n-keep\n+chosen\n").unwrap();
+        assert_eq!(patch_files(&root, &files, &o).unwrap(), 0);
+        assert_eq!(read(&victim), "chosen\n");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn patch_creates_and_deletes_with_care() {
+        let root = scratch("patch-files");
+        let f = root.join("sub/new.txt");
+        let create = "--- /dev/null\n+++ b/sub/new.txt\n@@ -0,0 +1,2 @@\n+one\n+two\n";
+        let delete = "--- a/sub/new.txt\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-one\n-two\n";
+        let change = "--- a/sub/new.txt\n+++ b/sub/new.txt\n@@ -2 +2 @@\n-two\n+2\n";
+        assert_eq!(patched(&root, create, 1, false), 0);
+        assert_eq!(read(&f), "one\ntwo\n");
+        assert_eq!(patched(&root, change, 1, false), 0);
+        assert_eq!(read(&f), "one\n2\n");
+        assert_eq!(patched(&root, change, 1, true), 0);
+        // Creating over a file that is there is refused.
+        assert_eq!(patched(&root, create, 1, false), 1);
+        assert_eq!(read(&f), "one\ntwo\n");
+        // Without hunks nothing is removed or made.
+        assert_eq!(patched(&root, "--- a/sub/new.txt\n+++ /dev/null\n", 1, false), 1);
+        assert_eq!(patched(&root, "--- /dev/null\n+++ b/empty\n", 1, false), 1);
+        assert!(f.exists() && !root.join("empty").exists());
+        // A deletion that would leave lines behind keeps the file.
+        fs::write(&f, "one\ntwo\nthree\n").unwrap();
+        assert_eq!(patched(&root, delete, 1, false), 1);
+        assert_eq!(read(&f), "three\n");
+        fs::write(&f, "one\ntwo\n").unwrap();
+        assert_eq!(patched(&root, delete, 1, false), 0);
+        assert!(!f.exists());
+        // Reversed, a deletion creates and a creation deletes.
+        assert_eq!(patched(&root, delete, 1, true), 0);
+        assert_eq!(read(&f), "one\ntwo\n");
+        assert_eq!(patched(&root, create, 1, true), 0);
+        assert!(!f.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gzip_does_not_write_through_links_and_keeps_the_mode() {
+        let base = scratch("gzip-link");
+        let path = |n: &str| base.join(n).to_string_lossy().into_owned();
+        let run = |flags: &[&str], name: &str, unzip: bool| {
+            let mut a: Vec<String> = flags.iter().map(|s| s.to_string()).collect();
+            a.push(path(name));
+            gzip(&a, unzip, false).unwrap()
+        };
+        let (data, packed, victim) = (base.join("data"), base.join("data.gz"), base.join("victim"));
+        fs::write(&data, "secret\n").unwrap();
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o640)).unwrap();
+        // A link to nowhere at the output name.
+        std::os::unix::fs::symlink(&victim, &packed).unwrap();
+        assert_eq!(run(&["-k"], "data", false), 1);
+        assert!(!victim.exists() && data.exists());
+        // With -f the link is replaced, not followed.
+        assert_eq!(run(&["-kf"], "data", false), 0);
+        assert!(!victim.exists());
+        assert!(fs::symlink_metadata(&packed).unwrap().is_file());
+        assert_eq!(mode(&packed), 0o640);
+        // The same going back, with a link to a file that is there.
+        fs::remove_file(&data).unwrap();
+        fs::write(&victim, "keep\n").unwrap();
+        std::os::unix::fs::symlink(&victim, &data).unwrap();
+        assert_eq!(run(&[], "data.gz", true), 1);
+        assert_eq!(run(&["-f"], "data.gz", true), 0);
+        assert_eq!(read(&victim), "keep\n");
+        assert_eq!(read(&data), "secret\n");
+        assert_eq!(mode(&data), 0o640);
+        assert!(!packed.exists());
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

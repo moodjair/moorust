@@ -213,7 +213,7 @@ impl Message {
             let mut attributes: Vec<Attribute> = Vec::new();
             while r.peek().is_some_and(|t| t > 0x0f) {
                 let (vtag, name, value) = r.value()?;
-                let value = if vtag == TAG_BEGIN_COLLECTION { Value::Collection(r.collection()?) } else { value };
+                let value = if vtag == TAG_BEGIN_COLLECTION { Value::Collection(r.collection(1)?) } else { value };
                 if name.is_empty() {
                     // Another value of the attribute before it.
                     attributes.last_mut().ok_or("bad IPP message: a value with no attribute name")?.values.push(value);
@@ -273,6 +273,10 @@ fn encode_value(out: &mut Vec<u8>, name: &str, v: &Value) {
     put_str(out, name.as_bytes());
     put_str(out, &data);
 }
+
+/// How deep collections may sit in each other (real ones: two or three), since each level
+/// is a level of recursion here.
+const MAX_DEPTH: u32 = 16;
 
 struct Reader<'a> {
     bytes: &'a [u8],
@@ -341,7 +345,10 @@ impl Reader<'_> {
     }
 
     /// The members of a collection, up to its end.
-    fn collection(&mut self) -> Result<Vec<Attribute>, String> {
+    fn collection(&mut self, depth: u32) -> Result<Vec<Attribute>, String> {
+        if depth > MAX_DEPTH {
+            return Err("bad IPP message: collections nested too deeply".into());
+        }
         let mut members: Vec<Attribute> = Vec::new();
         loop {
             let (tag, _, value) = self.value()?;
@@ -349,7 +356,7 @@ impl Reader<'_> {
                 TAG_END_COLLECTION => return Ok(members),
                 TAG_MEMBER_NAME => members.push(Attribute { name: value.as_str().unwrap_or("").to_string(), values: Vec::new() }),
                 _ => {
-                    let value = if tag == TAG_BEGIN_COLLECTION { Value::Collection(self.collection()?) } else { value };
+                    let value = if tag == TAG_BEGIN_COLLECTION { Value::Collection(self.collection(depth + 1)?) } else { value };
                     members.last_mut().ok_or("bad IPP message: a collection value without a member name")?.values.push(value);
                 }
             }
@@ -478,5 +485,23 @@ mod tests {
             assert!(Message::decode(&b[..n]).is_err(), "{}", n);
         }
         assert!(status_text(0x040A).contains("does not accept"));
+    }
+
+    #[test]
+    fn deeply_nested_collections_are_refused() {
+        let nested = |levels: usize| {
+            let mut b = vec![2, 0, 0, 0, 0, 0, 0, 1, PRINTER, TAG_BEGIN_COLLECTION, 0, 1, b'c', 0, 0];
+            for _ in 1..levels {
+                b.extend([TAG_MEMBER_NAME, 0, 0, 0, 1, b'm', TAG_BEGIN_COLLECTION, 0, 0, 0, 0]);
+            }
+            for _ in 0..levels {
+                b.extend([TAG_END_COLLECTION, 0, 0, 0, 0]);
+            }
+            b.push(END);
+            b
+        };
+        assert!(Message::decode(&nested(MAX_DEPTH as usize)).is_ok());
+        assert!(Message::decode(&nested(MAX_DEPTH as usize + 1)).unwrap_err().contains("too deeply"));
+        assert!(Message::decode(&nested(100_000)).is_err());
     }
 }

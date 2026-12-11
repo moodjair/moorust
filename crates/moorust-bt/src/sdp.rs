@@ -43,8 +43,16 @@ impl Element {
     }
 }
 
+/// Sequences inside sequences we follow; a HID record needs about five. The device sends
+/// these bytes, and unbounded recursion would overflow the stack and abort the daemon.
+const MAX_DEPTH: u32 = 16;
+
 /// One element from the front of `b`, and what follows it.
 pub fn element(b: &[u8]) -> Option<(Element, &[u8])> {
+    nested(b, 0)
+}
+
+fn nested(b: &[u8], depth: u32) -> Option<(Element, &[u8])> {
     let (&head, rest) = b.split_first()?;
     let (kind, size) = (head >> 3, head & 7);
     let (len, rest) = match size {
@@ -69,10 +77,13 @@ pub fn element(b: &[u8]) -> Option<(Element, &[u8])> {
         4 => Element::Text(body.to_vec()),
         5 => Element::Bool(body.first().is_some_and(|&x| x != 0)),
         6 | 7 => {
+            if depth >= MAX_DEPTH {
+                return None;
+            }
             let mut items = Vec::new();
             let mut inner = body;
             while !inner.is_empty() {
-                let (e, next) = element(inner)?;
+                let (e, next) = nested(inner, depth + 1)?;
                 items.push(e);
                 inner = next;
             }
@@ -194,6 +205,22 @@ mod tests {
         // Lengths past the end.
         assert!(element(&[0x25, 9, 1]).is_none());
         assert!(element(&[0x35, 3, 0x09, 1]).is_none());
+    }
+
+    #[test]
+    fn nesting_is_limited() {
+        // `n` sequences inside each other, with 16-bit lengths.
+        let deep = |n: u32| {
+            (0..n).fold(Vec::new(), |inner, _| {
+                let mut v = vec![0x36];
+                v.extend((inner.len() as u16).to_be_bytes());
+                v.extend(inner);
+                v
+            })
+        };
+        assert!(element(&deep(MAX_DEPTH)).is_some());
+        assert!(element(&deep(MAX_DEPTH + 1)).is_none());
+        assert!(element(&deep(20_000)).is_none());
     }
 
     #[test]

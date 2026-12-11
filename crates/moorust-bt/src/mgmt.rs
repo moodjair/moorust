@@ -142,13 +142,20 @@ impl AddrType {
 }
 
 /// A classic link key, as in the New Link Key event and Load Link Keys (25 bytes).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct LinkKey {
     pub addr: Addr,
     pub kind: AddrType,
     pub key_type: u8,
     pub value: [u8; 16],
     pub pin_len: u8,
+}
+
+/// Without the key itself: whatever gets printed may end up in a log.
+impl fmt::Debug for LinkKey {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("LinkKey").field("addr", &self.addr).field("kind", &self.kind).field("key_type", &self.key_type).field("pin_len", &self.pin_len).finish_non_exhaustive()
+    }
 }
 
 impl LinkKey {
@@ -172,7 +179,7 @@ impl LinkKey {
 }
 
 /// An LE long term key (36 bytes). `central` says on which side of the link it is used.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Ltk {
     pub addr: Addr,
     pub kind: AddrType,
@@ -182,6 +189,12 @@ pub struct Ltk {
     pub ediv: u16,
     pub rand: u64,
     pub value: [u8; 16],
+}
+
+impl fmt::Debug for Ltk {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("Ltk").field("addr", &self.addr).field("kind", &self.kind).field("key_type", &self.key_type).field("central", &self.central).field("size", &self.size).finish_non_exhaustive()
+    }
 }
 
 impl Ltk {
@@ -210,11 +223,17 @@ impl Ltk {
 
 /// An identity resolving key (23 bytes): lets the kernel recognise a device that keeps
 /// changing its random address.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Irk {
     pub addr: Addr,
     pub kind: AddrType,
     pub value: [u8; 16],
+}
+
+impl fmt::Debug for Irk {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("Irk").field("addr", &self.addr).field("kind", &self.kind).finish_non_exhaustive()
+    }
 }
 
 impl Irk {
@@ -661,6 +680,19 @@ mod tests {
         let load = load_link_keys(&[k]);
         assert_eq!(&load[..3], &[0, 1, 0]);
         assert_eq!(load.len(), 3 + 25);
+    }
+
+    #[test]
+    fn keys_are_never_printed() {
+        let addr = Addr([1; 6]);
+        let link = LinkKey { addr, kind: AddrType::BrEdr, key_type: 4, value: [0xab; 16], pin_len: 0 };
+        let ltk = Ltk { addr, kind: AddrType::LeRandom, key_type: 2, central: 1, size: 16, ediv: 0xbeef, rand: 0xbeef, value: [0xab; 16] };
+        let irk = Irk { addr, kind: AddrType::LePublic, value: [0xab; 16] };
+        let events = [Event::NewLinkKey { store: false, key: link }, Event::NewLtk { store: false, key: ltk }, Event::NewIrk { store: false, random: addr, key: irk }];
+        for e in events {
+            let text = format!("{:?}", e);
+            assert!(!text.contains("value") && !text.contains("171") && !text.contains("48879"), "{}", text);
+        }
     }
 
     #[test]

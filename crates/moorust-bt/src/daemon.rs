@@ -1,13 +1,13 @@
 //! `bt daemon`: run by init while /etc/bluetooth exists. It sets the adapter up (power,
 //! keys from /etc/bluetooth/keys.conf), saves new keys, accepts classic HID devices that
-//! reconnect by themselves, connects LE input devices when the kernel finds them, and
+//! reconnect by themselves (only input devices set up before with `bt pair`/`bt connect`), connects LE input devices when the kernel finds them, and
 //! answers `bt connect` / `bt disconnect` on /run/bluetooth.sock. What it does goes to
 //! /var/log/bluetooth.log (init sends our output there).
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::Command;
@@ -20,7 +20,7 @@ use crate::eir;
 use crate::l2cap;
 use crate::log;
 use crate::mgmt::{self, Addr, AddrType, Event, Info, Mgmt};
-use crate::store::{self, Store};
+use crate::store::{self, Device, Hid, Store};
 use crate::{hog, sdp};
 
 pub const STATUS: &str = "/run/bluetooth.status";
@@ -151,7 +151,7 @@ fn setup(m: &mut Mgmt, index: u16, state: &State) {
         if let Ok(data) = m.command(mgmt::GET_CONNECTIONS, index, &[]) {
             for (addr, kind) in mgmt::connections(&data) {
                 lock(state).connected.insert(addr, kind);
-                if kind.is_le() {
+                if kind.is_le() && Store::load().device(addr).is_some_and(|d| eir::is_input(&d.what)) {
                     start_gatt(state, addr, kind, None);
                 }
             }
@@ -159,7 +159,27 @@ fn setup(m: &mut Mgmt, index: u16, state: &State) {
     }
 }
 
-/// Classic HID devices: SDP (once, then remembered), both channels, HIDPCONNADD.
+/// Whether a classic device that calls us may become an input device. Any bonded device
+/// (a phone, a headset) can open the HID channels, so the link key alone is not enough:
+/// it must be an input device that `bt pair`/`bt connect` read the HID record of, and not
+/// one the user disconnected.
+fn accept_incoming<'a>(s: &'a Store, held: &HashSet<Addr>, addr: Addr) -> Result<(&'a Device, &'a Hid), &'static str> {
+    let device = s.device(addr).ok_or("not paired")?;
+    if device.kind.is_le() {
+        return Err("not paired as a classic device");
+    }
+    if !eir::is_input(&device.what) {
+        return Err("not an input device");
+    }
+    if held.contains(&addr) {
+        return Err("disconnected on request (bt connect takes it back)");
+    }
+    let hid = s.hid(addr).ok_or("no HID record yet (bt connect it once)")?;
+    Ok((device, hid))
+}
+
+/// Classic HID devices: SDP (once, then remembered), both channels, HIDPCONNADD. Only for
+/// `bt connect` and for known input devices: this is what lets a device in later.
 fn hidp_connect(state: &State, addr: Addr, timeout: Duration) -> Result<String, String> {
     let s = Store::load();
     let name = s.device(addr).map_or_else(|| addr.to_string(), |d| d.name.clone());
@@ -173,10 +193,21 @@ fn hidp_connect(state: &State, addr: Addr, timeout: Duration) -> Result<String, 
             h
         }
     };
+    // The user asked for this device and it has a HID record, whatever its class said.
+    if s.device(addr).is_some_and(|d| d.what == "other") {
+        Store::update(|s| s.mark_input(addr))?;
+    }
     let ctrl = l2cap::connect(addr, AddrType::BrEdr, l2cap::PSM_HID_CONTROL, 0, l2cap::SECURITY_MEDIUM, timeout).map_err(|e| format!("HID control channel: {}", e))?;
     let intr = l2cap::connect(addr, AddrType::BrEdr, l2cap::PSM_HID_INTERRUPT, 0, l2cap::SECURITY_MEDIUM, Duration::from_secs(10)).map_err(|e| format!("HID interrupt channel: {}", e))?;
-    l2cap::hidp_add(&ctrl, &intr, &hid, &name)?;
-    lock(state).sessions.insert(addr);
+    {
+        // Under the lock, so that a `bt disconnect` cannot slip in between.
+        let mut sh = lock(state);
+        if sh.held.contains(&addr) {
+            return Err("disconnected on request".into());
+        }
+        l2cap::hidp_add(&ctrl, &intr, &hid, &name)?;
+        sh.sessions.insert(addr);
+    }
     write_status(state);
     let text = format!("{} works as an input device", name);
     log(&format!("{}: {}", addr, text));
@@ -231,6 +262,12 @@ fn start_gatt(state: &State, addr: Addr, kind: AddrType, reply: Option<mpsc::Sen
                 write_status(&st);
             }
             if let Some(reply) = reply {
+                // Only `bt connect` waits for an answer.
+                if r.is_ok() && device.what == "other" {
+                    if let Err(e) = Store::update(|s| s.mark_input(addr)) {
+                        log(&format!("{}: {}", addr, e));
+                    }
+                }
                 let _ = reply.send(r);
             }
         });
@@ -238,6 +275,29 @@ fn start_gatt(state: &State, addr: Addr, kind: AddrType, reply: Option<mpsc::Sen
         lock(&state).sessions.remove(&addr);
         write_status(&state);
     });
+}
+
+/// Both channels of a device that called are open: check again and hand them over. No
+/// SDP query here: only a record cached by the user's own request is used.
+fn incoming(state: &State, addr: Addr, ctrl: OwnedFd, intr: OwnedFd) {
+    let store = Store::load();
+    let result = {
+        // Under the lock, so that a `bt disconnect` cannot slip in between.
+        let mut sh = lock(state);
+        accept_incoming(&store, &sh.held, addr).map_err(String::from).and_then(|(device, hid)| {
+            let name = if device.name.is_empty() { addr.to_string() } else { device.name.clone() };
+            l2cap::hidp_add(&ctrl, &intr, hid, &name)?;
+            sh.sessions.insert(addr);
+            Ok(name)
+        })
+    };
+    match result {
+        Ok(name) => {
+            log(&format!("{}: {} reconnected as an input device", addr, name));
+            write_status(state);
+        }
+        Err(e) => log(&format!("{}: {}", addr, e)),
+    }
 }
 
 /// Classic HID devices reconnect to us: control channel first, then interrupt.
@@ -251,7 +311,7 @@ fn listen(state: State) {
                 continue;
             }
         };
-        let mut waiting: HashMap<Addr, std::os::fd::OwnedFd> = HashMap::new();
+        let mut waiting: HashMap<Addr, OwnedFd> = HashMap::new();
         loop {
             let mut fds = [
                 libc::pollfd { fd: ctrl.as_raw_fd(), events: libc::POLLIN, revents: 0 },
@@ -263,11 +323,17 @@ fn listen(state: State) {
             }
             if fds[0].revents != 0 {
                 match l2cap::accept(ctrl.as_raw_fd()) {
-                    Ok((sock, addr)) if Store::load().device(addr).is_some() => {
-                        log(&format!("{}: HID control channel from the device", addr));
-                        waiting.insert(addr, sock);
+                    Ok((sock, addr)) => {
+                        let store = Store::load();
+                        let refused = accept_incoming(&store, &lock(&state).held, addr).err();
+                        match refused {
+                            None => {
+                                log(&format!("{}: HID control channel from the device", addr));
+                                waiting.insert(addr, sock);
+                            }
+                            Some(why) => log(&format!("{}: {}, refused", addr, why)),
+                        }
                     }
-                    Ok((_, addr)) => log(&format!("{}: not paired, refused", addr)),
                     Err(e) => log(&e),
                 }
             }
@@ -276,25 +342,7 @@ fn listen(state: State) {
                     Ok((sock, addr)) => match waiting.remove(&addr) {
                         Some(c) => {
                             let state = state.clone();
-                            thread::spawn(move || {
-                                let s = Store::load();
-                                let name = s.device(addr).map_or_else(|| addr.to_string(), |d| d.name.clone());
-                                let hid = match s.hid(addr) {
-                                    Some(h) => Ok(h.clone()),
-                                    None => sdp::query_hid(addr).inspect(|h| {
-                                        let keep = h.clone();
-                                        let _ = Store::update(move |s| s.add_hid(keep));
-                                    }),
-                                };
-                                match hid.and_then(|h| l2cap::hidp_add(&c, &sock, &h, &name)) {
-                                    Ok(()) => {
-                                        log(&format!("{}: {} reconnected as an input device", addr, name));
-                                        lock(&state).sessions.insert(addr);
-                                        write_status(&state);
-                                    }
-                                    Err(e) => log(&format!("{}: {}", addr, e)),
-                                }
-                            });
+                            thread::spawn(move || incoming(&state, addr, c, sock));
                         }
                         None => log(&format!("{}: interrupt channel without control channel, refused", addr)),
                     },
@@ -484,6 +532,8 @@ fn on_event(m: &mut Mgmt, state: &State, index: u16, event: Event) {
         Event::PinRequest { addr, .. } | Event::ConfirmRequest { addr, .. } | Event::PasskeyRequest { addr, .. } | Event::PasskeyNotify { addr, .. } => {
             log(&format!("{}: pairing question (answered by bt pair, if it runs)", addr))
         }
+        // Keys the kernel says not to keep; they never go to the log either.
+        Event::NewLinkKey { .. } | Event::NewLtk { .. } | Event::NewIrk { .. } => {}
         Event::Found { .. } | Event::Discovering { .. } | Event::Complete { .. } | Event::Status { .. } => {}
         other => log(&format!("event {:?}", other)),
     }
@@ -522,5 +572,39 @@ pub fn run() -> Result<(), String> {
         }
         log("lost the control channel; opening it again");
         thread::sleep(Duration::from_secs(2));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn who_may_connect_by_itself() {
+        let a = Addr([1; 6]);
+        let device = |kind, what: &str| Device { addr: a, kind, what: what.into(), name: "x".into() };
+        let mut s = Store::default();
+        let mut held = HashSet::new();
+        // Not paired, even with a HID record.
+        s.add_hid(Hid { addr: a, ..Hid::default() });
+        assert!(accept_incoming(&s, &held, a).is_err());
+        for what in ["keyboard", "mouse", "gamepad", "joystick", "input"] {
+            s.devices = vec![device(AddrType::BrEdr, what)];
+            assert!(accept_incoming(&s, &held, a).is_ok(), "{}", what);
+        }
+        // Bonded devices that are no input devices, whatever record they have.
+        for what in ["phone", "audio", "computer", "other", ""] {
+            s.devices = vec![device(AddrType::BrEdr, what)];
+            assert_eq!(accept_incoming(&s, &held, a).unwrap_err(), "not an input device");
+        }
+        // Paired over LE only.
+        s.devices = vec![device(AddrType::LePublic, "keyboard")];
+        assert!(accept_incoming(&s, &held, a).is_err());
+        s.devices = vec![device(AddrType::BrEdr, "keyboard")];
+        held.insert(a);
+        assert!(accept_incoming(&s, &held, a).unwrap_err().starts_with("disconnected"));
+        held.clear();
+        s.hids.clear();
+        assert!(accept_incoming(&s, &held, a).unwrap_err().starts_with("no HID record"));
     }
 }

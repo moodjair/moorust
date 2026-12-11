@@ -10,6 +10,9 @@ use super::ipp::{self, Attribute, Message, Value};
 
 static REQUEST_ID: AtomicU32 = AtomicU32::new(1);
 
+/// The most a printer may answer: far more than attributes and job lists need.
+const MAX_ANSWER: u64 = 4 << 20;
+
 fn next_id() -> u32 {
     REQUEST_ID.fetch_add(1, Ordering::Relaxed)
 }
@@ -24,6 +27,10 @@ pub struct Address {
 }
 
 pub fn parse_uri(uri: &str) -> Result<Address, String> {
+    // The address goes into printers.conf (one per line) and into the HTTP request line.
+    if uri.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!("not a printer address: {:?} (it holds spaces or control characters)", uri));
+    }
     let (secure, rest) = if let Some(r) = uri.strip_prefix("ipps://") {
         (true, r)
     } else if let Some(r) = uri.strip_prefix("ipp://") {
@@ -103,7 +110,10 @@ pub fn call(uri: &str, request: &Message, timeout: Duration) -> Result<Message, 
         s => return Err(format!("the printer answered HTTP {}", s)),
     }
     let mut body = Vec::new();
-    response.read_to_end(&mut body).map_err(|e| format!("reading the printer's answer: {}", e))?;
+    (&mut response).take(MAX_ANSWER + 1).read_to_end(&mut body).map_err(|e| format!("reading the printer's answer: {}", e))?;
+    if body.len() as u64 > MAX_ANSWER {
+        return Err("the printer's answer is too large".into());
+    }
     Message::decode(&body)
 }
 
@@ -362,5 +372,39 @@ mod tests {
         assert_eq!(reason_text("media-empty-error"), "out of paper (error)");
         assert_eq!(reason_text("toner-low-warning"), "toner low");
         assert_eq!(reason_text("something-new-report"), "something-new");
+    }
+
+    #[test]
+    fn addresses_with_spaces_or_control_characters_are_refused() {
+        for bad in ["ipp://p/x\nprinter evil ipp://q/", "ipp://p/a b", "ipp://p/x\r\n", "ipp://p q/x", "ipp://p/\0", "ipp://p/\u{7f}", "ipp://p/\u{85}"] {
+            assert!(parse_uri(bad).is_err(), "{:?}", bad);
+        }
+        assert!(normalize("ipp://p/x\ny").is_err());
+        assert_eq!(normalize(" 10.0.0.1\n").unwrap(), "ipp://10.0.0.1:631/ipp/print");
+    }
+
+    #[test]
+    fn an_endless_answer_is_cut_off() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let thread = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+            let block = [0u8; 65536];
+            for _ in 0..(MAX_ANSWER / 65536 + 16) {
+                if s.write_all(&block).is_err() {
+                    break;
+                }
+            }
+            // Hold on until the client goes: closing with its request unread would reset.
+            while s.read(&mut buf).is_ok_and(|n| n > 0) {}
+        });
+        let request = Message::request(ipp::GET_JOBS, 1, "ipp://127.0.0.1/ipp/print", "t");
+        let error = call(&format!("ipp://127.0.0.1:{}/ipp/print", port), &request, Duration::from_secs(5)).unwrap_err();
+        assert!(error.contains("too large"), "{}", error);
+        thread.join().unwrap();
     }
 }

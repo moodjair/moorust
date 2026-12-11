@@ -292,7 +292,7 @@ pub fn suits(profile: &Profile, security: Security) -> bool {
 }
 
 /// Errors that a fresh scan can cure: ENOENT and EINVAL.
-fn stale(error: &str) -> bool {
+pub(crate) fn stale(error: &str) -> bool {
     error.ends_with("(os error 2)") || error.ends_with("(os error 22)")
 }
 

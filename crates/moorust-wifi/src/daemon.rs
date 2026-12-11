@@ -157,6 +157,7 @@ fn session(config: &Config, wifi: &mut Wireless, avoid: &mut Option<String>) -> 
 
 pub fn run() -> Result<(), String> {
     let mut last_error = String::new();
+    let mut repeats = 0u32;
     let mut avoid = None;
     // Leave the network before going down: an access point that still thinks we are there
     // can turn the next boot away for minutes.
@@ -212,14 +213,37 @@ pub fn run() -> Result<(), String> {
                 status(&format!("failed: {}", e));
                 // Never hammer a server with a rejected password: accounts get locked.
                 let rejected = e.contains("wrong password") || e.contains("wrong user name");
-                let wait = match (rejected, e == last_error) {
-                    (true, _) => 3600,
-                    (false, true) => 60,
-                    (false, false) => 5,
-                };
+                repeats = if e == last_error { repeats + 1 } else { 0 };
+                let wait = retry_wait(rejected, &e, repeats);
                 last_error = e;
                 pause(Duration::from_secs(wait));
             }
         }
+    }
+}
+
+/// Seconds to wait after a failure that has now come `repeats` times in a row after the first.
+fn retry_wait(rejected: bool, error: &str, repeats: u32) -> u64 {
+    match repeats {
+        _ if rejected => 3600,
+        0 => 5,
+        // Just after boot the card may not yet allow sending on the access point's channel,
+        // and says so as ENOENT or EINVAL: that passes within seconds, not a minute.
+        1..=8 if crate::station::stale(error) => 5,
+        _ => 60,
+    }
+}
+
+
+#[cfg(test)]
+mod retry_tests {
+    use super::retry_wait;
+
+    #[test]
+    fn a_channel_not_yet_allowed_is_retried_soon() {
+        let e = "net: authenticate: Invalid argument (os error 22)";
+        assert_eq!((retry_wait(false, e, 0), retry_wait(false, e, 3), retry_wait(false, e, 9)), (5, 5, 60));
+        assert_eq!(retry_wait(false, "net: no answer", 1), 60);
+        assert_eq!(retry_wait(true, e, 0), 3600);
     }
 }

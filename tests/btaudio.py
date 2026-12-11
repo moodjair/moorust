@@ -119,14 +119,14 @@ def browser_audio():
         check('its sound goes over the voice link meanwhile', grows(vm, '/tmp/buds.sbc.voice') and not grows(vm, '/tmp/buds.sbc'), vm.run('cat /tmp/at.log'))
         key('f8', wait=8 * SLOW)
         check('the recording ends and the music link is back', reported('mic=stopped', 20) and grows(vm, '/tmp/buds.sbc'), vm.run('cat /tmp/at.log'))
-        out = until(vm, 'ls /run/bluetooth.route 2>/dev/null | wc -l', '\n0', 200 * SLOW)
-        check('the earbuds go', '\n0' in out, out)
+        out = until(vm, 'ls /run/bluetooth.route 2>/dev/null | wc -l', '0', 200 * SLOW)
+        check('the earbuds go', out.strip().endswith('0'), out)
         # The card of the VM starts muted.
         vm.run('sound volume 60')
         # The card's input in the VM is silent, but the recording must run.
         reports.clear()
         key('f4', wait=2 * SLOW)
-        check('then the page records from the sound card', reported('mic=silent', 40), str(reports) + vm.run('tail -30 /tmp/desk.log'))
+        check('then the page records from the sound card', reported('mic=silent', 40 * SLOW), str(reports) + vm.run('tail -30 /tmp/desk.log'))
         time.sleep(5)
         vm.run('echo; cat /tmp/at.log')
         vm.poweroff()

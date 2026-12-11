@@ -43,7 +43,10 @@ const PRINTER_ADDRESS: usize = 14;
 const AB_TARGET: usize = 15;
 const AB_TIME: usize = 16;
 const AB_KEEP: usize = 17;
-const FIELDS: usize = 18;
+const UPD_SOURCE: usize = 18;
+const FIELDS: usize = 19;
+/// Written by `moorust update apply`: `phase percent text`.
+const UPDATE_PROGRESS: &str = "/run/moorust/update.progress";
 
 /// Change one `key=value` of the user's settings, keeping the others.
 pub fn save_setting(key: &str, value: &str) -> Result<(), String> {
@@ -77,6 +80,10 @@ enum Do {
     DeleteUser,
     ChangePassword,
     Update,
+    UpdateSave,
+    UpdateCheck,
+    UpdateInstall,
+    UpdateRestart,
     Backup,
     Restore,
     AutoWhen(&'static str),
@@ -109,6 +116,8 @@ enum PrinterNews {
     Said(String, Vec<String>),
     /// A message, and the page's own state to read again.
     Reload(String),
+    /// The result of a check or an install, for the Update page.
+    Updated(String),
 }
 
 /// A name for a found printer that `print add` takes: "HP LaserJet M110w (1A2B)" -> "hp-laserjet-m110w".
@@ -231,6 +240,22 @@ pub struct Settings {
     /// the same disk as the data is accepted.
     auto_when: String,
     auto_same: bool,
+    /// The Update page: what the last check found, and the install's progress file.
+    update_note: String,
+    progress: String,
+}
+
+/// `phase percent text` as two lines: a bar and the text.
+fn progress_lines(line: &str) -> Vec<String> {
+    let mut p = line.trim().splitn(3, ' ');
+    let (phase, percent, text) = (p.next().unwrap_or(""), p.next().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0).min(100), p.next().unwrap_or(""));
+    if phase.is_empty() {
+        return Vec::new();
+    }
+    match phase {
+        "done" | "failed" => vec![format!("{}: {}", if phase == "done" { "Ready" } else { "Failed" }, text)],
+        _ => vec![format!("{} [{}{}] {}%", phase, "#".repeat(percent / 5), "-".repeat(20 - percent / 5), percent), text.to_string()],
+    }
 }
 
 fn side(i: usize) -> Rect {
@@ -295,7 +320,19 @@ impl Settings {
                 }
                 output("/bin/ip", &["-br", "addr"]).lines().map(String::from).collect()
             }
-            "Update" => output("/bin/moorust", &["status"]).lines().map(String::from).collect(),
+            "Update" => {
+                if self.fields[UPD_SOURCE].is_empty() {
+                    let conf = fs::read_to_string("/etc/update.conf").unwrap_or_default();
+                    self.fields[UPD_SOURCE] = conf.lines().find_map(|l| l.strip_prefix("source=")).unwrap_or("off").trim().to_string();
+                }
+                self.progress = fs::read_to_string(UPDATE_PROGRESS).unwrap_or_default();
+                let read = |p: &str| fs::read_to_string(p).unwrap_or_default().trim().to_string();
+                let release = read("/usr/lib/moorust/release");
+                let value = |key: &str| release.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix('=')).unwrap_or("?").to_string();
+                let slot = read("/proc/cmdline").split_whitespace().find_map(|w| w.strip_prefix("moorust.slot=")).unwrap_or("?").to_string();
+                let last = read("/var/log/update.log").lines().last().unwrap_or("none yet").to_string();
+                vec![format!("Running {} (build {}), slot {}", value("version"), value("serial"), slot), format!("Last: {}", last)]
+            }
             "Backup" => {
                 if self.fields[AB_TARGET].is_empty() {
                     let conf = fs::read_to_string("/etc/backup.conf").unwrap_or_default();
@@ -530,14 +567,28 @@ impl Settings {
                 text(&mut out, 240, "WAV files: sound play FILE".into());
             }
             "Update" => {
-                for (i, l) in self.lines.iter().take(6).enumerate() {
-                    text(&mut out, 16 + i as i32 * 18, l.clone());
+                for (i, l) in self.lines.iter().take(2).enumerate() {
+                    text(&mut out, 8 + i as i32 * 18, l.clone());
                 }
-                text(&mut out, 140, "A signed bundle: a file path or a web address".into());
-                out.push((Rect { x: LEFT, y: 162, w: W - LEFT - 16, h: 24 }, Widget::Field(SOURCE, false)));
-                button(&mut out, LEFT, 194, 200, "Install and restart", Do::Update, ui::ACCENT);
-                text(&mut out, 228, "If the new version does not start,".into());
-                text(&mut out, 246, "the old one comes back by itself.".into());
+                text(&mut out, 52, "Update source: a web address, or usb".into());
+                out.push((Rect { x: LEFT, y: 70, w: W - LEFT - 16, h: 24 }, Widget::Field(UPD_SOURCE, false)));
+                button(&mut out, LEFT, 102, 70, "Save", Do::UpdateSave, ui::BUTTON);
+                button(&mut out, LEFT + 76, 102, 170, "Check for update", Do::UpdateCheck, ui::BUTTON);
+                button(&mut out, LEFT + 252, 102, 150, "Install update", Do::UpdateInstall, ui::ACCENT);
+                let shown = progress_lines(&self.progress);
+                text(&mut out, 138, self.update_note.clone());
+                for (i, l) in shown.iter().enumerate() {
+                    text(&mut out, 160 + i as i32 * 18, l.clone());
+                }
+                if self.progress.starts_with("done ") {
+                    button(&mut out, LEFT, 202, 200, "Restart now", Do::UpdateRestart, colour(self.armed.as_deref() == Some("update-restart")));
+                }
+                text(&mut out, 248, "Or install a signed file or web address:".into());
+                out.push((Rect { x: LEFT, y: 268, w: W - LEFT - 16, h: 24 }, Widget::Field(SOURCE, false)));
+                button(&mut out, LEFT, 300, 200, "Install and restart", Do::Update, ui::BUTTON);
+                text(&mut out, 336, "Only images signed with this system's key, and".into());
+                text(&mut out, 354, "never older ones. If the new version does not".into());
+                text(&mut out, 372, "start, the old one comes back by itself.".into());
             }
             "Backup" => {
                 text(&mut out, 8, "Automatic backup: accounts, settings, homes, browser profiles.".into());
@@ -571,7 +622,7 @@ impl Settings {
             }
         }
         // Changing the system takes an administrator's own password.
-        if !admin::am_root() && matches!(PAGES[self.page], "Time" | "Network" | "Bluetooth" | "Users" | "Timers" | "Printers" | "Backup") {
+        if !admin::am_root() && matches!(PAGES[self.page], "Time" | "Network" | "Bluetooth" | "Users" | "Timers" | "Printers" | "Backup" | "Update") {
             field(&mut out, H - 72, "Your password", MINE, true);
         }
         out
@@ -617,7 +668,7 @@ impl Settings {
 
     fn act(&mut self, what: Do) {
         let mine = self.fields[MINE].clone();
-        if !matches!(what, Do::DeleteUser | Do::Power(_) | Do::Restore | Do::AutoRestore | Do::TimerRemove | Do::RemovePrinter) {
+        if !matches!(what, Do::DeleteUser | Do::Power(_) | Do::Restore | Do::AutoRestore | Do::UpdateRestart | Do::TimerRemove | Do::RemovePrinter) {
             self.armed = None;
         }
         match what {
@@ -795,6 +846,40 @@ impl Settings {
                         Err(e) => e.lines().last().unwrap_or("restore failed").to_string(),
                     })
                 });
+            }
+            Do::UpdateSave => {
+                let value = self.fields[UPD_SOURCE].trim().to_string();
+                let r = as_root(&mine, &["/bin/moorust", "update", "source", &value], "");
+                self.report(r.map(|_| String::new()), "update source saved");
+            }
+            Do::UpdateCheck | Do::UpdateInstall => {
+                if mine.is_empty() && !admin::am_root() {
+                    self.message = "type your password below first".into();
+                    return;
+                }
+                let install = what == Do::UpdateInstall;
+                self.message = if install { "installing...".into() } else { "checking...".into() };
+                self.update_note.clear();
+                if install {
+                    let _ = fs::remove_file(UPDATE_PROGRESS);
+                    self.progress.clear();
+                }
+                self.in_background(move || {
+                    let r = as_root(&mine, &["/bin/moorust", "update", if install { "apply" } else { "check" }], "");
+                    let said = match r {
+                        Ok(o) => o.lines().last().unwrap_or("done").to_string(),
+                        Err(e) => e.lines().last().unwrap_or("failed").to_string(),
+                    };
+                    PrinterNews::Updated(said)
+                });
+            }
+            Do::UpdateRestart => {
+                if self.armed.as_deref() != Some("update-restart") {
+                    self.armed = Some("update-restart".into());
+                    self.message = "press again to restart into the new version".into();
+                } else if let Err(e) = ipc::power("restart") {
+                    self.message = e;
+                }
             }
             Do::Update => self.in_terminal("update", SOURCE),
             Do::PickTimer(name) => self.timer = name,
@@ -1047,6 +1132,13 @@ impl App for Settings {
                 self.bt.refresh(&self.fields[MINE]);
             }
         }
+        // While an install runs, its progress file is what the page shows.
+        if self.waiting > 0 && PAGES[self.page] == "Update" {
+            let now = fs::read_to_string(UPDATE_PROGRESS).unwrap_or_default();
+            if now != self.progress {
+                (self.progress, changed) = (now, true);
+            }
+        }
         let Some((_, rx)) = &self.news else { return changed };
         let mut again = None;
         while let Ok(news) = rx.try_recv() {
@@ -1055,6 +1147,11 @@ impl App for Settings {
                 PrinterNews::Found(Ok(found)) => (self.found, self.searching) = (found, false),
                 PrinterNews::Found(Err(e)) => (self.message, self.searching) = (e, false),
                 PrinterNews::Reload(said) => again = Some(said),
+                PrinterNews::Updated(said) => {
+                    self.update_note = said;
+                    self.message.clear();
+                    again = Some(String::new());
+                }
                 PrinterNews::Said(said, lines) => {
                     self.message = said;
                     if !lines.is_empty() {
@@ -1108,5 +1205,20 @@ impl Settings {
         if let Err(e) = ipc::brightness(percent) {
             self.message = e;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::progress_lines;
+
+    #[test]
+    fn progress_is_shown_as_a_bar_and_a_result() {
+        assert!(progress_lines("").is_empty());
+        let l = progress_lines("downloading 50 50 of 100 MiB\n");
+        assert_eq!(l, ["downloading [##########----------] 50%", "50 of 100 MiB"]);
+        assert_eq!(progress_lines("downloading 999 x").len(), 2);
+        assert_eq!(progress_lines("done 100 1.0 is ready"), ["Ready: 1.0 is ready"]);
+        assert_eq!(progress_lines("failed 0 not signed"), ["Failed: not signed"]);
     }
 }

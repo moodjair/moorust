@@ -159,6 +159,12 @@ ln -sf ld-musl-x86_64.so.1 "$ROOTFS_DIR/lib/libc.musl-x86_64.so.1"
 tar -xizf "$ALPINE_DIR/ca.apk" -C "$ROOTFS_DIR" etc/ssl/certs/ca-certificates.crt 2>/dev/null
 ln -sf certs/ca-certificates.crt "$ROOTFS_DIR/etc/ssl/cert.pem"
 
+# Which build this is: updates are compared by `serial` (UTC build time), so that an older
+# image is never installed over a newer one. The same file goes beside the initramfs for
+# scripts/make-bundle.sh, which puts it in the signed bundle (copied after packing).
+mkdir -p "$ROOTFS_DIR/usr/lib/moorust"
+printf 'version=%s\nserial=%s\n' "$(cat "$ROOT_DIR/VERSION")" "$(date -u +%Y%m%d%H%M%S)" > "$ROOTFS_DIR/usr/lib/moorust/release"
+
 # With a signing key on this machine (scripts/make-bundle.sh makes it), the image only
 # accepts updates signed with it.
 UPDATE_KEY="${UPDATE_KEY:-$HOME/.config/moorust/update.key}"
@@ -222,3 +228,4 @@ echo "[build] Packing $OUTPUT..."
 )
 
 echo "[build] Done: $OUTPUT ($(du -h "$OUTPUT" | cut -f1))"
+cp "$ROOTFS_DIR/usr/lib/moorust/release" "$OUTPUT.release"

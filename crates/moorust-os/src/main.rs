@@ -13,6 +13,7 @@ mod curl;
 mod install;
 mod pkg;
 mod slots;
+mod updater;
 mod usb;
 
 const USAGE: &str = "usage:
@@ -20,6 +21,7 @@ const USAGE: &str = "usage:
           [--data DISK2]     keep files and settings on a second disk
           [--keep-data]      reinstall the system, leave files and settings as they are
   moorust update BUNDLE|URL|- [--reboot] install a signed new version in the unused slot
+  moorust update check|apply|source [..]  look for, fetch and install from the configured source
   moorust usb-data [DISK] [--yes]        live USB: use the free space for persistent data
   moorust pkg list|install|remove|info  extra programs (rg, fd, bat, ...)
   moorust dev install|claude|agy|status  Python, git, Node.js, Claude Code, Antigravity CLI
@@ -55,7 +57,12 @@ fn main() {
         Some("backup") => backup::backup(rest),
         Some("restore") => backup::restore(rest),
         Some("autobackup") => autobackup::run(rest),
-        Some("update") => slots::update(rest),
+        Some("update") => match rest.first().map(String::as_str) {
+            Some("check") => updater::check(&rest[1..]),
+            Some("apply") => updater::apply(&rest[1..]),
+            Some("source") => updater::source(&rest[1..]),
+            _ => slots::update(rest),
+        },
         Some("pkg") => pkg::run(rest),
         Some("dev") => dev::run(rest),
         Some("curl") => curl::run(rest),

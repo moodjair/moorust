@@ -15,6 +15,7 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 
 use crate::disk::{self, Mounted};
+use crate::updater::{self, Release};
 
 const LABEL: &[u8; 11] = b"MOOBOOT    ";
 const ENV: &str = "grub/grubenv";
@@ -32,10 +33,11 @@ const MAX_KERNEL: u64 = 64 << 20;
 const MAX_INITRD: u64 = 256 << 20;
 const MAX_SUMS: u64 = 64 << 10;
 const MAX_SIGNATURE: u64 = 4 << 10;
+const MAX_RELEASE: u64 = 4 << 10;
 /// The whole archive after decompression, headers and unknown entries included.
-const MAX_BUNDLE: u64 = MAX_KERNEL + MAX_INITRD + (16 << 20);
+pub const MAX_BUNDLE: u64 = MAX_KERNEL + MAX_INITRD + (16 << 20);
 
-fn signed_by(key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+pub fn signed_by(key: &[u8], message: &[u8], signature: &[u8]) -> bool {
     let (Ok(key), Ok(signature)) = (<[u8; 32]>::try_from(key), Signature::from_slice(signature)) else { return false };
     VerifyingKey::from_bytes(&key).is_ok_and(|k| k.verify_strict(message, &signature).is_ok())
 }
@@ -44,6 +46,13 @@ fn signed_by(key: &[u8], message: &[u8], signature: &[u8]) -> bool {
 pub struct Payload {
     kernel: Vec<u8>,
     initrd: Vec<u8>,
+    /// Which build this is, from the signed `release` entry of a bundle.
+    pub release: Option<Release>,
+}
+
+/// The key this system was built with, if it only accepts signed updates.
+pub fn pinned_key() -> Option<Vec<u8>> {
+    fs::read(UPDATE_KEY).ok()
 }
 
 fn sha256(data: &[u8]) -> String {
@@ -52,7 +61,7 @@ fn sha256(data: &[u8]) -> String {
 
 impl Payload {
     /// A bundle is a tar of `vmlinuz`, `initrd` and `SHA256SUMS`, optionally gzipped.
-    fn from_bundle(source: impl Read, key: Option<&[u8]>) -> Result<Payload, String> {
+    pub(crate) fn from_bundle(source: impl Read, key: Option<&[u8]>) -> Result<Payload, String> {
         let fail = |e: io::Error| format!("bundle: {}", e);
         let mut source = source;
         let mut head = Vec::new();
@@ -61,7 +70,7 @@ impl Payload {
         let raw = io::Cursor::new(head).chain(source);
         let plain: Box<dyn Read + '_> = if gzipped { Box::new(GzDecoder::new(raw)) } else { Box::new(raw) };
         let mut archive = tar::Archive::new(plain.take(MAX_BUNDLE));
-        let (mut kernel, mut initrd, mut sums, mut signature) = (None, None, None, None);
+        let (mut kernel, mut initrd, mut sums, mut signature, mut release) = (None, None, None, None, None);
         // Raw: long-name and pax records, whose sizes the sender chooses, are not gathered.
         for entry in archive.entries().map_err(fail)?.raw(true) {
             let mut entry = entry.map_err(fail)?;
@@ -70,6 +79,7 @@ impl Payload {
                 b"initrd" => (&mut initrd, MAX_INITRD),
                 b"SHA256SUMS" => (&mut sums, MAX_SUMS),
                 b"SHA256SUMS.sig" => (&mut signature, MAX_SIGNATURE),
+                b"release" => (&mut release, MAX_RELEASE),
                 _ => continue,
             };
             let name = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
@@ -104,7 +114,20 @@ impl Payload {
                 return Err(format!("the bundle is damaged: checksum of {} does not match", name));
             }
         }
-        Ok(Payload { kernel, initrd })
+        // The release is covered by the same signature; a system that demands signatures
+        // also demands to know what it is installing (no unsigned note about the version).
+        let release = match release {
+            Some(body) => {
+                let expected = format!("{}  release", sha256(&body));
+                if !sums.lines().any(|l| l == expected) {
+                    return Err("the bundle is damaged: checksum of release does not match".into());
+                }
+                Some(Release::parse(&String::from_utf8_lossy(&body)).ok_or("the bundle's release information is not valid")?)
+            }
+            None if key.is_some() => return Err("this bundle has no release information (version and build number), so it cannot be checked against downgrades; make it again with scripts/make-bundle.sh".into()),
+            None => None,
+        };
+        Ok(Payload { kernel, initrd, release })
     }
 
     fn from_directory(dir: &Path) -> Option<Payload> {
@@ -112,6 +135,7 @@ impl Payload {
         Some(Payload {
             kernel: read(&["bzImage", "vmlinuz"])?,
             initrd: read(&["initramfs.cpio.gz", "initrd"])?,
+            release: None,
         })
     }
 
@@ -308,23 +332,58 @@ pub fn status() -> Result<(), String> {
     Ok(())
 }
 
-pub fn update(args: &[String]) -> Result<(), String> {
-    let mut source = None;
-    let (mut reboot, mut unsigned) = (false, false);
-    for a in args {
-        match a.as_str() {
-            "--reboot" => reboot = true,
-            "--unsigned" => unsigned = true,
-            path => source = Some(path),
-        }
-    }
-    let source = source.ok_or("usage: moorust update BUNDLE|URL|- [--reboot] [--unsigned]")?;
+/// Put a payload in the unused slot and set it for the next boot (once, on trial).
+/// Returns the slot's name. Nothing changes unless every file was written and read back.
+pub fn stage(payload: &Payload) -> Result<&'static str, String> {
     let s = state()?;
     // Never overwrite the only slot known to work.
     if s.booted != s.default {
         return Err("the running version is not confirmed yet; try again in a few minutes".into());
     }
-    let key = if unsigned { None } else { fs::read(UPDATE_KEY).ok() };
+    let target = other(s.booted);
+    let root = Path::new(&s.esp.0);
+    write_env(root, s.booted, None)?;
+    payload.write_slot(root, target)?;
+    write_env(root, s.booted, Some(target))?;
+    Ok(target)
+}
+
+/// Could a staging work right now (installed system, running version confirmed)?
+pub fn can_stage() -> Result<(), String> {
+    let s = state()?;
+    if s.booted != s.default {
+        return Err("the running version is not confirmed yet; try again in a few minutes".into());
+    }
+    Ok(())
+}
+
+pub fn reboot_soon() -> Result<(), String> {
+    // Fully detached, so that an SSH session can report success and close first.
+    Command::new("/bin/sh")
+        .args(["-c", "sleep 3; reboot"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map(drop)
+        .map_err(|e| format!("cannot schedule the reboot: {}", e))
+}
+
+pub fn update(args: &[String]) -> Result<(), String> {
+    let mut source = None;
+    let (mut reboot, mut unsigned, mut reinstall) = (false, false, false);
+    for a in args {
+        match a.as_str() {
+            "--reboot" => reboot = true,
+            "--unsigned" => unsigned = true,
+            "--reinstall" => reinstall = true,
+            path => source = Some(path),
+        }
+    }
+    let source = source.ok_or("usage: moorust update BUNDLE|URL|- [--reboot] [--unsigned] [--reinstall]\n       moorust update check|apply|source ...   (a configured update source, see README)")?;
+    can_stage()?;
+    let key = if unsigned { None } else { pinned_key() };
     let key = key.as_deref();
     let payload = if source == "-" {
         Payload::from_bundle(io::stdin(), key)?
@@ -338,24 +397,16 @@ pub fn update(args: &[String]) -> Result<(), String> {
     } else {
         Payload::from_bundle(fs::File::open(source).map_err(|e| format!("{}: {}", source, e))?, key)?
     };
-    let target = other(s.booted);
-    let root = Path::new(&s.esp.0);
-    write_env(root, s.booted, None)?;
-    payload.write_slot(root, target)?;
-    write_env(root, s.booted, Some(target))?;
+    // Older builds are refused even when correctly signed: that is how an old, known
+    // flawed image would otherwise be put back.
+    if let Some(new) = &payload.release {
+        updater::allowed(Release::running().as_ref(), new, reinstall)?;
+    }
+    let target = stage(&payload)?;
     println!("moorust: new version is in slot {}; it will be tried at the next boot", target);
-    println!("moorust: if it does not come up properly, slot {} returns", s.booted);
-    drop(s);
+    println!("moorust: if it does not come up properly, slot {} returns", other(target));
     if reboot {
-        // Fully detached, so that an SSH session can report success and close first.
-        Command::new("/bin/sh")
-            .args(["-c", "sleep 3; reboot"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .spawn()
-            .map_err(|e| format!("cannot schedule the reboot: {}", e))?;
+        reboot_soon()?;
     }
     Ok(())
 }

@@ -25,7 +25,10 @@ STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 cp "$DIR/bzImage" "$STAGE/vmlinuz"
 cp "$INITRD" "$STAGE/initrd"
-(cd "$STAGE" && sha256sum vmlinuz initrd > SHA256SUMS)
+# Written by build-initramfs.sh next to the initramfs: the build the image says it is.
+[ -f "$INITRD.release" ] || { echo "[bundle] $INITRD.release is missing: build the image again" >&2; exit 1; }
+cp "$INITRD.release" "$STAGE/release"
+(cd "$STAGE" && sha256sum vmlinuz initrd release > SHA256SUMS)
 openssl pkeyutl -sign -rawin -inkey "$KEY" -in "$STAGE/SHA256SUMS" -out "$STAGE/SHA256SUMS.sig"
-tar -C "$STAGE" -cf "$OUT" vmlinuz initrd SHA256SUMS SHA256SUMS.sig
+tar -C "$STAGE" -cf "$OUT" vmlinuz initrd release SHA256SUMS SHA256SUMS.sig
 echo "[bundle] Done: $OUT ($(du -h "$OUT" | cut -f1))"

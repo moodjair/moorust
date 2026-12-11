@@ -1155,6 +1155,56 @@ def sound():
     check('the rest of the file came out of the speakers', 0.5 < rest < 5.5, 'seconds: %.2f' % rest)
 
 
+def microphone():
+    """Recording from the stand-in headset of `bt audio-test` (its microphone hears 1 kHz)
+    switches it to the voice link, which then also carries what is played."""
+    silence = struct.pack('<%dh' % (20 * 48000 * 2), *([3000] * (20 * 48000 * 2)))
+    long = (b'RIFF' + struct.pack('<I', 36 + len(silence)) + b'WAVEfmt ' +
+            struct.pack('<IHHIIHH', 16, 1, 2, 48000, 192000, 4, 16) +
+            b'data' + struct.pack('<I', len(silence)) + silence)
+    initrd = initrd_with(WORK, {'/root/long.wav': long})
+    played = WORK + '/microphone.wav'
+    vm = VM(initrd=initrd, extra=['-audiodev', 'wav,id=a0,path=%s,out.frequency=48000' % played,
+                                  '-device', 'virtio-sound-pci,audiodev=a0'])
+    try:
+        if not check('boots', vm.wait_boot(), vm.log):
+            return
+        vm.run('modprobe virtio_snd; sleep 2')
+        vm.run('bt audio-test /tmp/buds.sbc 40 > /tmp/at.log 2>&1 &')
+        vm.run('sleep 3; sound play /root/long.wav > /dev/null 2>&1 &', 60)
+        out = vm.run('sleep 2; sound record /tmp/mic.wav 3; echo done=$?; wc -c /tmp/mic.wav /tmp/buds.sbc.voice; cat /var/log/bluetooth.log', 90)
+        voice = re.search(r'(\d+)\s+/tmp/buds.sbc.voice', out)
+        check('the headset microphone is recorded', 'done=0' in out and '576044' in out and 'microphone on' in out, out)
+        check('what plays goes over the voice link meanwhile', voice and int(voice.group(1)) > 30000, out)
+        # Their buttons: volume goes straight to the earbuds' level, the others become
+        # keys of an input device.
+        out = vm.run('sound volume 50; echo up > /tmp/buds.sbc.tap; sleep 2; sound volume; echo next > /tmp/buds.sbc.tap; sleep 2; '
+                     'grep Name= /proc/bus/input/devices; grep button /var/log/bluetooth.log', 60)
+        check("a tap on the earbuds changes their volume", '57%' in out, out)
+        check('and next is a key of an input device', 'audio-test buttons' in out and 'button Next' in out, out)
+        vm.run('sound volume 100')
+        out = vm.run('sleep 1; cat /var/log/bluetooth.log; wc -c /tmp/buds.sbc; sleep 2; wc -c /tmp/buds.sbc', 60)
+        sizes = re.findall(r'(\d+)\s+/tmp/buds.sbc', out)
+        check('then back to music', 'microphone off' in out and len(sizes) == 2 and int(sizes[1]) > int(sizes[0]), out)
+        # The earbuds leave; the recording is played on the speakers to be listened to here.
+        out = vm.run('sleep 40; cat /run/bluetooth.route; killall sound; sound volume 100; sound play /tmp/mic.wav; echo played=$?', 120)
+        # (The virtio card may report an error at the end; what it played is checked below.)
+        check('the earbuds are gone', 'audio-test' not in out and 'played=' in out, out)
+        vm.poweroff()
+    finally:
+        vm.kill()
+    with open(played, 'rb') as f:
+        raw = f.read()[44:]
+    left = struct.unpack('<%dh' % (len(raw) // 2), raw[:len(raw) // 2 * 2])[0::2]
+
+    def thousand_hertz(part):
+        crossings = sum((a < 0) != (b < 0) for a, b in zip(part, part[1:]))
+        return max(map(abs, part)) > 4000 and abs(crossings - 400) < 20
+    # Fifths of a second of a 1 kHz tone.
+    heard = sum(thousand_hertz(left[at:at + 9600]) for at in range(0, len(left) - 9600, 9600)) / 5.0
+    check('it holds what the microphone heard (1 kHz)', heard > 1.5, 'seconds: %.1f' % heard)
+
+
 def wireless():
     """WPA2, PMF and Enterprise logins against a real hostapd."""
     if not os.path.exists(ROOT + '/build/lts/initramfs.cpio.gz'):
@@ -1333,7 +1383,7 @@ def datadisk():
     check('files and accounts survive', out.split() == ['disimpan', '1'], out)
 
 
-GROUPS = {'sound': sound, 'datadisk': datadisk, 'eject': usb_eject, 'wifi': wireless, 'usb': usb, 'firewall': firewall, 'install': install, 'box': box, 'server': server, 'basic': basic, 'storage': storage, 'router': router, 'iso': iso}
+GROUPS = {'sound': sound, 'microphone': microphone, 'datadisk': datadisk, 'eject': usb_eject, 'wifi': wireless, 'usb': usb, 'firewall': firewall, 'install': install, 'box': box, 'server': server, 'basic': basic, 'storage': storage, 'router': router, 'iso': iso}
 
 if __name__ == '__main__':
     try:

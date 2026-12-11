@@ -12,14 +12,17 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use crate::a2dp;
+use crate::avrcp;
+use crate::bridge;
 use crate::eir;
+use crate::hfp;
 use crate::hub::Hub;
 use crate::l2cap;
 use crate::log;
@@ -29,6 +32,8 @@ use crate::{hog, sdp};
 
 pub const STATUS: &str = "/run/bluetooth.status";
 pub const SOCKET: &str = "/run/bluetooth.sock";
+/// An answer to a service query is cut to fit this (L2CAP's default MTU).
+const SDP_MTU: usize = 672;
 pub const NOT_USABLE: &str = "not usable: MooRust takes keyboards, mice, gamepads, headphones and speakers";
 
 type Reply = mpsc::Sender<Result<String, String>>;
@@ -54,6 +59,10 @@ struct Shared {
     /// Disconnected on purpose: not connected again until `bt connect`.
     held: HashSet<Addr>,
     audio: Option<Audio>,
+    /// A hands-free channel a headset opened to us, until its session takes it.
+    handsfree: Option<(Addr, OwnedFd)>,
+    /// A remote control channel they opened, until its session takes it.
+    controls: Option<(Addr, OwnedFd)>,
     hub: Option<Arc<Hub>>,
     /// The earbuds' volume was taken from the speakers' once.
     volume_set: bool,
@@ -327,7 +336,7 @@ fn start_audio(state: &State, addr: Addr, channel: Option<OwnedFd>, reply: Optio
     });
 }
 
-fn audio_session(state: &State, addr: Addr, name: &str, channel: Option<OwnedFd>, channels: mpsc::Receiver<OwnedFd>, hub: &Hub, stop: &Arc<AtomicBool>) -> Result<(), a2dp::Failure> {
+fn audio_session(state: &State, addr: Addr, name: &str, channel: Option<OwnedFd>, channels: mpsc::Receiver<OwnedFd>, hub: &Arc<Hub>, stop: &Arc<AtomicBool>) -> Result<(), a2dp::Failure> {
     let open = |timeout| l2cap::connect(addr, AddrType::BrEdr, l2cap::PSM_AVDTP, 0, l2cap::SECURITY_MEDIUM, Duration::from_secs(timeout));
     // After a call from the device, give it a moment to set the stream up itself.
     let mut patience = Duration::from_millis(1500);
@@ -343,7 +352,11 @@ fn audio_session(state: &State, addr: Addr, name: &str, channel: Option<OwnedFd>
         },
     };
     let links = a2dp::Links { signalling, open_media: Box::new(move || open(10)), incoming: channels, patience, stop };
-    a2dp::run(links, name, hub, || {
+    let mut headset = None;
+    let mut controls = None;
+    let result = a2dp::run(links, name, hub, || {
+        headset = Some(headset_session(state, addr, name, hub.clone(), stop.clone()));
+        controls = Some(controls_session(state, addr, name, hub.clone(), stop.clone()));
         let mut sh = lock(state);
         if !sh.volume_set {
             // Not louder than the speakers were left.
@@ -358,7 +371,167 @@ fn audio_session(state: &State, addr: Addr, name: &str, channel: Option<OwnedFd>
         for r in waiting {
             let _ = r.send(Ok(format!("sound goes to {}", name)));
         }
+    });
+    // The microphone and the buttons go with the sound.
+    for h in [headset, controls].into_iter().flatten() {
+        stop.store(true, Ordering::Relaxed);
+        let _ = h.join();
+    }
+    result
+}
+
+/// The hands-free channel to a device whose sound is connected: the one it opened, else
+/// ours to it. A device without it is only waited for.
+fn headset_session(state: &State, addr: Addr, name: &str, hub: Arc<Hub>, stop: Arc<AtomicBool>) -> thread::JoinHandle<()> {
+    let (state, name) = (state.clone(), name.to_string());
+    thread::spawn(move || {
+        let incoming = || {
+            let mut sh = lock(&state);
+            sh.handsfree.take().filter(|(a, _)| *a == addr).map(|(_, fd)| fd)
+        };
+        let (mut tries, mut next) = (0, std::time::Instant::now() + Duration::from_secs(2));
+        while !stop.load(Ordering::Relaxed) {
+            let mut channel = incoming();
+            if channel.is_none() && tries < 3 && std::time::Instant::now() >= next {
+                tries += 1;
+                match sdp::query_handsfree(addr).and_then(|c| l2cap::rfcomm_connect(addr, c, Duration::from_secs(10))) {
+                    Ok(c) => channel = Some(c),
+                    Err(e) => log(&format!("{}: no microphone: {}", addr, e)),
+                }
+                next = std::time::Instant::now() + Duration::from_secs(10);
+            }
+            let Some(rfcomm) = channel else {
+                thread::sleep(Duration::from_millis(200));
+                continue;
+            };
+            let links = hfp::Links { rfcomm, open_sco: Box::new(move || l2cap::sco_connect(addr, Duration::from_secs(5))), stop: &stop };
+            if let Err(e) = hfp::run(links, &name, &hub) {
+                log(&format!("{}: hands-free channel ended: {}", addr, e));
+                next = std::time::Instant::now() + Duration::from_secs(10);
+            }
+        }
     })
+}
+
+/// The remote control channel: the one the earbuds opened, else ours to them.
+fn controls_session(state: &State, addr: Addr, name: &str, hub: Arc<Hub>, stop: Arc<AtomicBool>) -> thread::JoinHandle<()> {
+    let (state, name) = (state.clone(), name.to_string());
+    thread::spawn(move || {
+        // Most open it themselves right after the sound is connected.
+        let (mut tries, mut next) = (0, std::time::Instant::now() + Duration::from_secs(3));
+        while !stop.load(Ordering::Relaxed) {
+            let mut channel = lock(&state).controls.take().filter(|(a, _)| *a == addr).map(|(_, fd)| fd);
+            if channel.is_none() && tries < 2 && std::time::Instant::now() >= next {
+                tries += 1;
+                match l2cap::connect(addr, AddrType::BrEdr, l2cap::PSM_AVCTP, 0, l2cap::SECURITY_MEDIUM, Duration::from_secs(5)) {
+                    Ok(c) => channel = Some(c),
+                    Err(e) => log(&format!("{}: no remote control: {}", addr, e)),
+                }
+                next = std::time::Instant::now() + Duration::from_secs(10);
+            }
+            let Some(channel) = channel else {
+                thread::sleep(Duration::from_millis(200));
+                continue;
+            };
+            if let Err(e) = avrcp::run(channel, &name, &hub, &stop) {
+                log(&format!("{}: remote control ended: {}", addr, e));
+            }
+            next = std::time::Instant::now() + Duration::from_secs(10);
+        }
+    })
+}
+
+/// Earbuds open the remote control channel themselves.
+fn listen_controls(state: State) {
+    loop {
+        match l2cap::listen(l2cap::PSM_AVCTP, l2cap::SECURITY_MEDIUM) {
+            Ok(listener) => loop {
+                match l2cap::accept(listener.as_raw_fd()) {
+                    Ok((sock, addr)) => {
+                        let refused = accept_audio(&Store::load(), &lock(&state).held, addr).err();
+                        match refused {
+                            None => lock(&state).controls = Some((addr, sock)),
+                            Some(why) => log(&format!("{}: remote control channel, {}, refused", addr, why)),
+                        }
+                    }
+                    Err(e) => {
+                        log(&e);
+                        break;
+                    }
+                }
+            },
+            Err(e) => log(&format!("cannot wait for remote controls: {}", e)),
+        }
+        thread::sleep(Duration::from_secs(30));
+    }
+}
+
+/// Answer one device's service queries. Only paired devices get this far.
+fn serve_records(sock: OwnedFd) {
+    let fd = sock.as_raw_fd();
+    for _ in 0..64 {
+        let Ok(request) = l2cap::receive(fd, Some(Duration::from_secs(10))) else { return };
+        let Some(answer) = (!request.is_empty()).then(|| sdp::answer(&request, hfp::CHANNEL, SDP_MTU)).flatten() else { return };
+        if l2cap::send(fd, &answer).is_err() {
+            return;
+        }
+    }
+}
+
+/// What we offer, for headsets that look before they call.
+fn listen_records() {
+    let serving = Arc::new(AtomicUsize::new(0));
+    loop {
+        match l2cap::listen(l2cap::PSM_SDP, l2cap::SECURITY_LOW) {
+            Ok(listener) => loop {
+                match l2cap::accept(listener.as_raw_fd()) {
+                    Ok((sock, addr)) => {
+                        if Store::load().device(addr).is_none() || serving.load(Ordering::Relaxed) >= 4 {
+                            continue;
+                        }
+                        serving.fetch_add(1, Ordering::Relaxed);
+                        let serving = serving.clone();
+                        thread::spawn(move || {
+                            serve_records(sock);
+                            serving.fetch_sub(1, Ordering::Relaxed);
+                        });
+                    }
+                    Err(e) => {
+                        log(&e);
+                        break;
+                    }
+                }
+            },
+            Err(e) => log(&format!("cannot answer service queries: {}", e)),
+        }
+        thread::sleep(Duration::from_secs(30));
+    }
+}
+
+/// Headsets open the hands-free channel themselves when they come back.
+fn listen_handsfree(state: State) {
+    let _ = Command::new("/bin/modprobe").args(["-q", "rfcomm"]).status();
+    loop {
+        match l2cap::rfcomm_listen(hfp::CHANNEL) {
+            Ok(listener) => loop {
+                match l2cap::rfcomm_accept(listener.as_raw_fd()) {
+                    Ok((sock, addr)) => {
+                        let refused = accept_audio(&Store::load(), &lock(&state).held, addr).err();
+                        match refused {
+                            None => lock(&state).handsfree = Some((addr, sock)),
+                            Some(why) => log(&format!("{}: hands-free channel, {}, refused", addr, why)),
+                        }
+                    }
+                    Err(e) => {
+                        log(&e);
+                        break;
+                    }
+                }
+            },
+            Err(e) => log(&format!("cannot wait for headsets: {}", e)),
+        }
+        thread::sleep(Duration::from_secs(30));
+    }
 }
 
 /// `bt connect` for headphones and speakers.
@@ -561,6 +734,18 @@ fn listen(state: State) {
         }
         thread::sleep(Duration::from_secs(5));
     }
+}
+
+/// Browsers are served once a headset is paired; machines without one are left alone.
+fn serve_browsers() {
+    thread::spawn(|| {
+        while !Store::load().devices.iter().any(is_audio) {
+            thread::sleep(Duration::from_secs(5));
+        }
+        if let Err(e) = bridge::start() {
+            log(&format!("sound for browsers: {}", e));
+        }
+    });
 }
 
 /// One request from `bt`: "connect ADDR", "disconnect ADDR", "forget ADDR", "reload".
@@ -809,12 +994,16 @@ fn on_event(m: &mut Mgmt, state: &State, index: u16, event: Event) {
 
 pub fn run() -> Result<(), String> {
     log("bluetooth daemon starting");
+    let _ = fs::remove_file(bridge::READY);
     // uhid has no device node until loaded; hidp would load on demand, but say it now.
     let _ = Command::new("/bin/modprobe").args(["-q", "uhid", "hidp"]).status();
     let state: State = Arc::default();
     let hub = Hub::new(50, Some(moorust_sound::bluetooth::ROUTE));
     match hub.listen(moorust_sound::bluetooth::SOCKET) {
-        Ok(()) => lock(&state).hub = Some(hub),
+        Ok(()) => {
+            lock(&state).hub = Some(hub);
+            serve_browsers();
+        }
         Err(e) => log(&format!("sound: {}", e)),
     }
     write_status(&state);
@@ -825,6 +1014,11 @@ pub fn run() -> Result<(), String> {
         thread::spawn(move || listen(s));
         let s = state.clone();
         thread::spawn(move || listen_audio(s));
+        let s = state.clone();
+        thread::spawn(move || listen_handsfree(s));
+        thread::spawn(listen_records);
+        let s = state.clone();
+        thread::spawn(move || listen_controls(s));
         let s = state.clone();
         thread::spawn(move || keep_unbondable(s));
     }

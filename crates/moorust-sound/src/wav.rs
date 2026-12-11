@@ -17,6 +17,21 @@ pub fn load(path: &str) -> Result<Vec<i16>, String> {
     parse(&data)
 }
 
+/// Write 48 kHz, 16 bit, stereo samples.
+pub fn save(path: &str, samples: &[i16]) -> Result<(), String> {
+    let size = (samples.len() * 2) as u32;
+    let mut data = b"RIFF".to_vec();
+    data.extend((36 + size).to_le_bytes());
+    data.extend(b"WAVEfmt ");
+    for field in [16, 1 | 2 << 16, RATE, RATE * 4, 4 | 16 << 16] {
+        data.extend(u32::to_le_bytes(field));
+    }
+    data.extend(b"data");
+    data.extend(size.to_le_bytes());
+    data.extend(samples.iter().flat_map(|s| s.to_le_bytes()));
+    std::fs::write(path, data).map_err(|e| format!("{}: {}", path, e))
+}
+
 fn parse(data: &[u8]) -> Result<Vec<i16>, String> {
     if data.len() < 12 || &data[..4] != b"RIFF" || &data[8..12] != b"WAVE" {
         return Err("not a WAV file".into());
@@ -61,7 +76,17 @@ fn parse(data: &[u8]) -> Result<Vec<i16>, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse;
+    use super::{load, parse, save};
+
+    #[test]
+    fn what_is_saved_loads_again() {
+        let path = std::env::temp_dir().join(format!("wav-{}", std::process::id()));
+        let path = path.to_str().unwrap();
+        let samples = [1i16, -2, 300, -400];
+        save(path, &samples).unwrap();
+        assert_eq!(load(path).unwrap(), samples);
+        let _ = std::fs::remove_file(path);
+    }
 
     #[test]
     fn mono_8_khz_becomes_stereo_48_khz() {

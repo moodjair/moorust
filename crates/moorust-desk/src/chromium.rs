@@ -65,6 +65,32 @@ fn first_settings() {
     }
 }
 
+/// Written by `bt daemon` while it carries browser sound on to Bluetooth earbuds.
+const BRIDGE: &str = "/run/bluetooth.bridge";
+
+/// ALSA settings that point the browser's sound and microphone at the loopback card, whose
+/// other end the daemon serves.
+const TO_BRIDGE: &str = r#"pcm.moorust_play {
+    type dmix
+    ipc_key 1297626704
+    ipc_key_add_uid true
+    slave { pcm "hw:Loopback,0,0" rate 48000 channels 2 format S16_LE period_size 1024 buffer_size 8192 }
+}
+pcm.moorust_record {
+    type dsnoop
+    ipc_key 1297626705
+    ipc_key_add_uid true
+    slave { pcm "hw:Loopback,0,0" rate 48000 channels 2 format S16_LE period_size 1024 buffer_size 8192 }
+}
+pcm.moorust_play_any { type plug slave.pcm "moorust_play" }
+pcm.moorust_record_any { type plug slave.pcm "moorust_record" }
+pcm.!default {
+    type asym
+    playback.pcm "moorust_play_any"
+    capture.pcm "moorust_record_any"
+}
+"#;
+
 /// Run `f` with the user's rights on files, so that nothing they put in their own folders
 /// makes root create or change something elsewhere.
 fn as_user<T>(uid: u32, gid: u32, f: impl FnOnce() -> T) -> T {
@@ -166,6 +192,26 @@ pub fn run(browser: Browser, url: Option<&str>) -> Result<(), String> {
         }
     }
     let _ = moorust_sound::enable_mic();
+    if Path::new(BRIDGE).exists() {
+        // The loopback card may have come after the login that handed the devices out.
+        if session_uid != 0 {
+            if let Some(card) = moorust_sound::loopback() {
+                let ours = [format!("controlC{}", card), format!("pcmC{}D", card)];
+                for device in std::fs::read_dir("/dev/snd").into_iter().flatten().flatten() {
+                    if ours.iter().any(|o| device.file_name().to_string_lossy().starts_with(o.as_str())) {
+                        std::os::unix::fs::chown(device.path(), Some(uid), Some(gid)).map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+        }
+        std::fs::write(at("/run/asound.conf"), TO_BRIDGE).map_err(|e| e.to_string())?;
+        // The bundle has no such file; an empty one changes nothing.
+        let target = at("/etc/asound.conf");
+        if !Path::new(&target).exists() {
+            std::fs::File::create(&target).map_err(|e| format!("{}: {}", target, e))?;
+        }
+        mount(&at("/run/asound.conf"), &target, "none", libc::MS_BIND)?;
+    }
 
     // The sound library wants a group called "audio" for what programs playing at the same
     // time share: the group the sound devices belong to.

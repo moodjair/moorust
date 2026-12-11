@@ -310,6 +310,24 @@ impl State {
         self.started.elapsed().as_millis() as u32
     }
 
+    /// Give a media key to the media player's window, unless a browser has the keyboard.
+    /// False when it is to take the ordinary way.
+    fn media_key(&mut self, code: u32) -> bool {
+        let focused = self.windows.iter().find(|w| self.focus.as_ref() == Some(&w.surface));
+        if focused.is_some_and(|w| w.title.ends_with("Chromium") || w.title.ends_with("Google Chrome")) {
+            return false;
+        }
+        let Some(player) = self.windows.iter().find(|w| w.title.ends_with("Media player")).map(|w| w.surface.clone()) else {
+            return false;
+        };
+        let (serial, time) = (self.serial(), self.time());
+        for k in self.keyboards.iter().filter(|k| k.id().same_client_as(&player.id())) {
+            k.key(serial, time, code, wl_keyboard::KeyState::Pressed);
+            k.key(serial, time, code, wl_keyboard::KeyState::Released);
+        }
+        true
+    }
+
     fn serial(&mut self) -> u32 {
         self.serial = self.serial.wrapping_add(1);
         self.serial
@@ -1349,6 +1367,11 @@ impl State {
                     self.children.push(child);
                     self.flash(args.join(" "));
                 }
+                return;
+            }
+            // Play, pause, next and so on (a keyboard's or earbuds') go to the media player
+            // even when another window has the keyboard, but not away from a browser.
+            if matches!(code, 163..=166 | 200 | 201) && self.media_key(code) {
                 return;
             }
             // Super+L locks, PrintScreen saves the screen, with Shift a part of it.

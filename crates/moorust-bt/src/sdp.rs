@@ -1,6 +1,8 @@
-//! The service discovery protocol, client side, only as far as classic HID needs it:
-//! ask the device for its HID record, whose report descriptor tells the kernel what its
-//! reports mean, and for its PnP record (vendor and product, which drivers match on).
+//! The service discovery protocol, only as far as needed. Asking: a classic HID device
+//! for its HID record, whose report descriptor tells the kernel what its reports mean,
+//! and for its PnP record (vendor and product, which drivers match on); a headset for
+//! the channel of its hands-free service. Answering (paired devices only): what we offer
+//! a headset, an audio source, a hands-free audio gateway and remote control.
 
 use std::os::fd::AsRawFd;
 use std::time::Duration;
@@ -14,6 +16,13 @@ const SERVICE_SEARCH_ATTRIBUTE_RESPONSE: u8 = 0x07;
 const ERROR_RESPONSE: u8 = 0x01;
 pub const UUID_HID: u16 = 0x1124;
 pub const UUID_PNP: u16 = 0x1200;
+pub const UUID_HANDSFREE: u16 = 0x111E;
+const UUID_AUDIO_GATEWAY: u16 = 0x111F;
+const SERVICE_SEARCH_REQUEST: u8 = 0x02;
+const SERVICE_ATTRIBUTE_REQUEST: u8 = 0x04;
+const BAD_HANDLE: u16 = 0x0002;
+const BAD_SYNTAX: u16 = 0x0003;
+const BAD_CONTINUATION: u16 = 0x0005;
 
 /// What `query_hid` says of a device that is no input device.
 pub const NO_HID: &str = "the device has no HID service";
@@ -190,6 +199,246 @@ pub fn query_hid(addr: Addr) -> Result<Hid, String> {
     hid_from_records(addr, &hid, &pnp).ok_or_else(|| NO_HID.into())
 }
 
+/// The RFCOMM channel in a service record: its ProtocolDescriptorList (attribute 4) is a
+/// list of (protocol, parameters).
+fn channel(records: &[Element]) -> Option<u8> {
+    let rfcomm = Element::Uuid(vec![0, 3]);
+    records.iter().filter_map(|r| attribute(r, 0x0004)).flat_map(Element::seq).find_map(|p| match p.seq() {
+        [protocol, number, ..] if *protocol == rfcomm => number.uint().and_then(|n| u8::try_from(n).ok()).filter(|n| (1..=30).contains(n)),
+        _ => None,
+    })
+}
+
+/// Ask a headset where its hands-free service listens.
+pub fn query_handsfree(addr: Addr) -> Result<u8, String> {
+    let sock = l2cap::connect(addr, AddrType::BrEdr, l2cap::PSM_SDP, 0, l2cap::SECURITY_LOW, Duration::from_secs(5))
+        .map_err(|e| format!("service query: {}", e))?;
+    channel(&search(sock.as_raw_fd(), UUID_HANDSFREE)?).ok_or_else(|| "the device has no hands-free service".into())
+}
+
+/// A data element with a one or two byte length: text (type 4) or sequence (type 6).
+fn sized(kind: u8, body: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(body.len() + 3);
+    if body.len() < 256 {
+        v.extend([kind << 3 | 5, body.len() as u8]);
+    } else {
+        v.push(kind << 3 | 6);
+        v.extend((body.len() as u16).to_be_bytes());
+    }
+    v.extend(body);
+    v
+}
+
+fn seq(items: &[Vec<u8>]) -> Vec<u8> {
+    sized(6, &items.concat())
+}
+
+fn uuid(u: u16) -> Vec<u8> {
+    let [a, b] = u.to_be_bytes();
+    vec![0x19, a, b]
+}
+
+fn uint16(n: u16) -> Vec<u8> {
+    let [a, b] = n.to_be_bytes();
+    vec![0x09, a, b]
+}
+
+/// One of our records: its handle, the UUIDs in it, and its attributes in order.
+struct Record {
+    handle: u32,
+    uuids: Vec<u16>,
+    attributes: Vec<(u16, Vec<u8>)>,
+}
+
+fn records(rfcomm_channel: u8) -> [Record; 4] {
+    let record = |handle: u32, uuids: Vec<u16>, rest: Vec<(u16, Vec<u8>)>| {
+        let mut h = vec![0x0a];
+        h.extend(handle.to_be_bytes());
+        let mut attributes = vec![(0x0000, h)];
+        attributes.extend(rest);
+        // The public browse group.
+        attributes.push((0x0005, seq(&[uuid(0x1002)])));
+        attributes.sort_by_key(|a| a.0);
+        Record { handle, uuids, attributes }
+    };
+    [
+        // Hands-free audio gateway, version 1.7, with none of the optional features.
+        record(0x10000, vec![UUID_AUDIO_GATEWAY, 0x1203, 0x0100, 0x0003, 0x1002, UUID_HANDSFREE], vec![
+            (0x0001, seq(&[uuid(UUID_AUDIO_GATEWAY), uuid(0x1203)])),
+            (0x0004, seq(&[seq(&[uuid(0x0100)]), seq(&[uuid(0x0003), vec![0x08, rfcomm_channel]])])),
+            (0x0009, seq(&[seq(&[uuid(UUID_HANDSFREE), uint16(0x0107)])])),
+            (0x0100, sized(4, b"Hands-Free AG")),
+            (0x0301, vec![0x08, 0]),
+            (0x0311, uint16(0)),
+        ]),
+        // Audio source (A2DP 1.3 over AVDTP 1.3 on PSM 25).
+        record(0x10001, vec![0x110A, 0x0100, 0x0019, 0x1002, 0x110D], vec![
+            (0x0001, seq(&[uuid(0x110A)])),
+            (0x0004, seq(&[seq(&[uuid(0x0100), uint16(0x0019)]), seq(&[uuid(0x0019), uint16(0x0103)])])),
+            (0x0009, seq(&[seq(&[uuid(0x110D), uint16(0x0103)])])),
+            (0x0311, uint16(1)),
+        ]),
+        // Remote control target (AVRCP 1.4, AVCTP on PSM 23): play, pause and so on.
+        record(0x10002, vec![0x110C, 0x0100, 0x0017, 0x1002, 0x110E], vec![
+            (0x0001, seq(&[uuid(0x110C)])),
+            (0x0004, seq(&[seq(&[uuid(0x0100), uint16(0x0017)]), seq(&[uuid(0x0017), uint16(0x0103)])])),
+            (0x0009, seq(&[seq(&[uuid(0x110E), uint16(0x0104)])])),
+            // Category 1: a player.
+            (0x0311, uint16(1)),
+        ]),
+        // And controller of their volume (category 2: an amplifier).
+        record(0x10003, vec![0x110E, 0x110F, 0x0100, 0x0017, 0x1002], vec![
+            (0x0001, seq(&[uuid(0x110E), uuid(0x110F)])),
+            (0x0004, seq(&[seq(&[uuid(0x0100), uint16(0x0017)]), seq(&[uuid(0x0017), uint16(0x0103)])])),
+            (0x0009, seq(&[seq(&[uuid(0x110E), uint16(0x0104)])])),
+            (0x0311, uint16(2)),
+        ]),
+    ]
+}
+
+/// A UUID of any length as the short number it stands for, if it is one of Bluetooth's own.
+fn short(uuid: &[u8]) -> Option<u32> {
+    const BASE: [u8; 12] = [0, 0, 0x10, 0, 0x80, 0, 0, 0x80, 0x5f, 0x9b, 0x34, 0xfb];
+    match uuid.len() {
+        2 => Some(u16::from_be_bytes([uuid[0], uuid[1]]) as u32),
+        4 => Some(u32::from_be_bytes(uuid.try_into().ok()?)),
+        16 if uuid[4..] == BASE => Some(u32::from_be_bytes(uuid[..4].try_into().ok()?)),
+        _ => None,
+    }
+}
+
+/// A search pattern (at most 12 UUIDs): the records holding all of them.
+fn matching<'a>(all: &'a [Record], pattern: &Element) -> Option<Vec<&'a Record>> {
+    let wanted = pattern.seq();
+    if wanted.is_empty() || wanted.len() > 12 || wanted.iter().any(|e| !matches!(e, Element::Uuid(_))) {
+        return None;
+    }
+    Some(all.iter().filter(|r| wanted.iter().all(|e| matches!(e, Element::Uuid(u) if short(u).is_some_and(|s| r.uuids.iter().any(|&x| x as u32 == s))))).collect())
+}
+
+/// The attribute list of a request: numbers, and ranges as 32 bit numbers with the first
+/// in the upper half (only their size tells them apart), and what follows the list.
+fn wanted(b: &[u8]) -> Option<(Vec<(u16, u16)>, &[u8])> {
+    let (list, rest) = element(b)?;
+    if !matches!(list, Element::Seq(_)) {
+        return None;
+    }
+    // The list's own header: one byte, and one, two or four of length.
+    let header = 1 + match b[0] & 7 {
+        5 => 1,
+        6 => 2,
+        7 => 4,
+        _ => return None,
+    };
+    let mut inner = &b[header..b.len() - rest.len()];
+    let mut ranges = Vec::new();
+    while !inner.is_empty() {
+        let (e, next) = element(inner)?;
+        let n = e.uint()?;
+        ranges.push(match inner[0] {
+            0x09 => (n as u16, n as u16),
+            0x0a => ((n >> 16) as u16, n as u16),
+            _ => return None,
+        });
+        if ranges.len() > 64 {
+            return None;
+        }
+        inner = next;
+    }
+    Some((ranges, rest))
+}
+
+/// The record's attributes that the list asks for.
+fn attributes(record: &Record, ids: &[(u16, u16)]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for (id, value) in record.attributes.iter().filter(|a| ids.iter().any(|r| (r.0..=r.1).contains(&a.0))) {
+        body.extend(uint16(*id));
+        body.extend(value);
+    }
+    sized(6, &body)
+}
+
+/// The part of `all` from where the continuation state says, at most `most` bytes, and
+/// the state to answer with.
+fn part<'a>(all: &'a [u8], state: &[u8], most: usize) -> Result<(&'a [u8], Vec<u8>), u16> {
+    let from = match state {
+        [0] => 0,
+        [2, a, b] => u16::from_be_bytes([*a, *b]) as usize,
+        _ => return Err(BAD_CONTINUATION),
+    };
+    if from > 0 && from >= all.len() {
+        return Err(BAD_CONTINUATION);
+    }
+    let to = all.len().min(from + most);
+    let mut next = vec![0];
+    if to < all.len() {
+        next = vec![2];
+        next.extend((to as u16).to_be_bytes());
+    }
+    Ok((&all[from..to], next))
+}
+
+fn reply(request: u8, transaction: [u8; 2], params: &[u8]) -> Vec<u8> {
+    let mut pdu = vec![request];
+    pdu.extend(transaction);
+    pdu.extend((params.len() as u16).to_be_bytes());
+    pdu.extend(params);
+    pdu
+}
+
+fn answer_params(kind: u8, params: &[u8], all: &[Record], room: usize) -> Result<Vec<u8>, u16> {
+    let two = |b: &[u8]| b.get(..2).map(|c| u16::from_be_bytes([c[0], c[1]]) as usize).ok_or(BAD_SYNTAX);
+    match kind {
+        SERVICE_SEARCH_REQUEST => {
+            let (pattern, rest) = element(params).ok_or(BAD_SYNTAX)?;
+            let most = two(rest)?;
+            let found = matching(all, &pattern).ok_or(BAD_SYNTAX)?;
+            // We have four records: their handles always fit in one answer.
+            let handles: Vec<u8> = found.iter().take(most).flat_map(|r| r.handle.to_be_bytes()).collect();
+            let count = (handles.len() / 4) as u16;
+            Ok([&count.to_be_bytes()[..], &count.to_be_bytes(), &handles, &[0]].concat())
+        }
+        SERVICE_ATTRIBUTE_REQUEST | SERVICE_SEARCH_ATTRIBUTE_REQUEST => {
+            let (data, rest) = if kind == SERVICE_ATTRIBUTE_REQUEST {
+                let handle = params.get(..4).ok_or(BAD_SYNTAX)?;
+                let record = all.iter().find(|r| r.handle.to_be_bytes() == handle).ok_or(BAD_HANDLE)?;
+                let most = two(&params[4..])?;
+                let (ids, rest) = wanted(&params[6..]).ok_or(BAD_SYNTAX)?;
+                (attributes(record, &ids), (most, rest))
+            } else {
+                let (pattern, rest) = element(params).ok_or(BAD_SYNTAX)?;
+                let most = two(rest)?;
+                let (ids, rest) = wanted(&rest[2..]).ok_or(BAD_SYNTAX)?;
+                let found = matching(all, &pattern).ok_or(BAD_SYNTAX)?;
+                let lists: Vec<Vec<u8>> = found.iter().map(|r| attributes(r, &ids)).collect();
+                (seq(&lists), (most, rest))
+            };
+            let (most, state) = rest;
+            if most < 7 {
+                return Err(BAD_SYNTAX);
+            }
+            let (bytes, next) = part(&data, state, most.min(room))?;
+            Ok([&(bytes.len() as u16).to_be_bytes()[..], bytes, &next].concat())
+        }
+        _ => Err(BAD_SYNTAX),
+    }
+}
+
+/// The answer to one request from another device; `mtu` is the largest packet it takes.
+pub fn answer(request: &[u8], rfcomm_channel: u8, mtu: usize) -> Option<Vec<u8>> {
+    let [kind, t1, t2, l1, l2, params @ ..] = request else { return None };
+    let transaction = [*t1, *t2];
+    let result = if params.len() == u16::from_be_bytes([*l1, *l2]) as usize {
+        answer_params(*kind, params, &records(rfcomm_channel), mtu.saturating_sub(12).max(7))
+    } else {
+        Err(BAD_SYNTAX)
+    };
+    Some(match result {
+        Ok(p) => reply(kind + 1, transaction, &p),
+        Err(code) => reply(ERROR_RESPONSE, transaction, &code.to_be_bytes()),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,6 +493,67 @@ mod tests {
         let mut lists = vec![0x35, rec.len() as u8];
         lists.extend(rec);
         lists
+    }
+
+    /// What earbuds ask a phone: where its audio gateway is.
+    #[test]
+    fn answering_a_headset() {
+        let ask = |pdu: &[u8], mtu| answer(pdu, 13, mtu).unwrap();
+        // Our own client's request, over a small MTU: the answer comes in pieces.
+        let mut all = Vec::new();
+        let mut state = Vec::new();
+        let mut pieces = 0;
+        loop {
+            let (bytes, next) = response(&ask(&request(1, 0x111F, &state), 48)).unwrap();
+            all.extend(bytes);
+            pieces += 1;
+            if next.is_empty() {
+                break;
+            }
+            state = next;
+        }
+        assert!(pieces > 2);
+        let records = element(&all).unwrap().0.seq().to_vec();
+        assert_eq!((records.len(), channel(&records)), (1, Some(13)));
+        assert_eq!(attribute(&records[0], 0x0000).and_then(Element::uint), Some(0x10000));
+        // A 128-bit UUID in the pattern, and the L2CAP UUID that both records hold.
+        let long = [0x35, 17, 0x1c, 0, 0, 0x11, 0x1f, 0, 0, 0x10, 0, 0x80, 0, 0, 0x80, 0x5f, 0x9b, 0x34, 0xfb, 0, 10];
+        let mut search_pdu = vec![2, 0, 7, 0, long.len() as u8 + 1];
+        search_pdu.extend(long);
+        search_pdu.push(0);
+        assert_eq!(ask(&search_pdu, 672), vec![3, 0, 7, 0, 9, 0, 1, 0, 1, 0, 1, 0, 0, 0]);
+        let both = ask(&[2, 0, 8, 0, 8, 0x35, 3, 0x19, 1, 0, 0, 10, 0], 672);
+        assert_eq!(&both[5..9], &[0, 4, 0, 4]);
+        // One attribute of one record.
+        let one = ask(&[4, 0, 9, 0, 12, 0, 1, 0, 0, 0, 100, 0x35, 3, 0x09, 3, 0x11, 0], 672);
+        assert_eq!(one, vec![5, 0, 9, 0, 11, 0, 8, 0x35, 6, 0x09, 3, 0x11, 0x09, 0, 0, 0]);
+        // Nothing found: an empty list.
+        assert_eq!(response(&ask(&request(2, UUID_HID, &[]), 672)).unwrap().0, vec![0x35, 0]);
+    }
+
+    #[test]
+    fn hostile_requests() {
+        assert!(answer(&[], 13, 672).is_none() && answer(&[6, 0, 1, 0], 13, 672).is_none());
+        let error = |code: u8| vec![1, 0, 1, 0, 2, 0, code];
+        assert_eq!(answer(&[6, 0, 1, 0, 9], 13, 672).unwrap(), error(3));
+        assert_eq!(answer(&[9, 0, 1, 0, 0], 13, 672).unwrap(), error(3));
+        assert_eq!(answer(&[4, 0, 1, 0, 4, 0, 9, 9, 9], 13, 672).unwrap(), error(2));
+        assert_eq!(answer(&request(1, 0x111F, &[0xff, 0xff]), 13, 672).unwrap(), error(5));
+        // Every cut and every changed byte of a good request gets an answer or none.
+        let good = request(1, 0x111F, &[]);
+        for n in 0..good.len() {
+            let mut cut = good[..n].to_vec();
+            let _ = answer(&cut, 13, 0);
+            if n >= 5 {
+                cut[3..5].copy_from_slice(&((n - 5) as u16).to_be_bytes());
+                let _ = answer(&cut, 13, 0);
+            }
+            for v in [0, 1, 0x35, 0x36, 0x37, 0xff] {
+                let mut bad = good.clone();
+                bad[n] = v;
+                let _ = answer(&bad, 13, 672);
+            }
+        }
     }
 
     #[test]

@@ -1,17 +1,22 @@
 //! `bt`: Bluetooth keyboards, mice, game controllers, headphones and speakers, without
 //! BlueZ. The kernel does the radio work; we talk to it through its management interface
-//! (pairing, keys), L2CAP + HIDP (classic HID), GATT + uhid (LE HID) and AVDTP with SBC
-//! (A2DP audio, listening only).
+//! (pairing, keys), L2CAP + HIDP (classic HID), GATT + uhid (LE HID), AVDTP with SBC
+//! (A2DP, listening), the Hands-Free Profile (a headset's microphone) and AVRCP (its
+//! buttons).
 
 mod a2dp;
 mod att;
 mod avdtp;
+mod avrcp;
+mod bridge;
 mod daemon;
 mod eir;
+mod hfp;
 mod hog;
 mod hub;
 mod l2cap;
 mod mgmt;
+mod resample;
 mod sbc;
 mod sdp;
 mod store;
@@ -36,8 +41,12 @@ const USAGE: &str = "usage:
   bt disconnect ADDRESS     let go of it until the next bt connect
   bt remove ADDRESS         forget a paired device
   bt list                   paired devices
-  bt audio-test FILE [SECONDS]
+  bt audio-test FILE [SECONDS [AFTER]]
                             no radio: take sound as the earbuds would, SBC into FILE
+                            (their microphone hears 1 kHz; the voice link's sound
+                            goes into FILE.voice; a word in FILE.tap taps their
+                            buttons: play, next, previous, up, down);
+                            browsers stay served for AFTER seconds once they are gone
 Logs: /var/log/bluetooth.log";
 
 /// Devices seen by the last `bt scan`: ADDRESS TYPE KIND SIGNAL NAME.
@@ -255,7 +264,7 @@ fn is_yes(answer: &str) -> bool {
 
 /// The whole audio path with a stand-in for the earbuds: programs play into it as they
 /// would to real ones, and the SBC frames end up in a file.
-fn audio_test(file: &str, seconds: u64) -> Result<(), String> {
+fn audio_test(file: &str, seconds: u64, after: u64) -> Result<(), String> {
     require_root()?;
     if daemon::ask("reload").is_some() {
         return Err("the Bluetooth daemon runs (bt off does not stop it): audio-test is for a machine without one".into());
@@ -265,13 +274,42 @@ fn audio_test(file: &str, seconds: u64) -> Result<(), String> {
     let mut record = fs::File::create(file).map_err(|e| format!("{}: {}", file, e))?;
     let hub = hub::Hub::new(100, Some(moorust_sound::bluetooth::ROUTE));
     hub.listen(moorust_sound::bluetooth::SOCKET)?;
+    if let Err(e) = bridge::start() {
+        println!("bt: browsers are not served: {}", e);
+    }
     let (signalling, their_signalling) = a2dp::socket_pair()?;
     let (media, their_media) = a2dp::socket_pair()?;
     let (stop, sink_stop) = (AtomicBool::new(false), AtomicBool::new(false));
     let (_none, incoming) = std::sync::mpsc::channel();
     let mut media = Some(media);
+    let voice_file = format!("{}.voice", file);
+    let mut voice = fs::File::create(&voice_file).map_err(|e| format!("{}: {}", voice_file, e))?;
+    let (rfcomm, their_rfcomm) = a2dp::socket_pair()?;
+    let (voice_links, their_voice_links) = std::sync::mpsc::channel();
+    let (buttons, their_buttons) = a2dp::socket_pair()?;
+    // The daemon loads this at its start; the buttons need it here too.
+    let _ = std::process::Command::new("/bin/modprobe").args(["-q", "uhid"]).status();
+    let taps = format!("{}.tap", file);
     let result = std::thread::scope(|scope| {
+        scope.spawn(|| hfp::fake_headset(their_rfcomm, their_voice_links, &mut voice, &sink_stop));
+        let open_sco = Box::new(move || {
+            let (ours, theirs) = a2dp::socket_pair()?;
+            voice_links.send(theirs).map_err(|e| e.to_string())?;
+            Ok((ours, 48))
+        });
+        let (hub_ref, stop_ref) = (&hub, &stop);
+        scope.spawn(move || {
+            if let Err(e) = hfp::run(hfp::Links { rfcomm, open_sco, stop: stop_ref }, "audio-test", hub_ref) {
+                println!("bt: headset: {}", e);
+            }
+        });
         scope.spawn(|| a2dp::fake_sink(their_signalling, their_media, &mut record, &sink_stop));
+        scope.spawn(|| avrcp::fake_buttons(their_buttons, &taps, &sink_stop));
+        scope.spawn(move || {
+            if let Err(e) = avrcp::run(buttons, "audio-test", hub_ref, stop_ref) {
+                println!("bt: buttons: {}", e);
+            }
+        });
         scope.spawn(|| {
             std::thread::sleep(Duration::from_secs(seconds));
             stop.store(true, Ordering::Relaxed);
@@ -282,7 +320,10 @@ fn audio_test(file: &str, seconds: u64) -> Result<(), String> {
         sink_stop.store(true, Ordering::Relaxed);
         r
     });
+    // The earbuds are gone; what browsers play comes out of the speakers from here on.
+    std::thread::sleep(Duration::from_secs(after));
     let _ = fs::remove_file(moorust_sound::bluetooth::SOCKET);
+    let _ = fs::remove_file(bridge::READY);
     result.map_err(|e| e.to_string())
 }
 
@@ -565,7 +606,10 @@ fn main() {
         Some("remove") => address(rest).and_then(remove),
         Some("list") => list(),
         Some("audio-test") => match rest.first() {
-            Some(file) => audio_test(file, rest.get(1).and_then(|s| s.parse().ok()).unwrap_or(10)),
+            Some(file) => {
+                let number = |i: usize| rest.get(i).and_then(|s| s.parse().ok());
+                audio_test(file, number(1).unwrap_or(10), number(2).unwrap_or(0))
+            }
             None => Err(USAGE.into()),
         },
         Some("daemon") => {

@@ -30,8 +30,8 @@ WANTED="virtio_pci virtio_net virtio_blk virtio_scsi
     snd_hda_intel snd_hda_codec_generic snd_hda_codec_realtek_lib snd_hda_codec_alc262 snd_hda_codec_alc269
     snd_hda_codec_alc662 snd_hda_codec_alc880 snd_hda_codec_alc882 snd_hda_codec_conexant snd_hda_codec_idt
     snd_hda_codec_via snd_hda_codec_analog snd_hda_codec_cirrus snd_hda_codec_hdmi snd_hda_codec_atihdmi
-    snd_hda_codec_intelhdmi snd_hda_codec_nvhdmi snd_usb_audio virtio_snd
-    bluetooth btusb btintel btrtl btbcm btmtk hidp uhid
+    snd_hda_codec_intelhdmi snd_hda_codec_nvhdmi snd_usb_audio virtio_snd snd_aloop
+    bluetooth btusb btintel btrtl btbcm btmtk rfcomm hidp uhid
     hid_playstation hid_sony hid_nintendo hid_microsoft"
 
 WORK="$(mktemp -d)"

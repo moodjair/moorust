@@ -42,6 +42,16 @@ pub(crate) fn open(path: &str) -> Option<UnixStream> {
     (&ok == b"ok\n").then_some(s)
 }
 
+/// A connection that gives the headset's microphone; None when there is none.
+pub(crate) fn record(path: &str) -> Option<UnixStream> {
+    let mut s = connect(path, "record").ok()?;
+    let mut ok = [0u8; 3];
+    s.read_exact(&mut ok).ok()?;
+    // Not for long: no samples come while the voice link is being set up.
+    s.set_read_timeout(Some(Duration::from_millis(200))).ok()?;
+    (&ok == b"ok\n").then_some(s)
+}
+
 /// Write the samples. A stream that is held up (the earbuds paused it) loses them after
 /// a while; an error means the device is gone.
 pub(crate) fn write(s: &mut UnixStream, samples: &[i16]) -> io::Result<()> {

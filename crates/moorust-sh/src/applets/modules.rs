@@ -17,7 +17,12 @@ const DIR: &str = "/lib/modules";
 /// Parameters some drivers need on this system. Intel laptops and mini PCs: the plain HDA
 /// driver rather than the sound DSP one, and no waiting for the Intel graphics driver,
 /// which is not included (so there is no sound over HDMI).
-const DEFAULTS: [(&str, &std::ffi::CStr); 2] = [("snd_intel_dspcfg", c"dsp_driver=1"), ("snd_hda_core", c"gpu_bind=0")];
+const DEFAULTS: [(&str, &std::ffi::CStr); 3] = [
+    ("snd_intel_dspcfg", c"dsp_driver=1"),
+    ("snd_hda_core", c"gpu_bind=0"),
+    // The browser's way to Bluetooth earbuds: never the first card, one stream each way.
+    ("snd_aloop", c"index=-2 pcm_substreams=1"),
+];
 /// Machines whose firmware describes their sound jack wrongly, by DMI board name.
 const BOARDS: [(&str, &str, &std::ffi::CStr); 1] = [
     // Intel NUC7i7BN: the front combo jack is listed as headphones only, with no microphone.

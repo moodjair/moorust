@@ -4,11 +4,13 @@
 
 pub mod alsa;
 pub mod bluetooth;
+mod input;
 mod output;
 pub mod wav;
 
 use std::fs;
 
+pub use input::{record, Input};
 pub use output::Output;
 
 use alsa::{Mixer, Pcm};
@@ -18,7 +20,19 @@ pub use alsa::RATE;
 /// The controls that make up "the volume", by name; the first present one is shown.
 const OUTPUTS: [&str; 5] = ["Master", "PCM", "Speaker", "Headphone", "Front"];
 
+/// The card of the kernel's loopback driver (snd-aloop), which carries the browser's sound
+/// to `bt daemon` and is no sound card to play on or record from.
+pub fn loopback() -> Option<u32> {
+    all_cards().into_iter().find(|c| fs::read_to_string(format!("/proc/asound/card{}/id", c)).is_ok_and(|id| id.trim() == "Loopback"))
+}
+
+/// The sound cards, without the loopback.
 pub fn cards() -> Vec<u32> {
+    let skip = loopback();
+    all_cards().into_iter().filter(|&c| Some(c) != skip).collect()
+}
+
+fn all_cards() -> Vec<u32> {
     let mut found: Vec<u32> = fs::read_dir("/dev/snd").into_iter().flatten().flatten().filter_map(|e| e.file_name().to_string_lossy().strip_prefix("controlC")?.parse().ok()).collect();
     found.sort_unstable();
     found
@@ -128,6 +142,9 @@ pub fn enable_mic() -> Result<(), String> {
 /// The playback devices to try, speakers before a monitor's HDMI.
 fn devices() -> Vec<String> {
     let mut devices: Vec<String> = fs::read_dir("/dev/snd").into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("pcm") && n.ends_with('p')).collect();
+    if let Some(l) = loopback() {
+        devices.retain(|d| !d.starts_with(&format!("pcmC{}D", l)));
+    }
     // Cards with a mixer (speakers) before those without (often a monitor's HDMI).
     let preferred: Vec<u32> = cards().into_iter().filter(|&c| Mixer::open(c).is_ok_and(|m| m.controls.iter().any(|x| is_output(&x.name)))).collect();
     devices.sort_by_key(|d| (!preferred.iter().any(|c| d.starts_with(&format!("pcmC{}D", c))), d.clone()));

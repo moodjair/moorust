@@ -8,7 +8,11 @@ use std::time::Duration;
 use crate::mgmt::{Addr, AddrType, AF_BLUETOOTH};
 
 const BTPROTO_L2CAP: libc::c_int = 0;
+const BTPROTO_SCO: libc::c_int = 2;
+const BTPROTO_RFCOMM: libc::c_int = 3;
 const BTPROTO_HIDP: libc::c_int = 6;
+const SOL_SCO: libc::c_int = 17;
+const SCO_OPTIONS: libc::c_int = 1;
 const SOL_BLUETOOTH: libc::c_int = 274;
 const BT_SECURITY: libc::c_int = 4;
 
@@ -17,6 +21,8 @@ pub const PSM_HID_CONTROL: u16 = 17;
 pub const PSM_HID_INTERRUPT: u16 = 19;
 /// Audio and video streams (AVDTP): the signalling channel, then the media channel.
 pub const PSM_AVDTP: u16 = 25;
+/// Remote control (AVCTP): the earbuds' buttons.
+pub const PSM_AVCTP: u16 = 23;
 /// The fixed channel of the attribute protocol (GATT) on LE links.
 pub const CID_ATT: u16 = 4;
 
@@ -40,6 +46,23 @@ impl SockaddrL2 {
     pub fn new(addr: Addr, kind: AddrType, psm: u16, cid: u16) -> SockaddrL2 {
         SockaddrL2 { family: AF_BLUETOOTH as u16, psm: psm.to_le(), bdaddr: addr.0, cid: cid.to_le(), bdaddr_type: kind as u8 }
     }
+}
+
+/// struct sockaddr_rc (RFCOMM, a serial line over Bluetooth).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SockaddrRc {
+    pub family: u16,
+    pub bdaddr: [u8; 6],
+    pub channel: u8,
+}
+
+/// struct sockaddr_sco (the voice link).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SockaddrSco {
+    pub family: u16,
+    pub bdaddr: [u8; 6],
 }
 
 /// struct bt_security.
@@ -95,9 +118,10 @@ fn new_socket(kind: libc::c_int, protocol: libc::c_int) -> Result<OwnedFd, Strin
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-fn bind(fd: RawFd, a: &SockaddrL2) -> Result<(), String> {
-    // SAFETY: a valid sockaddr_l2 of the size given.
-    if unsafe { libc::bind(fd, (a as *const SockaddrL2).cast(), std::mem::size_of::<SockaddrL2>() as u32) } < 0 {
+/// `A` must be one of the socket address structures above.
+fn bind<A>(fd: RawFd, a: &A) -> Result<(), String> {
+    // SAFETY: a valid socket address of the size given.
+    if unsafe { libc::bind(fd, (a as *const A).cast(), std::mem::size_of::<A>() as u32) } < 0 {
         return Err(os_error("bind"));
     }
     Ok(())
@@ -137,10 +161,15 @@ pub fn connect(addr: Addr, kind: AddrType, psm: u16, cid: u16, security: u8, tim
     let local_kind = if kind.is_le() { AddrType::LePublic } else { AddrType::BrEdr };
     bind(fd, &SockaddrL2::new(Addr::default(), local_kind, 0, 0))?;
     set_security(fd, security)?;
+    finish_connect(fd, &SockaddrL2::new(addr, kind, psm, cid), timeout)?;
+    Ok(sock)
+}
+
+/// Connect, waiting at most `timeout`. `A` must be one of the socket address structures.
+fn finish_connect<A>(fd: RawFd, remote: &A, timeout: Duration) -> Result<(), String> {
     set_blocking(fd, false);
-    let remote = SockaddrL2::new(addr, kind, psm, cid);
-    // SAFETY: a valid sockaddr_l2 of the size given.
-    let r = unsafe { libc::connect(fd, (&remote as *const SockaddrL2).cast(), std::mem::size_of::<SockaddrL2>() as u32) };
+    // SAFETY: a valid socket address of the size given.
+    let r = unsafe { libc::connect(fd, (remote as *const A).cast(), std::mem::size_of::<A>() as u32) };
     if r < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::EINPROGRESS) {
         return Err(os_error("connect"));
     }
@@ -155,7 +184,53 @@ pub fn connect(addr: Addr, kind: AddrType, psm: u16, cid: u16, security: u8, tim
         return Err(format!("connect: {}", io::Error::from_raw_os_error(error)));
     }
     set_blocking(fd, true);
+    Ok(())
+}
+
+/// A serial channel to a device, encrypted.
+pub fn rfcomm_connect(addr: Addr, channel: u8, timeout: Duration) -> Result<OwnedFd, String> {
+    let sock = new_socket(libc::SOCK_STREAM, BTPROTO_RFCOMM)?;
+    set_security(sock.as_raw_fd(), SECURITY_MEDIUM)?;
+    finish_connect(sock.as_raw_fd(), &SockaddrRc { family: AF_BLUETOOTH as u16, bdaddr: addr.0, channel }, timeout)?;
     Ok(sock)
+}
+
+/// Our serial channel, for headsets that call us; encrypted links only.
+pub fn rfcomm_listen(channel: u8) -> Result<OwnedFd, String> {
+    let sock = new_socket(libc::SOCK_STREAM, BTPROTO_RFCOMM)?;
+    bind(sock.as_raw_fd(), &SockaddrRc { family: AF_BLUETOOTH as u16, bdaddr: [0; 6], channel })?;
+    set_security(sock.as_raw_fd(), SECURITY_MEDIUM)?;
+    // SAFETY: listen on a bound socket.
+    if unsafe { libc::listen(sock.as_raw_fd(), 2) } < 0 {
+        return Err(os_error("listen"));
+    }
+    Ok(sock)
+}
+
+pub fn rfcomm_accept(fd: RawFd) -> Result<(OwnedFd, Addr), String> {
+    let mut a = SockaddrRc::default();
+    let mut len = std::mem::size_of::<SockaddrRc>() as u32;
+    // SAFETY: the kernel writes at most `len` bytes into `a`.
+    let n = unsafe { libc::accept4(fd, (&mut a as *mut SockaddrRc).cast(), &mut len, libc::SOCK_CLOEXEC) };
+    if n < 0 {
+        return Err(os_error("accept"));
+    }
+    // SAFETY: a new descriptor from accept.
+    Ok((unsafe { OwnedFd::from_raw_fd(n) }, Addr(a.bdaddr)))
+}
+
+/// A voice link (eSCO where both can), 8 kHz CVSD with 16 bit samples on our side (the
+/// kernel's default). Also gives the largest packet it takes.
+pub fn sco_connect(addr: Addr, timeout: Duration) -> Result<(OwnedFd, usize), String> {
+    let sock = new_socket(libc::SOCK_SEQPACKET, BTPROTO_SCO)?;
+    let fd = sock.as_raw_fd();
+    bind(fd, &SockaddrSco { family: AF_BLUETOOTH as u16, bdaddr: [0; 6] })?;
+    finish_connect(fd, &SockaddrSco { family: AF_BLUETOOTH as u16, bdaddr: addr.0 }, timeout)?;
+    let mut mtu: u16 = 0;
+    let mut len = 2u32;
+    // SAFETY: SCO_OPTIONS writes at most `len` bytes (struct sco_options is one u16).
+    let r = unsafe { libc::getsockopt(fd, SOL_SCO, SCO_OPTIONS, (&mut mtu as *mut u16).cast(), &mut len) };
+    Ok((sock, if r == 0 && mtu >= 2 { mtu as usize } else { 48 }))
 }
 
 /// A classic channel waiting for devices to connect (HID devices reconnect by themselves).
@@ -269,6 +344,9 @@ mod tests {
         assert_eq!(size_of::<HidpConnDel>(), 12);
         assert_eq!(offset_of!(HidpConnDel, flags), 8);
         assert_eq!(size_of::<BtSecurity>(), 2);
+        // include/net/bluetooth/rfcomm.h and sco.h.
+        assert_eq!((size_of::<SockaddrRc>(), offset_of!(SockaddrRc, channel)), (10, 8));
+        assert_eq!(size_of::<SockaddrSco>(), 8);
         // _IOW('H', 200, int).
         assert_eq!(HIDPCONNADD, (1 << 30) | (4 << 16) | ((b'H' as libc::c_ulong) << 8) | 200);
     }

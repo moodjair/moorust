@@ -3,6 +3,7 @@
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 
 const READ_WRITE: u64 = 3;
 
@@ -156,10 +157,10 @@ struct Transfer {
 
 pub const RATE: u32 = 48000;
 
-/// A playback device set to 48 kHz, 16 bit, stereo.
+/// A device set to 48 kHz, 16 bit: for playing, always stereo.
 pub struct Pcm(File);
 
-fn parameters(file: &File, periods: bool) -> io::Result<()> {
+fn parameters(file: &File, channels: u32, periods: Option<u32>) -> io::Result<()> {
     // SAFETY: plain numbers.
     let mut p: HwParams = unsafe { std::mem::zeroed() };
     p.masks = [[u32::MAX; 8]; 8];
@@ -173,11 +174,11 @@ fn parameters(file: &File, periods: bool) -> io::Result<()> {
     mask(1, 2); // signed 16 bit little endian
     // Counted from the first interval parameter: channels, rate, period size, periods.
     let mut exact = |which: usize, value: u32| p.intervals[which] = Interval { min: value, max: value, flags: 4 };
-    exact(2, 2);
+    exact(2, channels);
     exact(3, RATE);
-    if periods {
+    if let Some(count) = periods {
         exact(5, 1024);
-        exact(7, 4);
+        exact(7, count);
     }
     ioctl(file, ioc(READ_WRITE, b'A', 0x11, size_of::<HwParams>()), &mut p)
 }
@@ -185,8 +186,29 @@ fn parameters(file: &File, periods: bool) -> io::Result<()> {
 impl Pcm {
     pub fn open(path: &str) -> io::Result<Pcm> {
         let file = OpenOptions::new().write(true).open(path)?;
-        parameters(&file, true).or_else(|_| parameters(&file, false))?;
+        parameters(&file, 2, Some(4)).or_else(|_| parameters(&file, 2, None))?;
         Ok(Pcm(file))
+    }
+
+    /// A capture device with so many channels, with room for a late reader.
+    pub fn capture(path: &str, channels: u32) -> io::Result<Pcm> {
+        // Not waiting for a device that is in use.
+        let file = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path)?;
+        // SAFETY: fcntl on a valid descriptor; from now on reads wait for samples.
+        unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, libc::fcntl(file.as_raw_fd(), libc::F_GETFL) & !libc::O_NONBLOCK) };
+        parameters(&file, channels, Some(8)).or_else(|_| parameters(&file, channels, None))?;
+        Ok(Pcm(file))
+    }
+
+    /// Read interleaved frames of `channels` samples, waiting for them; the number of
+    /// frames. Samples that were not fetched in time are lost, not an error.
+    pub fn read(&self, samples: &mut [i16], channels: usize) -> io::Result<usize> {
+        let mut t = Transfer { result: 0, buffer: samples.as_mut_ptr(), frames: (samples.len() / channels) as u64 };
+        match ioctl(&self.0, ioc(2, b'A', 0x51, size_of::<Transfer>()), &mut t) {
+            Ok(()) => Ok(t.result.max(0) as usize),
+            Err(e) if e.raw_os_error() == Some(libc::EPIPE) => self.start().map(|()| 0),
+            Err(e) => Err(e),
+        }
     }
 
     fn command(&self, number: u8) -> io::Result<()> {

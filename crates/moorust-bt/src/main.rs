@@ -6,6 +6,7 @@
 mod a2dp;
 mod att;
 mod avdtp;
+mod bridge;
 mod daemon;
 mod eir;
 mod hog;
@@ -36,8 +37,9 @@ const USAGE: &str = "usage:
   bt disconnect ADDRESS     let go of it until the next bt connect
   bt remove ADDRESS         forget a paired device
   bt list                   paired devices
-  bt audio-test FILE [SECONDS]
-                            no radio: take sound as the earbuds would, SBC into FILE
+  bt audio-test FILE [SECONDS [AFTER]]
+                            no radio: take sound as the earbuds would, SBC into FILE;
+                            browsers stay served for AFTER seconds once they are gone
 Logs: /var/log/bluetooth.log";
 
 /// Devices seen by the last `bt scan`: ADDRESS TYPE KIND SIGNAL NAME.
@@ -255,7 +257,7 @@ fn is_yes(answer: &str) -> bool {
 
 /// The whole audio path with a stand-in for the earbuds: programs play into it as they
 /// would to real ones, and the SBC frames end up in a file.
-fn audio_test(file: &str, seconds: u64) -> Result<(), String> {
+fn audio_test(file: &str, seconds: u64, after: u64) -> Result<(), String> {
     require_root()?;
     if daemon::ask("reload").is_some() {
         return Err("the Bluetooth daemon runs (bt off does not stop it): audio-test is for a machine without one".into());
@@ -265,6 +267,9 @@ fn audio_test(file: &str, seconds: u64) -> Result<(), String> {
     let mut record = fs::File::create(file).map_err(|e| format!("{}: {}", file, e))?;
     let hub = hub::Hub::new(100, Some(moorust_sound::bluetooth::ROUTE));
     hub.listen(moorust_sound::bluetooth::SOCKET)?;
+    if let Err(e) = bridge::start() {
+        println!("bt: browsers are not served: {}", e);
+    }
     let (signalling, their_signalling) = a2dp::socket_pair()?;
     let (media, their_media) = a2dp::socket_pair()?;
     let (stop, sink_stop) = (AtomicBool::new(false), AtomicBool::new(false));
@@ -282,7 +287,10 @@ fn audio_test(file: &str, seconds: u64) -> Result<(), String> {
         sink_stop.store(true, Ordering::Relaxed);
         r
     });
+    // The earbuds are gone; what browsers play comes out of the speakers from here on.
+    std::thread::sleep(Duration::from_secs(after));
     let _ = fs::remove_file(moorust_sound::bluetooth::SOCKET);
+    let _ = fs::remove_file(bridge::READY);
     result.map_err(|e| e.to_string())
 }
 
@@ -565,7 +573,10 @@ fn main() {
         Some("remove") => address(rest).and_then(remove),
         Some("list") => list(),
         Some("audio-test") => match rest.first() {
-            Some(file) => audio_test(file, rest.get(1).and_then(|s| s.parse().ok()).unwrap_or(10)),
+            Some(file) => {
+                let number = |i: usize| rest.get(i).and_then(|s| s.parse().ok());
+                audio_test(file, number(1).unwrap_or(10), number(2).unwrap_or(0))
+            }
             None => Err(USAGE.into()),
         },
         Some("daemon") => {

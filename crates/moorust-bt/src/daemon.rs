@@ -19,6 +19,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::a2dp;
+use crate::bridge;
 use crate::eir;
 use crate::hub::Hub;
 use crate::l2cap;
@@ -563,6 +564,18 @@ fn listen(state: State) {
     }
 }
 
+/// Browsers are served once a headset is paired; machines without one are left alone.
+fn serve_browsers() {
+    thread::spawn(|| {
+        while !Store::load().devices.iter().any(is_audio) {
+            thread::sleep(Duration::from_secs(5));
+        }
+        if let Err(e) = bridge::start() {
+            log(&format!("sound for browsers: {}", e));
+        }
+    });
+}
+
 /// One request from `bt`: "connect ADDR", "disconnect ADDR", "forget ADDR", "reload".
 fn handle(state: &State, line: &str) -> Result<String, String> {
     let mut words = line.split_whitespace();
@@ -809,12 +822,16 @@ fn on_event(m: &mut Mgmt, state: &State, index: u16, event: Event) {
 
 pub fn run() -> Result<(), String> {
     log("bluetooth daemon starting");
+    let _ = fs::remove_file(bridge::READY);
     // uhid has no device node until loaded; hidp would load on demand, but say it now.
     let _ = Command::new("/bin/modprobe").args(["-q", "uhid", "hidp"]).status();
     let state: State = Arc::default();
     let hub = Hub::new(50, Some(moorust_sound::bluetooth::ROUTE));
     match hub.listen(moorust_sound::bluetooth::SOCKET) {
-        Ok(()) => lock(&state).hub = Some(hub),
+        Ok(()) => {
+            lock(&state).hub = Some(hub);
+            serve_browsers();
+        }
         Err(e) => log(&format!("sound: {}", e)),
     }
     write_status(&state);

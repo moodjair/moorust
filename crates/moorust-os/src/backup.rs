@@ -32,7 +32,7 @@ const KEPT: [&str; 16] = [
 
 /// Only entries inside the kept places, with no way up or around.
 fn wanted(path: &Path) -> bool {
-    path.components().all(|c| matches!(c, Component::Normal(_))) && KEPT.iter().chain(&["data/browser-profile"]).any(|k| path.starts_with(k))
+    path.components().all(|c| matches!(c, Component::Normal(_))) && KEPT.iter().chain(&["data/browser-profile", "data/chromium-profile", "data/chrome-profile"]).any(|k| path.starts_with(k))
 }
 
 /// Add a tree; links are stored as links and never followed.
@@ -69,7 +69,7 @@ fn write_backup(root: &Path, out: &Path) -> io::Result<u64> {
     let mut tar = tar::Builder::new(GzEncoder::new(BufWriter::new(file), Compression::fast()));
     tar.follow_symlinks(false);
     let mut count = 0;
-    for path in KEPT.iter().chain(&["data/browser-profile"]) {
+    for path in KEPT.iter().chain(&["data/browser-profile", "data/chromium-profile", "data/chrome-profile"]) {
         add(&mut tar, root, Path::new(path), &skip, &mut count)?;
     }
     let mut writer = tar.into_inner()?.finish()?;

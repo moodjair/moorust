@@ -68,19 +68,26 @@ fn first_settings() {
 /// Written by `bt daemon` while it carries browser sound on to Bluetooth earbuds.
 const BRIDGE: &str = "/run/bluetooth.bridge";
 
-/// ALSA settings that point the browser's sound at the loopback card, which the daemon
-/// listens to. Recording stays with the sound card.
+/// ALSA settings that point the browser's sound and microphone at the loopback card, whose
+/// other end the daemon serves.
 const TO_BRIDGE: &str = r#"pcm.moorust_play {
     type dmix
     ipc_key 1297626704
     ipc_key_add_uid true
     slave { pcm "hw:Loopback,0,0" rate 48000 channels 2 format S16_LE period_size 1024 buffer_size 8192 }
 }
+pcm.moorust_record {
+    type dsnoop
+    ipc_key 1297626705
+    ipc_key_add_uid true
+    slave { pcm "hw:Loopback,0,0" rate 48000 channels 2 format S16_LE period_size 1024 buffer_size 8192 }
+}
 pcm.moorust_play_any { type plug slave.pcm "moorust_play" }
+pcm.moorust_record_any { type plug slave.pcm "moorust_record" }
 pcm.!default {
     type asym
     playback.pcm "moorust_play_any"
-    capture.pcm "sysdefault"
+    capture.pcm "moorust_record_any"
 }
 "#;
 

@@ -1,7 +1,7 @@
 //! `bt`: Bluetooth keyboards, mice, game controllers, headphones and speakers, without
 //! BlueZ. The kernel does the radio work; we talk to it through its management interface
-//! (pairing, keys), L2CAP + HIDP (classic HID), GATT + uhid (LE HID) and AVDTP with SBC
-//! (A2DP audio, listening only).
+//! (pairing, keys), L2CAP + HIDP (classic HID), GATT + uhid (LE HID), AVDTP with SBC
+//! (A2DP, listening) and the Hands-Free Profile (a headset's microphone).
 
 mod a2dp;
 mod att;
@@ -9,10 +9,12 @@ mod avdtp;
 mod bridge;
 mod daemon;
 mod eir;
+mod hfp;
 mod hog;
 mod hub;
 mod l2cap;
 mod mgmt;
+mod resample;
 mod sbc;
 mod sdp;
 mod store;
@@ -38,7 +40,9 @@ const USAGE: &str = "usage:
   bt remove ADDRESS         forget a paired device
   bt list                   paired devices
   bt audio-test FILE [SECONDS [AFTER]]
-                            no radio: take sound as the earbuds would, SBC into FILE;
+                            no radio: take sound as the earbuds would, SBC into FILE
+                            (their microphone hears 1 kHz; the voice link's sound
+                            goes into FILE.voice);
                             browsers stay served for AFTER seconds once they are gone
 Logs: /var/log/bluetooth.log";
 
@@ -275,7 +279,23 @@ fn audio_test(file: &str, seconds: u64, after: u64) -> Result<(), String> {
     let (stop, sink_stop) = (AtomicBool::new(false), AtomicBool::new(false));
     let (_none, incoming) = std::sync::mpsc::channel();
     let mut media = Some(media);
+    let voice_file = format!("{}.voice", file);
+    let mut voice = fs::File::create(&voice_file).map_err(|e| format!("{}: {}", voice_file, e))?;
+    let (rfcomm, their_rfcomm) = a2dp::socket_pair()?;
+    let (voice_links, their_voice_links) = std::sync::mpsc::channel();
     let result = std::thread::scope(|scope| {
+        scope.spawn(|| hfp::fake_headset(their_rfcomm, their_voice_links, &mut voice, &sink_stop));
+        let open_sco = Box::new(move || {
+            let (ours, theirs) = a2dp::socket_pair()?;
+            voice_links.send(theirs).map_err(|e| e.to_string())?;
+            Ok((ours, 48))
+        });
+        let (hub_ref, stop_ref) = (&hub, &stop);
+        scope.spawn(move || {
+            if let Err(e) = hfp::run(hfp::Links { rfcomm, open_sco, stop: stop_ref }, "audio-test", hub_ref) {
+                println!("bt: headset: {}", e);
+            }
+        });
         scope.spawn(|| a2dp::fake_sink(their_signalling, their_media, &mut record, &sink_stop));
         scope.spawn(|| {
             std::thread::sleep(Duration::from_secs(seconds));

@@ -1,7 +1,9 @@
 //! Where programs send sound while earbuds are connected: /run/bluetooth.audio. A
 //! connection says one line. "play" is answered with "ok" and then takes 48 kHz 16 bit
 //! stereo samples until it closes; "volume", "volume N", "volume +N", "mute" and
-//! "unmute" change and report the earbuds' volume. /run/bluetooth.route exists (with the
+//! "unmute" change and report the earbuds' volume. "record" is answered with "ok" while a
+//! headset's microphone can be had, and then gets its samples, in the same format, until
+//! either side closes; a connection closed from here means: record from the card. /run/bluetooth.route exists (with the
 //! device's name) while sound goes this way; `moorust-sound` looks for it.
 
 use std::io::{self, Read, Write};
@@ -24,9 +26,42 @@ struct Client {
     done: bool,
 }
 
+/// Samples a program that records has not taken yet (a quarter second); more are dropped.
+const MOST_UNTAKEN: usize = 48000;
+
+struct Recorder {
+    stream: UnixStream,
+    pending: Vec<u8>,
+}
+
+impl Recorder {
+    /// Add samples and pass on what the program takes. False when it is gone.
+    fn give(&mut self, bytes: &[u8]) -> bool {
+        // Whole pieces only, so that the samples stay aligned.
+        if self.pending.len() + bytes.len() <= MOST_UNTAKEN {
+            self.pending.extend_from_slice(bytes);
+        }
+        while !self.pending.is_empty() {
+            match self.stream.write(&self.pending) {
+                Ok(0) => return false,
+                Ok(n) => drop(self.pending.drain(..n)),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     clients: Vec<Client>,
+    recorders: Vec<Recorder>,
+    /// The headset's microphone can be recorded from.
+    headset: bool,
+    /// The voice link is in use: sound goes over it, not over A2DP.
+    call: bool,
     route: bool,
     volume: u8,
     muted: bool,
@@ -163,6 +198,16 @@ impl Hub {
                         return;
                     }
                 }
+                ("record", None) => {
+                    if !i.route || !i.headset || i.recorders.len() >= MOST_CLIENTS {
+                        "error no headset microphone".into()
+                    } else if stream.write_all(b"ok\n").is_ok() && stream.set_nonblocking(true).is_ok() {
+                        i.recorders.push(Recorder { stream, pending: Vec::new() });
+                        return;
+                    } else {
+                        return;
+                    }
+                }
                 _ if !i.route => "error not connected".into(),
                 ("volume", None) => format!("{}%{}", i.volume, if i.muted { " muted" } else { "" }),
                 ("volume", Some(v)) => match v.parse::<i32>() {
@@ -195,6 +240,7 @@ impl Hub {
         i.route = name.is_some();
         if name.is_none() {
             i.clients.clear();
+            i.recorders.clear();
         }
         if let Some(f) = &self.route_file {
             match name {
@@ -207,6 +253,38 @@ impl Hub {
                 }
             }
         }
+    }
+
+    /// The headset's microphone has become available, or has gone: those recording from
+    /// it are let go.
+    pub fn set_headset(&self, available: bool) {
+        let mut i = self.lock();
+        i.headset = available;
+        if !available {
+            i.recorders.clear();
+        }
+    }
+
+    /// Whether some program wants the microphone.
+    pub fn recording(&self) -> bool {
+        let mut i = self.lock();
+        i.recorders.retain(|r| !hung_up(&r.stream));
+        !i.recorders.is_empty()
+    }
+
+    /// What the microphone heard, for everyone recording.
+    pub fn capture(&self, samples: &[i16]) {
+        let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        self.lock().recorders.retain_mut(|r| r.give(&bytes));
+    }
+
+    pub fn set_call(&self, on: bool) {
+        self.lock().call = on;
+    }
+
+    /// While true the voice link takes what programs play (`mix`), A2DP does not.
+    pub fn in_call(&self) -> bool {
+        self.lock().call
     }
 
     pub fn set_volume(&self, level: u8) {

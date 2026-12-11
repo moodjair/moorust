@@ -4,11 +4,13 @@
 
 pub mod alsa;
 pub mod bluetooth;
+mod input;
 mod output;
 pub mod wav;
 
 use std::fs;
 
+pub use input::{record, Input};
 pub use output::Output;
 
 use alsa::{Mixer, Pcm};

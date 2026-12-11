@@ -170,7 +170,8 @@ impl Session<'_> {
                 accept(&[])
             }
             avdtp::OPEN => reject(&[avdtp::ERR_BAD_STATE]),
-            avdtp::START if ours && self.open => {
+            // The voice link has the sound; the stream stays suspended.
+            avdtp::START if ours && self.open && !self.hub.in_call() => {
                 (self.held, self.started) = (false, true);
                 accept(&[])
             }
@@ -318,6 +319,18 @@ impl Session<'_> {
                 self.pending(Duration::ZERO)?;
             }
             while self.links.incoming.try_recv().is_ok() {}
+            // While the microphone is in use the sound goes over the voice link.
+            if self.hub.in_call() {
+                if std::mem::take(&mut self.streaming) {
+                    let (kind, _) = self.request(avdtp::SUSPEND, &[remote << 2])?;
+                    if kind != avdtp::ACCEPT {
+                        log(&format!("{}: suspend refused", self.name));
+                    }
+                }
+                (self.held, self.started) = (false, false);
+                self.pending(Duration::from_millis(20))?;
+                continue;
+            }
             if std::mem::take(&mut self.started) && !self.streaming {
                 self.streaming = true;
                 let now = Instant::now();

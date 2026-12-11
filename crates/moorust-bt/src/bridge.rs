@@ -6,6 +6,10 @@
 //! What is played into device 0 of the loopback is captured from device 1. We hold our end
 //! open all along, which fixes the format the browser's end must use (48 kHz, 16 bit,
 //! stereo), and move samples only while the browser's end is open.
+//!
+//! The other way round, what we play into device 1 is what the browser records from
+//! device 0: the headset's microphone while one is connected, else the card's. Opening it
+//! for the headset is what switches the headset to its voice link.
 
 use std::fs;
 use std::io;
@@ -14,7 +18,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use moorust_sound::alsa::Pcm;
-use moorust_sound::{loopback, Output, RATE};
+use moorust_sound::{loopback, Input, Output, RATE};
 
 use crate::log;
 
@@ -37,8 +41,8 @@ fn open_status(text: &str) -> bool {
 
 /// Load the driver and give its card.
 fn card() -> Option<u32> {
-    if loopback().is_none() {
-        let _ = Command::new("/bin/modprobe").args(["-q", "snd-aloop"]).status();
+    if loopback().is_none() && !Command::new("/bin/modprobe").args(["-q", "snd-aloop"]).status().is_ok_and(|s| s.success()) {
+        return None;
     }
     // The device nodes follow at once, but not within the same instant.
     for _ in 0..20 {
@@ -99,13 +103,67 @@ fn silent(samples: &[i16]) -> bool {
     samples.iter().all(|s| s.unsigned_abs() <= 2)
 }
 
+/// How long the browser must have the microphone open before we open the real one: a
+/// page that only looks at what there is must not switch the headset over.
+const MEANT: Duration = Duration::from_millis(300);
+
+/// From the microphone to the browser.
+fn capture(card: u32, to: Pcm) {
+    let mut since: Option<Instant> = None;
+    let mut input: Option<Input> = None;
+    let mut buf = vec![0i16; FRAMES * 2];
+    loop {
+        if !in_use(card, "pcm0c") {
+            since = None;
+            if input.take().is_some() {
+                let _ = to.stop();
+            }
+            thread::sleep(Duration::from_millis(100));
+            continue;
+        }
+        if since.get_or_insert_with(Instant::now).elapsed() < MEANT {
+            thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+        let from = match &mut input {
+            Some(i) => i,
+            None => match Input::open() {
+                Ok(i) => {
+                    let _ = to.start();
+                    input.insert(i)
+                }
+                Err(e) => {
+                    log(&format!("browser microphone: {}", e));
+                    thread::sleep(Duration::from_secs(1));
+                    continue;
+                }
+            },
+        };
+        match from.read(&mut buf) {
+            Ok(n) => {
+                if let Err(e) = to.write(&buf[..n * 2]) {
+                    log(&format!("browser microphone: {}", e));
+                    thread::sleep(Duration::from_secs(1));
+                }
+            }
+            Err(e) => {
+                log(&format!("browser microphone: {}", e));
+                input = None;
+                thread::sleep(Duration::from_secs(1));
+            }
+        }
+    }
+}
+
 /// Set the loopback up and serve it until we end. Returns once it is ready.
 pub fn start() -> Result<(), String> {
     let _ = fs::remove_file(READY);
     let card = card().ok_or("no loopback sound card (snd-aloop)")?;
     let open = |e: io::Error| format!("loopback: {}", e);
     let from = Pcm::capture(&format!("/dev/snd/pcmC{}D1c", card), 2).map_err(open)?;
+    let to = Pcm::open(&format!("/dev/snd/pcmC{}D1p", card)).map_err(open)?;
     thread::spawn(move || playback(card, from));
+    thread::spawn(move || capture(card, to));
     fs::write(READY, format!("{}\n", card)).map_err(|e| format!("{}: {}", READY, e))?;
     log("browser sound goes through the loopback card");
     Ok(())

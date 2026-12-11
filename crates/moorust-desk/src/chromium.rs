@@ -20,7 +20,7 @@ pub const CHROME: &str = "/data/google-chrome";
 /// The user's home inside; made anew at every start.
 const HOME: &str = "/home/user";
 /// The group the sound devices are lent to, for a browser started from a root session.
-const AUDIO_GROUP: u32 = 29;
+pub(crate) const AUDIO_GROUP: u32 = 29;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Browser {

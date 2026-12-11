@@ -1,4 +1,4 @@
-//! Software: the browser add-ons and what `moorust pkg` offers, to install and remove with
+//! Software: the add-ons (browsers, programs, developer tools) and what `moorust pkg` offers, to install and remove with
 //! a click.
 
 use std::sync::mpsc;
@@ -25,8 +25,8 @@ struct Package {
     /// "yes", "old" or nothing.
     have: String,
     about: String,
-    /// One of the browser add-ons rather than a `moorust pkg` package.
-    addon: Option<Browser>,
+    /// One of the add-ons rather than a `moorust pkg` package: its name for `desk addon`.
+    addon: Option<&'static str>,
 }
 
 /// The table `moorust pkg list` prints.
@@ -49,8 +49,8 @@ pub struct Store {
     top: usize,
     password: String,
     message: String,
-    /// Google Chrome's terms were shown; the next click on Install accepts them.
-    asked: bool,
+    /// The add-on whose terms were shown; the next click on its Install accepts them.
+    asked: Option<&'static str>,
     /// Waiting for the command that runs in the background.
     working: Option<mpsc::Receiver<Result<String, String>>>,
 }
@@ -64,18 +64,14 @@ fn renew(row: usize) -> Rect {
     Rect { x: W - 216, ..button(row) }
 }
 
-/// The two add-ons, listed above the packages.
-fn browsers() -> [Package; 2] {
-    [Browser::Chromium, Browser::Chrome].map(|b| {
-        let (name, about) = match b {
-            Browser::Chromium => ("Chromium", "Web browser (Debian). From ~/Downloads or a USB stick"),
-            Browser::Chrome => ("Google Chrome", "Google's software and terms. Downloaded from dl.google.com"),
-        };
-        let (version, have) = match addons::version(b) {
+/// The add-ons, listed above the packages.
+fn offers() -> impl Iterator<Item = Package> {
+    addons::all().into_iter().map(|a| {
+        let (version, have) = match addons::version(a.id) {
             Some(v) => (v, "yes"),
             None => (String::new(), ""),
         };
-        Package { name: name.into(), version, have: have.into(), about: about.into(), addon: Some(b) }
+        Package { name: a.name.into(), version, have: have.into(), about: a.about.into(), addon: Some(a.id) }
     })
 }
 
@@ -92,7 +88,7 @@ impl Store {
 
     fn reload(&mut self) {
         let table = std::process::Command::new("/bin/moorust").args(["pkg", "list"]).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-        self.packages = browsers().into_iter().chain(parse(&table.unwrap_or_default())).collect();
+        self.packages = offers().chain(parse(&table.unwrap_or_default())).collect();
     }
 
     fn change(&mut self, i: usize, renewing: bool) {
@@ -107,33 +103,33 @@ impl Store {
         }
         let args: Vec<String> = match p.addon {
             None => vec!["/bin/moorust".into(), "pkg".into(), action.into(), p.name.clone()],
-            Some(browser) => {
-                let mut args: Vec<String> = vec!["/bin/desk".into(), "addon".into(), action.into(), browser.command().into()];
-                if action == "install" && browser == Browser::Chromium {
-                    match addons::source() {
-                        Some(from) => args.push(from),
-                        None => {
-                            self.message = "put moorust-chromium.tar.gz in ~/Downloads or on a USB stick".into();
-                            return;
+            Some(id) => {
+                let mut args: Vec<String> = vec!["/bin/desk".into(), "addon".into(), action.into(), id.into()];
+                if action == "install" {
+                    if id == "chromium" {
+                        match addons::source() {
+                            Some(from) => args.push(from),
+                            None => {
+                                self.message = "put moorust-chromium.tar.gz in ~/Downloads or on a USB stick".into();
+                                return;
+                            }
                         }
-                    }
-                }
-                if action == "install" && browser == Browser::Chrome {
-                    if !Browser::Chromium.installed() {
-                        self.message = "install Chromium first: Chrome runs on its libraries".into();
+                    } else if !matches!(id, "claude" | "agy" | "devtools") && !Browser::Chromium.installed() {
+                        self.message = "install Chromium first: this runs on its libraries".into();
                         return;
                     }
-                    if !self.asked {
-                        self.asked = true;
-                        self.message = "Terms: google.com/chrome/terms. Click again to accept and download".into();
+                    let terms = addons::all().into_iter().find(|a| a.id == id).and_then(|a| a.terms);
+                    if let Some(terms) = terms.filter(|_| !renewing && self.asked != Some(id)) {
+                        self.asked = Some(id);
+                        self.message = format!("Terms: {}. Click again to accept and download", terms);
                         return;
                     }
                 }
                 args
             }
         };
-        self.asked = false;
-        self.message = format!("{} {}...", if action == "install" { "installing" } else { "removing" }, p.name);
+        self.asked = None;
+        self.message = format!("{} {}... this can take several minutes", if action == "install" { "installing" } else { "removing" }, p.name);
         let password = self.password.clone();
         let (send, receive) = mpsc::channel();
         std::thread::spawn(move || {

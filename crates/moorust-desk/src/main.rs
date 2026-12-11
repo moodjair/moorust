@@ -2,6 +2,7 @@
 
 mod addons;
 mod admin;
+mod apps;
 mod browser;
 mod calc;
 mod chromium;
@@ -70,8 +71,9 @@ fn run() -> Result<(), String> {
         Some("chromium") => chromium::run(chromium::Browser::Chromium, args.get(1).map(String::as_str)),
         Some("chrome") => chromium::run(chromium::Browser::Chrome, args.get(1).map(String::as_str)),
         Some("addon") => addons::command(&args[1..]),
+        Some("app") => apps::run(&args[1..]),
         Some("-h" | "--help") => {
-            println!("usage: desk [COMMAND...]   start the desktop, with a terminal window per COMMAND\n       desk files|edit|calc|settings|browser [PATH or URL]  open an application on it\n       desk chromium|chrome [URL]  open an add-on browser\n       desk addon install chromium FILE|URL | install chrome | remove chromium|chrome\n       desk logs [NAME]  read the system logs (wifi, kernel, sshd, timers, a service...)\n       desk term [COMMAND]  open a terminal window on a running desktop\nLeave with the menu or Ctrl+Alt+Backspace.");
+            println!("usage: desk [COMMAND...]   start the desktop, with a terminal window per COMMAND\n       desk files|edit|calc|settings|browser [PATH or URL]  open an application on it\n       desk chromium|chrome [URL]  open an add-on browser\n       desk addon install NAME | remove NAME  add-ons, as Software does\n       desk logs [NAME]  read the system logs (wifi, kernel, sshd, timers, a service...)\n       desk term [COMMAND]  open a terminal window on a running desktop\nLeave with the menu or Ctrl+Alt+Backspace.");
             Ok(())
         }
         _ => {

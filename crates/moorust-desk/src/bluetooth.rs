@@ -60,6 +60,15 @@ pub fn question(line: &str) -> Option<String> {
     })
 }
 
+/// Found devices, the likely ones first: most advertisements in a busy room carry no
+/// name, so named ones lead, then keyboards and the like, then the nearest.
+fn most_likely_first(found: &mut [Row]) {
+    found.sort_by_key(|r| {
+        let input = matches!(r.what.as_str(), "keyboard" | "mouse" | "gamepad" | "input");
+        (r.name.is_empty(), !input, -r.state.parse::<i32>().unwrap_or(-127))
+    });
+}
+
 /// A device's button: the address first, which a name cannot imitate or push away.
 fn label(r: &Row) -> String {
     let state = if r.paired { r.state.clone() } else { format!("{} dBm", r.state) };
@@ -85,6 +94,8 @@ pub enum Act {
     Power(bool),
     Scan,
     Select(String),
+    /// The next screenful of devices.
+    More,
     Pair,
     Connect,
     Disconnect,
@@ -110,6 +121,8 @@ pub struct Page {
     paired: Vec<Row>,
     found: Vec<Row>,
     selected: Option<String>,
+    /// Which screenful of the list is shown.
+    page: usize,
     working: Option<mpsc::Receiver<Msg>>,
     /// The number to type on the keyboard being paired.
     passkey: Option<String>,
@@ -169,11 +182,19 @@ impl Page {
         (self.status, self.on) = adapter();
     }
 
-    fn rows(&self) -> Vec<&Row> {
+    fn all_rows(&self) -> Vec<&Row> {
         let mut rows: Vec<&Row> = self.paired.iter().collect();
         rows.extend(self.found.iter().filter(|f| !self.paired.iter().any(|p| p.addr == f.addr)));
-        rows.truncate(ROWS);
         rows
+    }
+
+    fn pages(&self) -> usize {
+        self.all_rows().len().div_ceil(ROWS).max(1)
+    }
+
+    fn rows(&self) -> Vec<&Row> {
+        let page = self.page.min(self.pages() - 1);
+        self.all_rows().into_iter().skip(page * ROWS).take(ROWS).collect()
     }
 
     pub fn items(&self, left: i32, width: i32) -> Vec<Item> {
@@ -187,6 +208,10 @@ impl Page {
         out.push(Item::Button(Rect { x: left, y: 36, w: 120, h: 24 }, if on { "Turn off" } else { "Turn on" }.into(), Act::Power(!on), ui::BUTTON));
         if on {
             out.push(Item::Button(Rect { x: left + 126, y: 36, w: 160, h: 24 }, if busy { "Working..." } else { "Search (10 s)" }.into(), Act::Scan, ui::BUTTON));
+        }
+        if self.pages() > 1 {
+            let label = format!("More {}/{}", self.page.min(self.pages() - 1) + 1, self.pages());
+            out.push(Item::Button(Rect { x: left + 292, y: 36, w: 130, h: 24 }, label, Act::More, ui::BUTTON));
         }
         out.push(Item::Text(Rect { x: left, y: 72, w: width, h: 18 }, "Paired devices first, then the ones found:".into()));
         for (i, r) in self.rows().iter().enumerate() {
@@ -225,6 +250,10 @@ impl Page {
             self.selected = Some(addr);
             return None;
         }
+        if act == Act::More {
+            self.page = (self.page + 1) % self.pages();
+            return None;
+        }
         if let Act::Confirm(yes) = act {
             if self.question.take().is_some() {
                 if let Some(a) = &self.answers {
@@ -244,7 +273,7 @@ impl Page {
             Act::Connect => (vec!["connect".into(), addr], "connecting..."),
             Act::Disconnect => (vec!["disconnect".into(), addr], "disconnecting..."),
             Act::Remove => (vec!["remove".into(), addr.clone()], "forgetting..."),
-            Act::Select(_) | Act::Confirm(_) => unreachable!(),
+            Act::Select(_) | Act::Confirm(_) | Act::More => unreachable!(),
         };
         let scan = act == Act::Scan;
         if act == Act::Remove {
@@ -305,6 +334,8 @@ impl Page {
                         Ok(text) if text.starts_with("LIST\n") => self.paired = parse(&text, true),
                         Ok(text) if scan => {
                             self.found = parse(&text, false);
+                            most_likely_first(&mut self.found);
+                            self.page = 0;
                             self.message = Some(format!("{} device(s) found", self.found.len()));
                             self.stale = true;
                         }
@@ -375,6 +406,18 @@ mod tests {
     fn rows_show_addresses() {
         let row = parse("ADDRESS\nAA:BB:CC:DD:EE:01  bredr  keyboard  -40  K380\n", false);
         assert_eq!(label(&row[0]), "AA:BB:CC:DD:EE:01  K380  (keyboard, -40 dBm)");
+    }
+
+    #[test]
+    fn named_and_near_devices_come_first() {
+        let mut rows = parse(
+            "ADDRESS\nAA:BB:CC:DD:EE:01  le-random  other  -40\nAA:BB:CC:DD:EE:02  bredr  computer  -80  PC\n\
+             AA:BB:CC:DD:EE:03  bredr  keyboard  -90  K380\nAA:BB:CC:DD:EE:04  le-public  other  -60  Buds\n",
+            false,
+        );
+        most_likely_first(&mut rows);
+        let order: Vec<&str> = rows.iter().map(|r| &r.addr[15..]).collect();
+        assert_eq!(order, ["03", "04", "02", "01"]);
     }
 
     #[test]

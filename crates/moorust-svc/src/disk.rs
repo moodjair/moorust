@@ -42,11 +42,24 @@ pub enum Level {
     Critical = 97,
 }
 
+/// The limits live in one place (/etc/health.conf, read once when svcd starts; the
+/// defaults are 90 and 97 percent).
+fn limits() -> &'static (u64, u64) {
+    static LIMITS: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+    LIMITS.get_or_init(|| {
+        let t = moorust_health::monitor::Thresholds::load();
+        (t.disk_full, t.disk_critical)
+    })
+}
+
 fn plain_level(percent: u64) -> Level {
-    match percent {
-        97.. => Level::Critical,
-        90.. => Level::Full,
-        _ => Level::Fine,
+    let (full, critical) = *limits();
+    if percent >= critical {
+        Level::Critical
+    } else if percent >= full {
+        Level::Full
+    } else {
+        Level::Fine
     }
 }
 
@@ -63,8 +76,8 @@ pub fn level(percent: u64, before: Level) -> Level {
 fn describe(level: Level) -> &'static str {
     match level {
         Level::Fine => "back to normal",
-        Level::Full => "almost full (90% or more used)",
-        Level::Critical => "nearly out of space (97% or more used)",
+        Level::Full => "almost full",
+        Level::Critical => "nearly out of space",
     }
 }
 

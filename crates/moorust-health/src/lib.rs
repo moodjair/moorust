@@ -3,6 +3,7 @@
 //! and a look at the ext4 superblock, so that damage after a power cut gets noticed.
 
 pub mod ext4;
+pub mod monitor;
 pub mod size;
 pub mod swap;
 

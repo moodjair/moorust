@@ -1640,6 +1640,7 @@ dependencies = [
  "hayro",
  "libc",
  "moorust-fetch",
+ "moorust-health",
  "moorust-picture",
  "moorust-sound",
  "moorust-users",
@@ -1763,6 +1764,7 @@ name = "moorust-svc"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "moorust-health",
 ]
 
 [[package]]

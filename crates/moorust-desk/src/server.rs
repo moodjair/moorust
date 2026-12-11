@@ -2523,7 +2523,7 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
             }
             state.battery = panel::battery();
             state.bluetooth = panel::bluetooth();
-            for note in warnings.news(state.session.is_some() && !state.screen_locked) {
+            for note in warnings.news(state.session.is_some() && !state.screen_locked, matches!(state.link, panel::Link::Wifi | panel::Link::Wired)) {
                 state.notify(note);
             }
             let home = state.session.as_ref().map(|s| s.user.home.clone());

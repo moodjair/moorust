@@ -29,14 +29,24 @@ pub const READY: &str = "/run/bluetooth.bridge";
 const QUIET: u64 = RATE as u64;
 const FRAMES: usize = 1024;
 
-/// Whether a stream of the loopback card is open, e.g. "pcm0p": device 0, playing.
-fn in_use(card: u32, stream: &str) -> bool {
-    fs::read_to_string(format!("/proc/asound/card{}/{}/sub0/status", card, stream)).is_ok_and(|s| open_status(&s))
+/// The loopback's two cables: what is played into device 0 and read from device 1, and
+/// the other way round.
+const FROM_BROWSER: u8 = 0;
+const TO_BROWSER: u8 = 1;
+
+/// Whether the browser's end of a cable is open. (The usual per-stream status files are
+/// not there in every kernel; the loopback's own are.)
+fn in_use(card: u32, cable: u8) -> bool {
+    let end = if cable == FROM_BROWSER { "Playback" } else { "Capture" };
+    fs::read_to_string(format!("/proc/asound/card{}/cable#{}", card, cable)).is_ok_and(|s| end_open(&s, end))
 }
 
-/// The text of a stream's status file: "closed", or its state and positions.
-fn open_status(text: &str) -> bool {
-    text.lines().any(|l| matches!(l.trim(), "state: RUNNING" | "state: PREPARED" | "state: DRAINING" | "state: XRUN"))
+/// A cable's file: for each substream "Cable N substream M:", then "inactive", or its
+/// state followed by "Playback" and "Capture", each with "inactive" below it when closed.
+/// Only the first substream is ever used.
+fn end_open(text: &str, end: &str) -> bool {
+    let mut lines = text.lines().map(str::trim).skip(1).take_while(|l| !l.starts_with("Cable "));
+    lines.any(|l| l == end) && lines.next().is_some_and(|l| l != "inactive")
 }
 
 /// Load the driver and give its card.
@@ -61,7 +71,7 @@ fn playback(card: u32, from: Pcm) {
     let mut out: Option<Output> = None;
     let mut retry = Instant::now();
     loop {
-        if !in_use(card, "pcm0p") {
+        if !in_use(card, FROM_BROWSER) {
             if std::mem::take(&mut reading) {
                 let _ = from.stop();
             }
@@ -113,7 +123,7 @@ fn capture(card: u32, to: Pcm) {
     let mut input: Option<Input> = None;
     let mut buf = vec![0i16; FRAMES * 2];
     loop {
-        if !in_use(card, "pcm0c") {
+        if !in_use(card, TO_BROWSER) {
             since = None;
             if input.take().is_some() {
                 let _ = to.stop();
@@ -174,10 +184,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn status_files_and_silence() {
-        assert!(!open_status("closed\n"));
-        assert!(open_status("state: RUNNING\nowner_pid   : 812\ntrigger_time: 61.5\n"));
-        assert!(!open_status("state: OPEN\n") && !open_status(""));
+    fn cable_files_and_silence() {
+        // As the kernel writes it: the browser plays, nothing records.
+        let playing = "Cable 0 substream 0:\n  valid: 1\n  running: 1\n  pause: 0\n  Playback\n    buffer_size:\t32768\n  Capture\n    inactive\nCable 0 substream 1:\n  inactive\n";
+        assert!(end_open(playing, "Playback") && !end_open(playing, "Capture"));
+        assert!(!end_open("Cable 1 substream 0:\n  inactive\nCable 1 substream 1:\n  valid: 1\n  Capture\n    buffer_size: 1\n", "Capture"));
+        assert!(!end_open("", "Playback"));
         assert!(silent(&[0, 1, -2]) && !silent(&[0, 40]));
     }
 }

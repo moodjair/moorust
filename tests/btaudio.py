@@ -111,8 +111,8 @@ def browser_audio():
         check('the page loads', reported('page=loaded'), vm.run('tail -30 /tmp/desk.log'))
         key('f2', wait=6 * SLOW)
         check('the page may start sound', reported('audio=started', 20), str(reports))
-        out = vm.run('cat /proc/asound/Loopback/pcm0p/sub0/status')
-        check('the browser plays into the loopback card', 'RUNNING' in out, out + vm.run('tail -30 /tmp/desk.log'))
+        out = vm.run('cat "/proc/asound/Loopback/cable#0"')
+        check('the browser plays into the loopback card', 'running: ' in out, out + vm.run('tail -30 /tmp/desk.log'))
         check('and its sound reaches the earbuds', grows(vm, '/tmp/buds.sbc'), vm.run('cat /tmp/at.log'))
         key('f4', wait=2 * SLOW)
         check('the page records the headset microphone', reported('mic=1000', 40), str(reports) + vm.run('cat /tmp/at.log; tail -30 /tmp/desk.log'))
@@ -121,6 +121,8 @@ def browser_audio():
         check('the recording ends and the music link is back', reported('mic=stopped', 20) and grows(vm, '/tmp/buds.sbc'), vm.run('cat /tmp/at.log'))
         out = until(vm, 'ls /run/bluetooth.route 2>/dev/null | wc -l', '\n0', 200 * SLOW)
         check('the earbuds go', '\n0' in out, out)
+        # The card of the VM starts muted.
+        vm.run('sound volume 60')
         # The card's input in the VM is silent, but the recording must run.
         reports.clear()
         key('f4', wait=2 * SLOW)

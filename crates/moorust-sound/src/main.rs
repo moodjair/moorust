@@ -1,11 +1,13 @@
 //! `sound`: the volume, and playing WAV files.
 
-use moorust_sound::{play, set, volume, wav, RATE};
+use moorust_sound::{controls, enable_mic, play, set, volume, wav, RATE};
 
 const USAGE: &str = "usage:
   sound volume            show it
   sound volume N|+N|-N    set it, in percent
   sound mute | unmute
+  sound controls          every switch and level of the sound card
+  sound mic               turn the microphone input on
   sound play FILE.wav
   sound test              a short tone";
 
@@ -33,6 +35,11 @@ fn run(args: &[&str]) -> Result<(), String> {
         }
         ["mute"] => set(None, Some(false)),
         ["unmute"] => set(None, Some(true)),
+        ["controls"] => {
+            controls().iter().for_each(|line| println!("{}", line));
+            Ok(())
+        }
+        ["mic"] => enable_mic(),
         ["play", file] => play(&wav::load(file)?),
         ["test"] => play(&tone()),
         _ => Err(USAGE.into()),

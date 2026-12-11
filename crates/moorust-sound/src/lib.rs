@@ -91,6 +91,40 @@ fn set_speakers(level: Option<i64>, on: Option<bool>) -> Result<(), String> {
     Ok(())
 }
 
+/// Every switch and level of every card, with its value: `card name = value (range)`.
+pub fn controls() -> Vec<String> {
+    let mut lines = Vec::new();
+    for card in cards() {
+        let Ok(mixer) = Mixer::open(card) else { continue };
+        for c in &mixer.controls {
+            let value = mixer.read(c).map_or_else(|e| e.to_string(), |v| v.to_string());
+            let range = if c.switch { String::new() } else { format!(" ({}..{})", c.low, c.high) };
+            lines.push(format!("{} {} = {}{}", card, c.name, value, range));
+        }
+    }
+    lines
+}
+
+/// Nothing else sets the card up for recording, and many start with the input shut: open
+/// the capture switches, and raise a capture level that is at its lowest.
+pub fn enable_mic() -> Result<(), String> {
+    let mut found = false;
+    for mixer in cards().into_iter().filter_map(|c| Mixer::open(c).ok()) {
+        for c in &mixer.controls {
+            let value = if c.name.ends_with("Capture Switch") {
+                1
+            } else if c.name.ends_with("Capture Volume") && mixer.read(c).is_ok_and(|v| v <= c.low) {
+                c.low + (c.high - c.low) * 3 / 4
+            } else {
+                continue;
+            };
+            mixer.write(c, value).map_err(|e| format!("{}: {}", c.name, e))?;
+            found = true;
+        }
+    }
+    if found { Ok(()) } else { Err("this sound card has no capture control".into()) }
+}
+
 /// The playback devices to try, speakers before a monitor's HDMI.
 fn devices() -> Vec<String> {
     let mut devices: Vec<String> = fs::read_dir("/dev/snd").into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("pcm") && n.ends_with('p')).collect();

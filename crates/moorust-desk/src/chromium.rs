@@ -19,6 +19,8 @@ pub const ROOT: &str = "/data/chromium";
 pub const CHROME: &str = "/data/google-chrome";
 /// The user's home inside; made anew at every start.
 const HOME: &str = "/home/user";
+/// The group the sound devices are lent to, for a browser started from a root session.
+const AUDIO_GROUP: u32 = 29;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Browser {
@@ -154,11 +156,22 @@ pub fn run(browser: Browser, url: Option<&str>) -> Result<(), String> {
         }
     }
 
+    // A root session's browser is nobody, who cannot open the sound devices: lend them to
+    // a group of the browser's own, for the speakers and the microphone.
+    let audio = if session_uid == 0 { AUDIO_GROUP } else { gid };
+    if session_uid == 0 {
+        for device in std::fs::read_dir("/dev/snd").into_iter().flatten().flatten() {
+            let path = device.path();
+            std::os::unix::fs::chown(&path, None, Some(AUDIO_GROUP)).and_then(|_| std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o660))).map_err(|e| format!("{}: {}", path.display(), e))?;
+        }
+    }
+    let _ = moorust_sound::enable_mic();
+
     // The sound library wants a group called "audio" for what programs playing at the same
-    // time share; the sound devices belong to whoever is logged in, so it is their group.
+    // time share: the group the sound devices belong to.
     let groups = std::fs::read_to_string("/etc/group").unwrap_or_default();
     let mut groups: String = groups.lines().filter(|l| !l.starts_with("audio:")).map(|l| format!("{}\n", l)).collect();
-    groups.push_str(&format!("audio:x:{}:\n", gid));
+    groups.push_str(&format!("audio:x:{}:\n", audio));
     std::fs::write(at("/run/group"), groups).map_err(|e| e.to_string())?;
     mount(&at("/run/group"), &at("/etc/group"), "none", libc::MS_BIND)?;
 
@@ -185,7 +198,7 @@ pub fn run(browser: Browser, url: Option<&str>) -> Result<(), String> {
     std::os::unix::fs::chroot(".").map_err(|e| format!("chroot: {}", e))?;
     std::env::set_current_dir(HOME).map_err(|e| e.to_string())?;
     // SAFETY: dropping privileges for good, groups first.
-    if unsafe { libc::setgroups(0, std::ptr::null()) != 0 || libc::setgid(gid) != 0 || libc::setuid(uid) != 0 } {
+    if unsafe { libc::setgroups(1, &audio) != 0 || libc::setgid(gid) != 0 || libc::setuid(uid) != 0 } {
         return Err(format!("cannot drop privileges: {}", std::io::Error::last_os_error()));
     }
     first_settings();

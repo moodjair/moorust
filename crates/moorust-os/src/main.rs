@@ -2,6 +2,7 @@
 
 mod gateway;
 mod apk;
+mod autobackup;
 mod backup;
 mod dev;
 mod disk;
@@ -24,6 +25,7 @@ const USAGE: &str = "usage:
   moorust dev install|claude|agy|status  Python, git, Node.js, Claude Code, Antigravity CLI
   moorust backup FILE.tar.gz             save accounts, settings and personal files
   moorust restore FILE.tar.gz            put them back
+  moorust autobackup status|run|list|verify|restore|set   scheduled backups to a stick or folder
   moorust disk format DEVICE ext4|fat32 [LABEL] --yes   ERASES a stick or partition
   moorust swap [status]                  swap in use, zram compression
   moorust swap zram 50%|2G|off           compressed swap in RAM (default 50%, at most 8 GB)
@@ -52,6 +54,7 @@ fn main() {
         Some("install") => install::run(rest),
         Some("backup") => backup::backup(rest),
         Some("restore") => backup::restore(rest),
+        Some("autobackup") => autobackup::run(rest),
         Some("update") => slots::update(rest),
         Some("pkg") => pkg::run(rest),
         Some("dev") => dev::run(rest),

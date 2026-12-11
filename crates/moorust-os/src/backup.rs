@@ -11,7 +11,7 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 
 /// What is kept, below `/`.
-const KEPT: [&str; 16] = [
+pub(crate) const KEPT: &[&str] = &[
     "etc/passwd",
     "etc/sudo.users",
     "etc/uid.last",
@@ -26,13 +26,22 @@ const KEPT: [&str; 16] = [
     "etc/desk.conf",
     "etc/TZ",
     "etc/pkg.list",
+    "etc/backup.conf",
+    "etc/update.conf",
+    "etc/health.conf",
+    "etc/moorust",
+    "etc/bluetooth",
     "root",
     "data/home",
+    // Add-on profiles (logins, bookmarks, settings), never the add-on programs themselves.
+    "data/browser-profile",
+    "data/chromium-profile",
+    "data/chrome-profile",
 ];
 
 /// Only entries inside the kept places, with no way up or around.
 fn wanted(path: &Path) -> bool {
-    path.components().all(|c| matches!(c, Component::Normal(_))) && KEPT.iter().chain(&["data/browser-profile", "data/chromium-profile", "data/chrome-profile"]).any(|k| path.starts_with(k))
+    path.components().all(|c| matches!(c, Component::Normal(_))) && KEPT.iter().any(|k| path.starts_with(k))
 }
 
 /// Add a tree; links are stored as links and never followed.
@@ -55,7 +64,7 @@ fn add<W: io::Write>(tar: &mut tar::Builder<W>, root: &Path, relative: &Path, sk
     Ok(())
 }
 
-fn write_backup(root: &Path, out: &Path) -> io::Result<u64> {
+pub(crate) fn write_backup(root: &Path, out: &Path) -> io::Result<u64> {
     // Written aside and renamed, so that a good backup is never half overwritten.
     let part = out.with_extension("part");
     let _ = fs::remove_file(&part);
@@ -69,7 +78,7 @@ fn write_backup(root: &Path, out: &Path) -> io::Result<u64> {
     let mut tar = tar::Builder::new(GzEncoder::new(BufWriter::new(file), Compression::fast()));
     tar.follow_symlinks(false);
     let mut count = 0;
-    for path in KEPT.iter().chain(&["data/browser-profile", "data/chromium-profile", "data/chrome-profile"]) {
+    for path in KEPT {
         add(&mut tar, root, Path::new(path), &skip, &mut count)?;
     }
     let mut writer = tar.into_inner()?.finish()?;
@@ -90,7 +99,7 @@ fn through_link(root: &Path, relative: &Path) -> bool {
 }
 
 /// Read all of a backup, to the checksum at its end, without writing anything.
-fn check_backup(from: impl Read) -> io::Result<()> {
+pub(crate) fn check_backup(from: impl Read) -> io::Result<()> {
     let mut archive = tar::Archive::new(GzDecoder::new(BufReader::new(from)));
     for entry in archive.entries()? {
         let mut entry = entry?;
@@ -106,7 +115,7 @@ fn check_backup(from: impl Read) -> io::Result<()> {
     Ok(())
 }
 
-fn read_backup(root: &Path, from: &Path) -> io::Result<u64> {
+pub(crate) fn read_backup(root: &Path, from: &Path) -> io::Result<u64> {
     // Nothing is touched until the whole backup has been read once.
     let mut file = fs::File::open(from)?;
     check_backup(&file).map_err(|e| io::Error::new(e.kind(), format!("the backup is damaged, nothing was changed: {}", e)))?;

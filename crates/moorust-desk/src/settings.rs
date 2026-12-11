@@ -40,7 +40,10 @@ const TIMER_WHEN: usize = 11;
 const TIMER_COMMAND: usize = 12;
 const PRINTER_NAME: usize = 13;
 const PRINTER_ADDRESS: usize = 14;
-const FIELDS: usize = 15;
+const AB_TARGET: usize = 15;
+const AB_TIME: usize = 16;
+const AB_KEEP: usize = 17;
+const FIELDS: usize = 18;
 
 /// Change one `key=value` of the user's settings, keeping the others.
 pub fn save_setting(key: &str, value: &str) -> Result<(), String> {
@@ -76,6 +79,12 @@ enum Do {
     Update,
     Backup,
     Restore,
+    AutoWhen(&'static str),
+    AutoSameDisk,
+    AutoUsb,
+    AutoSave,
+    AutoNow,
+    AutoRestore,
     Power(&'static str),
     PickTimer(String),
     TimerNow,
@@ -98,6 +107,8 @@ enum PrinterNews {
     Found(Result<Vec<print::mdns::Found>, String>),
     /// A short message and the lines to show under the list.
     Said(String, Vec<String>),
+    /// A message, and the page's own state to read again.
+    Reload(String),
 }
 
 /// A name for a found printer that `print add` takes: "HP LaserJet M110w (1A2B)" -> "hp-laserjet-m110w".
@@ -216,6 +227,10 @@ pub struct Settings {
     news: Option<(Sender<PrinterNews>, Receiver<PrinterNews>)>,
     waiting: usize,
     bt: crate::bluetooth::Page,
+    /// The Backup page: the schedule chosen (off, daily, weekly) and whether a backup on
+    /// the same disk as the data is accepted.
+    auto_when: String,
+    auto_same: bool,
 }
 
 fn side(i: usize) -> Rect {
@@ -282,13 +297,23 @@ impl Settings {
             }
             "Update" => output("/bin/moorust", &["status"]).lines().map(String::from).collect(),
             "Backup" => {
+                if self.fields[AB_TARGET].is_empty() {
+                    let conf = fs::read_to_string("/etc/backup.conf").unwrap_or_default();
+                    let value = |key: &str| conf.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix('=')).map(|v| v.trim().to_string());
+                    self.fields[AB_TARGET] = value("target").unwrap_or_else(|| "usb".into());
+                    self.fields[AB_TIME] = value("time").unwrap_or_else(|| "02:00".into());
+                    self.fields[AB_KEEP] = value("keep").unwrap_or_else(|| "7".into());
+                    self.auto_when = value("schedule").unwrap_or_else(|| "off".into());
+                    self.auto_same = value("same-disk").as_deref() == Some("yes");
+                }
                 if self.fields[FILE].is_empty() {
                     // A plugged in stick is the natural place.
                     let mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
                     let place = mounts.lines().filter_map(|l| l.split_whitespace().nth(1)).find(|p| p.starts_with("/media/")).unwrap_or("/data");
                     self.fields[FILE] = format!("{}/moorust-backup.tar.gz", place);
                 }
-                Vec::new()
+                // Where it goes, how many there are, how the last one went.
+                output("/bin/moorust", &["autobackup", "status"]).lines().map(String::from).collect()
             }
             "Sound" => {
                 let to = moorust_sound::bluetooth::device().map_or_else(|| "the speakers".into(), |name| format!("{} (Bluetooth)", name));
@@ -515,11 +540,28 @@ impl Settings {
                 text(&mut out, 246, "the old one comes back by itself.".into());
             }
             "Backup" => {
-                text(&mut out, 16, "Accounts, settings and personal files, in one file.".into());
-                text(&mut out, 34, "Best kept on a stick or another computer.".into());
-                out.push((Rect { x: LEFT, y: 66, w: W - LEFT - 16, h: 24 }, Widget::Field(FILE, false)));
-                button(&mut out, LEFT, 100, 150, "Back up", Do::Backup, ui::ACCENT);
-                button(&mut out, LEFT + 160, 100, 150, "Restore", Do::Restore, colour(self.armed.as_deref() == Some("restore")));
+                text(&mut out, 8, "Automatic backup: accounts, settings, homes, browser profiles.".into());
+                field(&mut out, 28, "Save to", AB_TARGET, false);
+                button(&mut out, LEFT + 412, 28, 80, "A stick", Do::AutoUsb, ui::BUTTON);
+                text(&mut out, 62, "When".into());
+                for (i, (label, what)) in [("Off", "off"), ("Daily", "daily"), ("Weekly", "weekly")].into_iter().enumerate() {
+                    button(&mut out, LEFT + 156 + i as i32 * 84, 58, 78, label, Do::AutoWhen(what), if self.auto_when == what { ui::ACCENT } else { ui::BUTTON });
+                }
+                field(&mut out, 88, "Time (HH:MM)", AB_TIME, false);
+                field(&mut out, 118, "Keep the last", AB_KEEP, false);
+                let same = if self.auto_same { "Same disk allowed: yes" } else { "Same disk allowed: no" };
+                button(&mut out, LEFT, 148, 250, same, Do::AutoSameDisk, if self.auto_same { ui::WARN } else { ui::BUTTON });
+                button(&mut out, LEFT, 178, 90, "Save", Do::AutoSave, ui::ACCENT);
+                button(&mut out, LEFT + 96, 178, 120, "Back up now", Do::AutoNow, ui::BUTTON);
+                button(&mut out, LEFT + 222, 178, 150, "Restore latest", Do::AutoRestore, colour(self.armed.as_deref() == Some("auto-restore")));
+                for (i, l) in self.lines.iter().skip(3).take(4).enumerate() {
+                    text(&mut out, 212 + i as i32 * 18, l.clone());
+                }
+                text(&mut out, 292, "A backup on the disk it protects is lost with it.".into());
+                text(&mut out, 316, "One file by hand (a stick or folder):".into());
+                out.push((Rect { x: LEFT, y: 336, w: W - LEFT - 16, h: 24 }, Widget::Field(FILE, false)));
+                button(&mut out, LEFT, 366, 150, "Back up", Do::Backup, ui::BUTTON);
+                button(&mut out, LEFT + 160, 366, 150, "Restore", Do::Restore, colour(self.armed.as_deref() == Some("restore")));
             }
             _ => {
                 text(&mut out, 16, "Press a button twice to confirm.".into());
@@ -529,7 +571,7 @@ impl Settings {
             }
         }
         // Changing the system takes an administrator's own password.
-        if !admin::am_root() && matches!(PAGES[self.page], "Time" | "Network" | "Bluetooth" | "Users" | "Timers" | "Printers") {
+        if !admin::am_root() && matches!(PAGES[self.page], "Time" | "Network" | "Bluetooth" | "Users" | "Timers" | "Printers" | "Backup") {
             field(&mut out, H - 72, "Your password", MINE, true);
         }
         out
@@ -575,7 +617,7 @@ impl Settings {
 
     fn act(&mut self, what: Do) {
         let mine = self.fields[MINE].clone();
-        if !matches!(what, Do::DeleteUser | Do::Power(_) | Do::Restore | Do::TimerRemove | Do::RemovePrinter) {
+        if !matches!(what, Do::DeleteUser | Do::Power(_) | Do::Restore | Do::AutoRestore | Do::TimerRemove | Do::RemovePrinter) {
             self.armed = None;
         }
         match what {
@@ -713,6 +755,46 @@ impl Settings {
                 }
                 self.armed = None;
                 self.in_terminal("restore", FILE);
+            }
+            Do::AutoWhen(when) => self.auto_when = when.into(),
+            Do::AutoSameDisk => self.auto_same = !self.auto_same,
+            Do::AutoUsb => self.fields[AB_TARGET] = "usb".into(),
+            Do::AutoSave => {
+                let f = |i: usize| self.fields[i].trim().to_string();
+                let (target, time, keep) = (format!("target={}", f(AB_TARGET)), format!("time={}", f(AB_TIME)), format!("keep={}", f(AB_KEEP)));
+                let (when, same) = (format!("schedule={}", self.auto_when), format!("same-disk={}", if self.auto_same { "yes" } else { "no" }));
+                let r = as_root(&mine, &["/bin/moorust", "autobackup", "set", &target, &when, &time, &keep, &same], "");
+                self.report(r.map(|_| String::new()), "backup settings saved");
+            }
+            Do::AutoNow => {
+                if mine.is_empty() && !admin::am_root() {
+                    self.message = "type your password below first".into();
+                    return;
+                }
+                self.message = "backing up...".into();
+                self.in_background(move || {
+                    let r = as_root(&mine, &["/bin/moorust", "autobackup", "run"], "");
+                    PrinterNews::Reload(match r {
+                        Ok(_) => "backup made and checked".into(),
+                        Err(e) => e.lines().last().unwrap_or("backup failed").to_string(),
+                    })
+                });
+            }
+            Do::AutoRestore => {
+                if self.armed.as_deref() != Some("auto-restore") {
+                    self.armed = Some("auto-restore".into());
+                    self.message = "press again: files of the same name are replaced".into();
+                    return;
+                }
+                self.armed = None;
+                self.message = "restoring...".into();
+                self.in_background(move || {
+                    let r = as_root(&mine, &["/bin/moorust", "autobackup", "restore"], "");
+                    PrinterNews::Reload(match r {
+                        Ok(_) => "restored; restart to apply the settings".into(),
+                        Err(e) => e.lines().last().unwrap_or("restore failed").to_string(),
+                    })
+                });
             }
             Do::Update => self.in_terminal("update", SOURCE),
             Do::PickTimer(name) => self.timer = name,
@@ -966,11 +1048,13 @@ impl App for Settings {
             }
         }
         let Some((_, rx)) = &self.news else { return changed };
+        let mut again = None;
         while let Ok(news) = rx.try_recv() {
             (self.waiting, changed) = (self.waiting.saturating_sub(1), true);
             match news {
                 PrinterNews::Found(Ok(found)) => (self.found, self.searching) = (found, false),
                 PrinterNews::Found(Err(e)) => (self.message, self.searching) = (e, false),
+                PrinterNews::Reload(said) => again = Some(said),
                 PrinterNews::Said(said, lines) => {
                     self.message = said;
                     if !lines.is_empty() {
@@ -978,6 +1062,10 @@ impl App for Settings {
                     }
                 }
             }
+        }
+        if let Some(said) = again {
+            self.reload();
+            self.message = said;
         }
         changed
     }

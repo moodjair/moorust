@@ -6,12 +6,16 @@ use std::fs;
 
 const FS_WARNING: &str = "/run/moorust/fs-warning";
 const DISK_WARNING: &str = "/run/moorust/disk-warning";
+/// Written by `moorust autobackup` when the last run failed (or went to the same disk).
+const BACKUP_WARNING: &str = "/run/moorust/backup-warning";
 
 #[derive(Default)]
 pub struct Warnings {
     fs_shown: bool,
     /// The disk level last shown (90 or 97); 0 when none.
     disk_level: u32,
+    /// The backup warning last shown, so that the same one is not shown again.
+    backup_shown: String,
 }
 
 impl Warnings {
@@ -42,6 +46,14 @@ impl Warnings {
             }
             // Space was freed: a later shortage is news again.
             Err(_) => self.disk_level = 0,
+        }
+        match fs::read_to_string(BACKUP_WARNING) {
+            Ok(text) if text.trim() != self.backup_shown => {
+                self.backup_shown = text.trim().to_string();
+                out.push(self.backup_shown.clone());
+            }
+            Ok(_) => {}
+            Err(_) => self.backup_shown.clear(),
         }
         out
     }

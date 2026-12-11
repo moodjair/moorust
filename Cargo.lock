@@ -1648,6 +1648,7 @@ dependencies = [
  "vte",
  "wayland-client",
  "wayland-protocols",
+ "wayland-scanner",
  "wayland-server",
 ]
 

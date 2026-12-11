@@ -16,6 +16,7 @@ use wayland_server::protocol::{
 use wayland_server::{Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, New, Resource};
 
 mod history;
+mod kdedeco;
 mod menu;
 mod osk;
 mod cliphist;
@@ -2313,11 +2314,12 @@ impl Dispatch<xdg_surface::XdgSurface, wl_surface::WlSurface> for State {
 }
 
 impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
-    fn request(state: &mut Self, _: &Client, toplevel: &xdg_toplevel::XdgToplevel, request: xdg_toplevel::Request, _: &(), _: &DisplayHandle, _: &mut DataInit<'_, Self>) {
+    fn request(state: &mut Self, client: &Client, toplevel: &xdg_toplevel::XdgToplevel, request: xdg_toplevel::Request, _: &(), dh: &DisplayHandle, _: &mut DataInit<'_, Self>) {
         match request {
             xdg_toplevel::Request::SetTitle { title } => {
                 if let Some(w) = state.windows.iter_mut().find(|w| &w.toplevel == toplevel) {
-                    w.title = title;
+                    let environ = client.get_credentials(dh).ok().and_then(|c| std::fs::read(format!("/proc/{}/environ", c.pid)).ok()).unwrap_or_default();
+                    w.title = x11_title(title, &environ);
                     state.dirty = true;
                 }
             }
@@ -2366,6 +2368,15 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
         state.held = false;
         state.dirty = true;
     }
+}
+
+/// The title Xwayland gives the one window it shows ("Xwayland on :10") says nothing: the
+/// script that starts it names the program in MOORUST_TITLE, and that is the title.
+fn x11_title(title: String, environ: &[u8]) -> String {
+    if !title.starts_with("Xwayland on ") {
+        return title;
+    }
+    environ.split(|&b| b == 0).find_map(|v| v.strip_prefix(b"MOORUST_TITLE=")).map(|t| String::from_utf8_lossy(t).into_owned()).filter(|t| !t.is_empty()).unwrap_or_else(|| "X11 program".into())
 }
 
 pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
@@ -2598,4 +2609,27 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
     }
     let _ = std::fs::remove_file(SOCKET);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xwayland_window_is_named_after_its_program() {
+        let env = b"HOME=/root\0MOORUST_TITLE=VLC media player\0PATH=/bin\0";
+        assert_eq!(x11_title("Xwayland on :10".into(), env), "VLC media player");
+        assert_eq!(x11_title("Xwayland on :10".into(), b"HOME=/\0"), "X11 program");
+        assert_eq!(x11_title("Notes".into(), env), "Notes");
+    }
+
+    #[test]
+    fn a_wide_window_opens_within_the_screen() {
+        // The Xwayland screen of OnlyOffice and VLC is 1200x700; the screen here 1024x768.
+        let room = (1024, 768 - PANEL_H - TITLE_H);
+        let size = touch::fit((1200, 700), room).unwrap();
+        assert_eq!(size, (1024, 700));
+        let (x, y) = touch::placed((60, 60), size, (1024, 768), TITLE_H, PANEL_H);
+        assert!(x + size.0 <= 1024 && y + size.1 <= 768 - PANEL_H);
+    }
 }

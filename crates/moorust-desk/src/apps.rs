@@ -86,7 +86,8 @@ pub const APPS: [App; 5] = [
         source: Source::Debian,
         program: "/usr/bin/remmina",
         args: &[],
-        env: &[("GDK_BACKEND", "wayland")],
+        // GTK 3 draws its own title bar unless told the desktop does.
+        env: &[("GDK_BACKEND", "wayland"), ("GTK_CSD", "0")],
         command: Some("remmina"),
     },
     App {
@@ -123,16 +124,32 @@ pub const APPS: [App; 5] = [
 const ARTCRAFT_KEY: &str = include_str!("../../../scripts/keys/artcraft.asc");
 const ARTCRAFT: &str = "https://github.com/storytold/craft-launcher/releases/latest/download";
 
-/// OnlyOffice has no Wayland support: it gets an X server of its own, shown as one window.
+/// OnlyOffice and VLC have no Wayland support: each gets an X server of its own, shown as
+/// one window. The window manager inside draws nothing around the program and gives it all
+/// of the screen (so the desktop's title bar is the only one, and no black frame is left);
+/// MOORUST_TITLE is what the desktop names the window after (Xwayland says "Xwayland on :10").
 const X11: &str = r#"#!/bin/sh
 n=10
 while [ -e /tmp/.X11-unix/X$n ]; do n=$((n+1)); done
+case "$1" in
+    vlc) export MOORUST_TITLE="VLC media player" ;;
+    onlyoffice-desktopeditors) export MOORUST_TITLE="ONLYOFFICE" ;;
+    *) export MOORUST_TITLE="$1" ;;
+esac
+cat > /tmp/openbox-rc.xml <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<openbox_config xmlns="http://openbox.org/3.4/rc">
+  <applications>
+    <application class="*" type="normal"><decor>no</decor><maximized>yes</maximized></application>
+  </applications>
+</openbox_config>
+EOF
 Xwayland :$n -nolisten tcp -geometry 1200x700 &
 x=$!
 export DISPLAY=:$n QT_QPA_PLATFORM=xcb
 i=0
 while [ ! -S /tmp/.X11-unix/X$n ] && [ $i -lt 100 ]; do sleep 0.2; i=$((i+1)); done
-openbox &
+openbox --config-file /tmp/openbox-rc.xml &
 "$@"
 kill $x
 "#;

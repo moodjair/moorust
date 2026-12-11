@@ -404,6 +404,33 @@ impl State {
         win.xdg.configure(serial);
     }
 
+    /// The room for a window's content: the screen less the panel and the title bar.
+    fn room(&self) -> (i32, i32) {
+        (self.screen.0, self.screen.1 - PANEL_H - TITLE_H)
+    }
+
+    /// What a window is given back after being maximized: never larger than the screen.
+    fn remembered(&self, x: i32, y: i32, w: i32, h: i32) -> (i32, i32, i32, i32) {
+        let (w, h) = touch::fit((w, h), self.room()).unwrap_or((w, h));
+        let (x, y) = touch::placed((x, y), (w, h), self.screen, TITLE_H, PANEL_H);
+        (x, y, w, h)
+    }
+
+    /// A window that opens wider or taller than the screen is asked for a size that fits
+    /// and put where its right edge shows. It can still be resized afterwards.
+    fn fit_new(&mut self, i: usize) {
+        let size = Self::size_of(&self.windows[i].surface);
+        let mut size = size;
+        if let Some(fit) = touch::fit(size, self.room()) {
+            if !self.windows[i].fixed {
+                self.ask_size(i, fit.0, fit.1);
+            }
+            size = fit;
+        }
+        let w = &mut self.windows[i];
+        (w.x, w.y) = touch::placed((w.x, w.y), size, self.screen, TITLE_H, PANEL_H);
+    }
+
     fn toggle_maximized(&mut self, i: usize) {
         if self.windows[i].fixed {
             return;
@@ -412,6 +439,7 @@ impl State {
         self.settle = None;
         let (ww, wh) = Self::size_of(&self.windows[i].surface);
         let screen = self.screen;
+        let remembered = self.remembered(self.windows[i].x, self.windows[i].y, ww, wh);
         let w = &mut self.windows[i];
         let (width, height) = match w.restore.take() {
             Some((x, y, width, height)) => {
@@ -419,7 +447,7 @@ impl State {
                 (width, height)
             }
             None => {
-                w.restore = Some((w.x, w.y, ww, wh));
+                w.restore = Some(remembered);
                 (w.x, w.y) = (0, TITLE_H);
                 (screen.0, screen.1 - PANEL_H - TITLE_H)
             }
@@ -439,8 +467,9 @@ impl State {
         }
         let (ww, wh) = Self::size_of(&self.windows[i].surface);
         let (width, height) = (self.screen.0 / 2, self.screen.1 - PANEL_H - TITLE_H);
+        let remembered = self.remembered(self.windows[i].x, self.windows[i].y, ww, wh);
         let w = &mut self.windows[i];
-        w.restore.get_or_insert((w.x, w.y, ww, wh));
+        w.restore.get_or_insert(remembered);
         (w.x, w.y) = (if side == 0 { 0 } else { width }, TITLE_H);
         self.ask_size(i, width, height);
     }
@@ -2137,6 +2166,7 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for State {
                             // It shows up where the user is now, even if they switched
                             // while it was starting.
                             state.windows[i].desk = state.ext.desks.current;
+                            state.fit_new(i);
                             state.raise(i);
                         }
                     }
@@ -2293,9 +2323,19 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
             }
             xdg_toplevel::Request::Move { .. } => state.client_move(toplevel, None),
             xdg_toplevel::Request::Resize { edges, .. } => state.client_move(toplevel, Some(u32::from(edges) as u8 & 15)),
-            xdg_toplevel::Request::SetMaximized | xdg_toplevel::Request::UnsetMaximized | xdg_toplevel::Request::SetFullscreen { .. } | xdg_toplevel::Request::UnsetFullscreen => {
+            xdg_toplevel::Request::SetMaximized | xdg_toplevel::Request::SetFullscreen { .. } => {
                 if let Some(i) = state.windows.iter().position(|w| &w.toplevel == toplevel) {
-                    state.toggle_maximized(i);
+                    // Asking for what it already is changes nothing (it would be undone).
+                    if state.windows[i].restore.is_none() {
+                        state.toggle_maximized(i);
+                    }
+                }
+            }
+            xdg_toplevel::Request::UnsetMaximized | xdg_toplevel::Request::UnsetFullscreen => {
+                if let Some(i) = state.windows.iter().position(|w| &w.toplevel == toplevel) {
+                    if state.windows[i].restore.is_some() {
+                        state.toggle_maximized(i);
+                    }
                 }
             }
             xdg_toplevel::Request::SetMinimized => {

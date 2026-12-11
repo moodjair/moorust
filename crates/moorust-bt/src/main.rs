@@ -464,10 +464,12 @@ fn pair(addr: Addr) -> Result<(), String> {
     log(&format!("{}: paired (saved as {})", addr, id));
     println!("bt: paired with {}", id);
     if !eir::is_input(&device.what) && device.what != "other" && device.what != "audio" {
-        println!("bt: paired, but MooRust cannot use this {}: only keyboards, mice, game controllers and headphones or speakers", device.what);
+        println!("bt: paired, but this {} is {}", device.what, daemon::NOT_USABLE);
     } else {
         match daemon::ask(&format!("connect {}", id)) {
             Some(Ok(t)) => println!("bt: {}", t),
+            // Nothing to wake it for.
+            Some(Err(e)) if e.starts_with(daemon::NOT_USABLE) => println!("bt: paired, but {}", e),
             Some(Err(e)) => println!("bt: paired, but not connected: {}\nbt: wake it and run: bt connect {}", e, id),
             None => println!("bt: the Bluetooth daemon is not running (bt on starts it)"),
         }

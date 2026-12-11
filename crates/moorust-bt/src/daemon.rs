@@ -29,7 +29,7 @@ use crate::{hog, sdp};
 
 pub const STATUS: &str = "/run/bluetooth.status";
 pub const SOCKET: &str = "/run/bluetooth.sock";
-const NOT_USABLE: &str = "MooRust cannot use this device: only keyboards, mice, game controllers and headphones or speakers";
+pub const NOT_USABLE: &str = "not usable: MooRust takes keyboards, mice, gamepads, headphones and speakers";
 
 type Reply = mpsc::Sender<Result<String, String>>;
 
@@ -595,7 +595,8 @@ fn handle(state: &State, line: &str) -> Result<String, String> {
                 try_command(&mut m, "add device", mgmt::ADD_DEVICE, index, &p);
                 let (tx, rx) = mpsc::channel();
                 start_gatt(state, addr, device.kind, Some(tx));
-                rx.recv_timeout(Duration::from_secs(60)).unwrap_or_else(|_| Ok("waiting for the device: it connects when it wakes up".into()))
+                let r = rx.recv_timeout(Duration::from_secs(60)).unwrap_or_else(|_| Ok("waiting for the device: it connects when it wakes up".into()));
+                r.map_err(|e| if device.what == "other" && e == sdp::NO_HID { NOT_USABLE.into() } else { e })
             } else if lock(state).sessions.contains(&addr) {
                 Ok("already connected".into())
             } else {

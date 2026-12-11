@@ -18,6 +18,7 @@ use wayland_server::{Client, DataInit, Dispatch, Display, DisplayHandle, GlobalD
 mod history;
 mod osk;
 mod cliphist;
+mod cursors;
 mod dnd;
 mod primary;
 mod proto;
@@ -2054,14 +2055,7 @@ impl State {
         if self.draw_cursor(c) {
             return;
         }
-        // The mouse pointer: an arrow with a dark edge.
-        for row in 0..17 {
-            let width = if row < 12 { row + 1 } else { 17 - row };
-            c.fill(px, py + row, width, 1, 0x000000);
-            if width > 2 && row < 15 {
-                c.fill(px + 1, py + row, width - 2, 1, 0xffffff);
-            }
-        }
+        cursors::draw(c, px, py, &cursors::ARROW, cursors::Turn::None);
     }
 
     fn send_frames(&mut self) {

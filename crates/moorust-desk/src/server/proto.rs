@@ -401,6 +401,7 @@ pub(super) fn blit(c: &mut Canvas, x: i32, y: i32, px: &[u32], w: i32, h: i32, a
 /// Our own drawing of the named cursors; false for the ones that are just the arrow.
 pub(super) fn draw_shape(c: &mut Canvas, x: i32, y: i32, shape: wp_cursor_shape_device_v1::Shape) -> bool {
     use wp_cursor_shape_device_v1::Shape as S;
+    use super::cursors::{self as art, draw, Turn};
     let (b, w) = (0x000000, 0xffffff);
     let line = |c: &mut Canvas, x0: i32, y0: i32, x1: i32, y1: i32| {
         let n = (x1 - x0).abs().max((y1 - y0).abs()).max(1);
@@ -414,46 +415,16 @@ pub(super) fn draw_shape(c: &mut Canvas, x: i32, y: i32, shape: wp_cursor_shape_
         }
     };
     match shape {
-        S::Text | S::VerticalText => {
-            c.fill(x - 1, y - 9, 3, 19, b);
-            c.fill(x - 4, y - 10, 9, 3, b);
-            c.fill(x - 4, y + 8, 9, 3, b);
-            c.fill(x, y - 8, 1, 17, w);
-            c.fill(x - 3, y - 9, 7, 1, w);
-            c.fill(x - 3, y + 9, 7, 1, w);
-        }
-        S::EwResize | S::EResize | S::WResize | S::ColResize => {
-            line(c, x - 9, y, x + 9, y);
-            line(c, x - 9, y, x - 5, y - 4);
-            line(c, x - 9, y, x - 5, y + 4);
-            line(c, x + 9, y, x + 5, y - 4);
-            line(c, x + 9, y, x + 5, y + 4);
-        }
-        S::NsResize | S::NResize | S::SResize | S::RowResize => {
-            line(c, x, y - 9, x, y + 9);
-            line(c, x, y - 9, x - 4, y - 5);
-            line(c, x, y - 9, x + 4, y - 5);
-            line(c, x, y + 9, x - 4, y + 5);
-            line(c, x, y + 9, x + 4, y + 5);
-        }
-        S::NwseResize | S::NwResize | S::SeResize => {
-            line(c, x - 7, y - 7, x + 7, y + 7);
-            line(c, x - 7, y - 7, x - 7, y - 2);
-            line(c, x - 7, y - 7, x - 2, y - 7);
-            line(c, x + 7, y + 7, x + 7, y + 2);
-            line(c, x + 7, y + 7, x + 2, y + 7);
-        }
-        S::NeswResize | S::NeResize | S::SwResize => {
-            line(c, x + 7, y - 7, x - 7, y + 7);
-            line(c, x + 7, y - 7, x + 7, y - 2);
-            line(c, x + 7, y - 7, x + 2, y - 7);
-            line(c, x - 7, y + 7, x - 7, y + 2);
-            line(c, x - 7, y + 7, x - 2, y + 7);
-        }
-        S::Move | S::AllScroll | S::Grab | S::Grabbing => {
-            line(c, x - 9, y, x + 9, y);
-            line(c, x, y - 9, x, y + 9);
-        }
+        S::Text => draw(c, x, y, &art::TEXT, Turn::None),
+        S::VerticalText => draw(c, x, y, &art::TEXT, Turn::Side),
+        S::EwResize | S::EResize | S::WResize | S::ColResize => draw(c, x, y, &art::SIDEWAYS, Turn::None),
+        S::NsResize | S::NResize | S::SResize | S::RowResize => draw(c, x, y, &art::SIDEWAYS, Turn::Side),
+        S::NwseResize | S::NwResize | S::SeResize => draw(c, x, y, &art::DIAGONAL, Turn::None),
+        S::NeswResize | S::NeResize | S::SwResize => draw(c, x, y, &art::DIAGONAL, Turn::Mirror),
+        S::Move | S::AllScroll => draw(c, x, y, &art::MOVE, Turn::None),
+        S::Grab => draw(c, x, y, &art::GRAB, Turn::None),
+        S::Grabbing => draw(c, x, y, &art::GRABBING, Turn::None),
+        S::Pointer => draw(c, x, y, &art::HAND, Turn::None),
         S::Crosshair | S::Cell => {
             line(c, x - 8, y, x + 8, y);
             line(c, x, y - 8, x, y + 8);
@@ -469,13 +440,6 @@ pub(super) fn draw_shape(c: &mut Canvas, x: i32, y: i32, shape: wp_cursor_shape_
             c.circle(x + 8, y + 8, 8, 0xd25454);
             c.circle(x + 8, y + 8, 5, w);
             line(c, x + 4, y + 4, x + 12, y + 12);
-        }
-        S::Pointer => {
-            // A hand: a finger and a palm.
-            c.fill(x - 2, y - 1, 6, 9, b);
-            c.fill(x - 1, y, 4, 8, w);
-            c.fill(x - 6, y + 6, 15, 11, b);
-            c.fill(x - 5, y + 7, 13, 9, w);
         }
         _ => return false,
     }

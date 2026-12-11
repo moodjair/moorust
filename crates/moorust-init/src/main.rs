@@ -305,8 +305,13 @@ fn spawn_console_shell() -> Option<Child> {
         // The console login, its shell and the desktop all use UTF-8 text.
         .env("LANG", "C.UTF-8")
         .stdin(input)
-        .stdout(output)
-        .stderr(tty);
+        .stdout(output);
+    // The screen is the desktop's: what it and its programs complain about goes to a log
+    // (somewhere it can still be read after a window went missing).
+    match fs::OpenOptions::new().create(true).append(true).open("/var/log/desk.log") {
+        Ok(log) if desktop => cmd.stderr(log),
+        _ => cmd.stderr(tty),
+    };
     // SAFETY: only async-signal-safe syscalls run between fork and exec.
     unsafe {
         cmd.pre_exec(|| {

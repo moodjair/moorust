@@ -291,6 +291,11 @@ pub fn suits(profile: &Profile, security: Security) -> bool {
     )
 }
 
+/// Errors that a fresh scan can cure: ENOENT and EINVAL.
+fn stale(error: &str) -> bool {
+    error.ends_with("(os error 2)") || error.ends_with("(os error 22)")
+}
+
 pub fn connect(wifi: &mut Wireless, network: &Network, profile: &Profile) -> Result<Link, Failure> {
     if !suits(profile, network.security) {
         return Err(failure(format!(
@@ -324,9 +329,19 @@ pub fn connect(wifi: &mut Wireless, network: &Network, profile: &Profile) -> Res
     std::thread::sleep(Duration::from_millis(200));
     // Forget events about the old connection.
     wifi.events(Duration::ZERO);
-    match &sae {
-        Some(login) => wifi.authenticate_sae(network, 1, 0, &login.sae.commit(&[])).map_err(failure)?,
-        None => wifi.connect(network, rsn.as_ref()).map_err(failure)?,
+    let begin = |wifi: &mut Wireless| match &sae {
+        Some(login) => wifi.authenticate_sae(network, 1, 0, &login.sae.commit(&[])),
+        None => wifi.connect(network, rsn.as_ref()),
+    };
+    if let Err(first) = begin(wifi) {
+        // The kernel forgets an access point it has not heard from lately (no such
+        // entry), or still holds the last attempt (invalid argument): look again.
+        if !stale(&first) {
+            return Err(failure(first));
+        }
+        wifi.disconnect();
+        wifi.scan(Some(&network.ssid)).map_err(failure)?;
+        begin(wifi).map_err(failure)?;
     }
     let mut link = Link {
         bssid: network.bssid,

@@ -292,7 +292,12 @@ struct State {
 struct Quiet;
 impl ClientData for Quiet {
     fn initialized(&self, _: ClientId) {}
-    fn disconnected(&self, _: ClientId, _: DisconnectReason) {}
+    fn disconnected(&self, _: ClientId, reason: DisconnectReason) {
+        // A program closing is ordinary; one thrown out for breaking the protocol is not.
+        if let DisconnectReason::ProtocolError(error) = reason {
+            eprintln!("desk: a program was disconnected: {:?}", error);
+        }
+    }
 }
 
 impl State {
@@ -394,6 +399,7 @@ impl State {
     }
 
     fn ask_size(&mut self, i: usize, w: i32, h: i32) {
+        eprintln!("desk: asking window {} for {}x{} at {},{}", i, w, h, self.windows[i].x, self.windows[i].y);
         let serial = self.serial();
         let win = &self.windows[i];
         win.toplevel.configure(w, h, Vec::new());
@@ -2186,6 +2192,14 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for State {
                 drop(pending);
                 if let Some(buffer) = attached {
                     let image = buffer.as_ref().and_then(copy_buffer).unwrap_or_default();
+                    // A window with no picture is not shown at all: say why it went.
+                    if let (0, Some(b)) = (image.0, buffer.as_ref().and_then(|b| b.data::<BufferData>())) {
+                        let have = b.pool.map.lock().map_or(0, |m| if m.0.is_null() { 0 } else { m.1 });
+                        eprintln!(
+                            "desk: unusable buffer {}x{} stride {} offset {}: mapped {} bytes, file {} bytes",
+                            b.width, b.height, b.stride, b.offset, have, Pool::real_size(&b.pool.fd)
+                        );
+                    }
                     let alpha = buffer.as_ref().and_then(|b| b.data::<BufferData>()).is_some_and(|b| b.alpha);
                     data.alpha.store(alpha, std::sync::atomic::Ordering::Relaxed);
                     let first = Self::size_of(surface).0 == 0 && image.0 > 0;

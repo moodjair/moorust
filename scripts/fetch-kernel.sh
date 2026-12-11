@@ -23,7 +23,7 @@ WANTED="virtio_pci virtio_net virtio_blk virtio_scsi
     evdev psmouse virtio_input hid_multitouch i2c_hid_acpi
     zram ext4 overlay vfat exfat ntfs3 nls_cp437 nls_ascii nls_iso8859_1 nls_utf8 isofs
     nf_tables nft_ct nft_nat nft_masq nft_chain_nat
-    simpledrm bochs virtio_gpu
+    simpledrm bochs virtio_gpu i915
     af_packet rfkill cfg80211 mac80211 ccm cmac gcm ctr ghash_generic
     rtw89_8852au rtw89_8852bu rtw89_8851bu
     iwlwifi iwlmvm
@@ -103,6 +103,7 @@ if grep -q 'cfg80211' "$WORK/order"; then
     done
     for entry in "linux-firmware-rtw89:lib/firmware/rtw89/rtw885[12]*" \
         "linux-firmware-intel:$intel" \
+        "linux-firmware-i915:lib/firmware/i915/kbl_dmc*" \
         "wireless-regdb:lib/firmware/regulatory.db*"; do
         name="${entry%%:*}"
         patterns="${entry#*:}"

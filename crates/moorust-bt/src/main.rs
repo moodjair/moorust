@@ -1,11 +1,13 @@
 //! `bt`: Bluetooth keyboards, mice, game controllers, headphones and speakers, without
 //! BlueZ. The kernel does the radio work; we talk to it through its management interface
 //! (pairing, keys), L2CAP + HIDP (classic HID), GATT + uhid (LE HID), AVDTP with SBC
-//! (A2DP, listening) and the Hands-Free Profile (a headset's microphone).
+//! (A2DP, listening), the Hands-Free Profile (a headset's microphone) and AVRCP (its
+//! buttons).
 
 mod a2dp;
 mod att;
 mod avdtp;
+mod avrcp;
 mod bridge;
 mod daemon;
 mod eir;
@@ -42,7 +44,8 @@ const USAGE: &str = "usage:
   bt audio-test FILE [SECONDS [AFTER]]
                             no radio: take sound as the earbuds would, SBC into FILE
                             (their microphone hears 1 kHz; the voice link's sound
-                            goes into FILE.voice);
+                            goes into FILE.voice; a word in FILE.tap taps their
+                            buttons: play, next, previous, up, down);
                             browsers stay served for AFTER seconds once they are gone
 Logs: /var/log/bluetooth.log";
 
@@ -283,6 +286,10 @@ fn audio_test(file: &str, seconds: u64, after: u64) -> Result<(), String> {
     let mut voice = fs::File::create(&voice_file).map_err(|e| format!("{}: {}", voice_file, e))?;
     let (rfcomm, their_rfcomm) = a2dp::socket_pair()?;
     let (voice_links, their_voice_links) = std::sync::mpsc::channel();
+    let (buttons, their_buttons) = a2dp::socket_pair()?;
+    // The daemon loads this at its start; the buttons need it here too.
+    let _ = std::process::Command::new("/bin/modprobe").args(["-q", "uhid"]).status();
+    let taps = format!("{}.tap", file);
     let result = std::thread::scope(|scope| {
         scope.spawn(|| hfp::fake_headset(their_rfcomm, their_voice_links, &mut voice, &sink_stop));
         let open_sco = Box::new(move || {
@@ -297,6 +304,12 @@ fn audio_test(file: &str, seconds: u64, after: u64) -> Result<(), String> {
             }
         });
         scope.spawn(|| a2dp::fake_sink(their_signalling, their_media, &mut record, &sink_stop));
+        scope.spawn(|| avrcp::fake_buttons(their_buttons, &taps, &sink_stop));
+        scope.spawn(move || {
+            if let Err(e) = avrcp::run(buttons, "audio-test", hub_ref, stop_ref) {
+                println!("bt: buttons: {}", e);
+            }
+        });
         scope.spawn(|| {
             std::thread::sleep(Duration::from_secs(seconds));
             stop.store(true, Ordering::Relaxed);

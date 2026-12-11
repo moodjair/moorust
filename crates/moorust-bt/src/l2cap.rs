@@ -21,6 +21,8 @@ pub const PSM_HID_CONTROL: u16 = 17;
 pub const PSM_HID_INTERRUPT: u16 = 19;
 /// Audio and video streams (AVDTP): the signalling channel, then the media channel.
 pub const PSM_AVDTP: u16 = 25;
+/// Remote control (AVCTP): the earbuds' buttons.
+pub const PSM_AVCTP: u16 = 23;
 /// The fixed channel of the attribute protocol (GATT) on LE links.
 pub const CID_ATT: u16 = 4;
 

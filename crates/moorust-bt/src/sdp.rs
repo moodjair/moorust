@@ -2,7 +2,7 @@
 //! for its HID record, whose report descriptor tells the kernel what its reports mean,
 //! and for its PnP record (vendor and product, which drivers match on); a headset for
 //! the channel of its hands-free service. Answering (paired devices only): what we offer
-//! a headset, an audio source and a hands-free audio gateway.
+//! a headset, an audio source, a hands-free audio gateway and remote control.
 
 use std::os::fd::AsRawFd;
 use std::time::Duration;
@@ -250,7 +250,7 @@ struct Record {
     attributes: Vec<(u16, Vec<u8>)>,
 }
 
-fn records(rfcomm_channel: u8) -> [Record; 2] {
+fn records(rfcomm_channel: u8) -> [Record; 4] {
     let record = |handle: u32, uuids: Vec<u16>, rest: Vec<(u16, Vec<u8>)>| {
         let mut h = vec![0x0a];
         h.extend(handle.to_be_bytes());
@@ -277,6 +277,21 @@ fn records(rfcomm_channel: u8) -> [Record; 2] {
             (0x0004, seq(&[seq(&[uuid(0x0100), uint16(0x0019)]), seq(&[uuid(0x0019), uint16(0x0103)])])),
             (0x0009, seq(&[seq(&[uuid(0x110D), uint16(0x0103)])])),
             (0x0311, uint16(1)),
+        ]),
+        // Remote control target (AVRCP 1.4, AVCTP on PSM 23): play, pause and so on.
+        record(0x10002, vec![0x110C, 0x0100, 0x0017, 0x1002, 0x110E], vec![
+            (0x0001, seq(&[uuid(0x110C)])),
+            (0x0004, seq(&[seq(&[uuid(0x0100), uint16(0x0017)]), seq(&[uuid(0x0017), uint16(0x0103)])])),
+            (0x0009, seq(&[seq(&[uuid(0x110E), uint16(0x0104)])])),
+            // Category 1: a player.
+            (0x0311, uint16(1)),
+        ]),
+        // And controller of their volume (category 2: an amplifier).
+        record(0x10003, vec![0x110E, 0x110F, 0x0100, 0x0017, 0x1002], vec![
+            (0x0001, seq(&[uuid(0x110E), uuid(0x110F)])),
+            (0x0004, seq(&[seq(&[uuid(0x0100), uint16(0x0017)]), seq(&[uuid(0x0017), uint16(0x0103)])])),
+            (0x0009, seq(&[seq(&[uuid(0x110E), uint16(0x0104)])])),
+            (0x0311, uint16(2)),
         ]),
     ]
 }
@@ -378,7 +393,7 @@ fn answer_params(kind: u8, params: &[u8], all: &[Record], room: usize) -> Result
             let (pattern, rest) = element(params).ok_or(BAD_SYNTAX)?;
             let most = two(rest)?;
             let found = matching(all, &pattern).ok_or(BAD_SYNTAX)?;
-            // We have two records: they always fit in one answer.
+            // We have four records: their handles always fit in one answer.
             let handles: Vec<u8> = found.iter().take(most).flat_map(|r| r.handle.to_be_bytes()).collect();
             let count = (handles.len() / 4) as u16;
             Ok([&count.to_be_bytes()[..], &count.to_be_bytes(), &handles, &[0]].concat())
@@ -508,7 +523,7 @@ mod tests {
         search_pdu.push(0);
         assert_eq!(ask(&search_pdu, 672), vec![3, 0, 7, 0, 9, 0, 1, 0, 1, 0, 1, 0, 0, 0]);
         let both = ask(&[2, 0, 8, 0, 8, 0x35, 3, 0x19, 1, 0, 0, 10, 0], 672);
-        assert_eq!(&both[5..9], &[0, 2, 0, 2]);
+        assert_eq!(&both[5..9], &[0, 4, 0, 4]);
         // One attribute of one record.
         let one = ask(&[4, 0, 9, 0, 12, 0, 1, 0, 0, 0, 100, 0x35, 3, 0x09, 3, 0x11, 0], 672);
         assert_eq!(one, vec![5, 0, 9, 0, 11, 0, 8, 0x35, 6, 0x09, 3, 0x11, 0x09, 0, 0, 0]);

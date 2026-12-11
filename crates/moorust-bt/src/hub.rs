@@ -62,6 +62,10 @@ struct Inner {
     headset: bool,
     /// The voice link is in use: sound goes over it, not over A2DP.
     call: bool,
+    /// The earbuds turn the volume down themselves (AVRCP absolute volume).
+    absolute: bool,
+    /// When programs last had sound for the device.
+    heard: Option<Instant>,
     route: bool,
     volume: u8,
     muted: bool,
@@ -287,6 +291,32 @@ impl Hub {
         self.lock().call
     }
 
+    pub fn level(&self) -> u8 {
+        self.lock().volume
+    }
+
+    /// A tap on the earbuds: louder or quieter.
+    pub fn step_volume(&self, by: i32) {
+        let mut i = self.lock();
+        i.volume = (i.volume as i32).saturating_add(by).clamp(0, 100) as u8;
+        i.muted = false;
+    }
+
+    pub fn toggle_mute(&self) {
+        let mut i = self.lock();
+        i.muted = !i.muted;
+    }
+
+    /// From now on the earbuds take the volume as it is (or we apply it again).
+    pub fn set_absolute(&self, on: bool) {
+        self.lock().absolute = on;
+    }
+
+    /// Whether something was playing within the last second.
+    pub fn playing(&self) -> bool {
+        self.lock().heard.is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+    }
+
     pub fn set_volume(&self, level: u8) {
         self.lock().volume = level.min(100);
     }
@@ -309,7 +339,8 @@ impl Hub {
         let want = out.len() * 2;
         let mut i = self.lock();
         // The same gentle curve as the media player: half way is a quarter of the power.
-        let gain = if i.muted { 0.0 } else { (i.volume as f32 / 100.0).powi(2) };
+        // Not on top of the earbuds' own volume; the voice link has none we can set.
+        let gain = if i.muted { 0.0 } else if i.absolute && !i.call { 1.0 } else { (i.volume as f32 / 100.0).powi(2) };
         let mut sum = vec![0i32; out.len()];
         let mut any = false;
         i.clients.retain_mut(|c| {
@@ -328,6 +359,9 @@ impl Hub {
             }
             !(c.done && c.pending.len() < 4)
         });
+        if any && sum.iter().any(|s| s.unsigned_abs() > 2) {
+            i.heard = Some(Instant::now());
+        }
         for (o, s) in out.iter_mut().zip(sum) {
             *o = ((s.clamp(i16::MIN as i32, i16::MAX as i32) as f32) * gain) as i16;
         }

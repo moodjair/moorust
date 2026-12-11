@@ -98,7 +98,7 @@ def browser_audio():
         # The page may use the microphone, though it is not served over HTTPS.
         vm.run('mkdir -p /data/chromium/etc/chromium/policies/managed && printf \'{"AudioCaptureAllowedUrls":["%s"],"OverrideSecurityRestrictionsOnInsecureOrigin":["%s"]}\' > /data/chromium/etc/chromium/policies/managed/test.json' % (host, host))
         # The stand-in earbuds: there for a while, then browsers are served on.
-        vm.run('bt audio-test /tmp/buds.sbc %d %d > /tmp/at.log 2>&1 &' % (150 * SLOW, 150 * SLOW))
+        vm.run('bt audio-test /tmp/buds.sbc %d %d > /tmp/at.log 2>&1 &' % (220 * SLOW, 150 * SLOW))
         out = until(vm, 'cat /run/bluetooth.bridge /run/bluetooth.route', 'audio-test', 30)
         check('the loopback card is ready', 'audio-test' in out, out + vm.run('cat /tmp/at.log'))
         vm.send('desk --boot 2>/tmp/desk.log &\r')

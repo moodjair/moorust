@@ -550,7 +550,10 @@ impl App for Player {
 
     fn key(&mut self, p: Press) {
         match p.code {
-            57 | 28 => self.toggle(),
+            // Space, Enter, and the play and pause keys of keyboards and earbuds.
+            57 | 28 | 164 | 200 | 201 => self.toggle(),
+            // The stop key pauses.
+            166 if self.link.lock().unwrap().playing => self.toggle(),
             105 => self.seek_by(-5.0),
             106 => self.seek_by(5.0),
             103 => self.volume_by(5),

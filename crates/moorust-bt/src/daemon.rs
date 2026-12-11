@@ -19,6 +19,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::a2dp;
+use crate::avrcp;
 use crate::bridge;
 use crate::eir;
 use crate::hfp;
@@ -60,6 +61,8 @@ struct Shared {
     audio: Option<Audio>,
     /// A hands-free channel a headset opened to us, until its session takes it.
     handsfree: Option<(Addr, OwnedFd)>,
+    /// A remote control channel they opened, until its session takes it.
+    controls: Option<(Addr, OwnedFd)>,
     hub: Option<Arc<Hub>>,
     /// The earbuds' volume was taken from the speakers' once.
     volume_set: bool,
@@ -350,8 +353,10 @@ fn audio_session(state: &State, addr: Addr, name: &str, channel: Option<OwnedFd>
     };
     let links = a2dp::Links { signalling, open_media: Box::new(move || open(10)), incoming: channels, patience, stop };
     let mut headset = None;
+    let mut controls = None;
     let result = a2dp::run(links, name, hub, || {
         headset = Some(headset_session(state, addr, name, hub.clone(), stop.clone()));
+        controls = Some(controls_session(state, addr, name, hub.clone(), stop.clone()));
         let mut sh = lock(state);
         if !sh.volume_set {
             // Not louder than the speakers were left.
@@ -367,8 +372,8 @@ fn audio_session(state: &State, addr: Addr, name: &str, channel: Option<OwnedFd>
             let _ = r.send(Ok(format!("sound goes to {}", name)));
         }
     });
-    // The microphone goes with the sound.
-    if let Some(h) = headset {
+    // The microphone and the buttons go with the sound.
+    for h in [headset, controls].into_iter().flatten() {
         stop.store(true, Ordering::Relaxed);
         let _ = h.join();
     }
@@ -406,6 +411,59 @@ fn headset_session(state: &State, addr: Addr, name: &str, hub: Arc<Hub>, stop: A
             }
         }
     })
+}
+
+/// The remote control channel: the one the earbuds opened, else ours to them.
+fn controls_session(state: &State, addr: Addr, name: &str, hub: Arc<Hub>, stop: Arc<AtomicBool>) -> thread::JoinHandle<()> {
+    let (state, name) = (state.clone(), name.to_string());
+    thread::spawn(move || {
+        // Most open it themselves right after the sound is connected.
+        let (mut tries, mut next) = (0, std::time::Instant::now() + Duration::from_secs(3));
+        while !stop.load(Ordering::Relaxed) {
+            let mut channel = lock(&state).controls.take().filter(|(a, _)| *a == addr).map(|(_, fd)| fd);
+            if channel.is_none() && tries < 2 && std::time::Instant::now() >= next {
+                tries += 1;
+                match l2cap::connect(addr, AddrType::BrEdr, l2cap::PSM_AVCTP, 0, l2cap::SECURITY_MEDIUM, Duration::from_secs(5)) {
+                    Ok(c) => channel = Some(c),
+                    Err(e) => log(&format!("{}: no remote control: {}", addr, e)),
+                }
+                next = std::time::Instant::now() + Duration::from_secs(10);
+            }
+            let Some(channel) = channel else {
+                thread::sleep(Duration::from_millis(200));
+                continue;
+            };
+            if let Err(e) = avrcp::run(channel, &name, &hub, &stop) {
+                log(&format!("{}: remote control ended: {}", addr, e));
+            }
+            next = std::time::Instant::now() + Duration::from_secs(10);
+        }
+    })
+}
+
+/// Earbuds open the remote control channel themselves.
+fn listen_controls(state: State) {
+    loop {
+        match l2cap::listen(l2cap::PSM_AVCTP, l2cap::SECURITY_MEDIUM) {
+            Ok(listener) => loop {
+                match l2cap::accept(listener.as_raw_fd()) {
+                    Ok((sock, addr)) => {
+                        let refused = accept_audio(&Store::load(), &lock(&state).held, addr).err();
+                        match refused {
+                            None => lock(&state).controls = Some((addr, sock)),
+                            Some(why) => log(&format!("{}: remote control channel, {}, refused", addr, why)),
+                        }
+                    }
+                    Err(e) => {
+                        log(&e);
+                        break;
+                    }
+                }
+            },
+            Err(e) => log(&format!("cannot wait for remote controls: {}", e)),
+        }
+        thread::sleep(Duration::from_secs(30));
+    }
 }
 
 /// Answer one device's service queries. Only paired devices get this far.
@@ -959,6 +1017,8 @@ pub fn run() -> Result<(), String> {
         let s = state.clone();
         thread::spawn(move || listen_handsfree(s));
         thread::spawn(listen_records);
+        let s = state.clone();
+        thread::spawn(move || listen_controls(s));
         let s = state.clone();
         thread::spawn(move || keep_unbondable(s));
     }

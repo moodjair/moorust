@@ -1176,7 +1176,14 @@ def microphone():
         voice = re.search(r'(\d+)\s+/tmp/buds.sbc.voice', out)
         check('the headset microphone is recorded', 'done=0' in out and '576044' in out and 'microphone on' in out, out)
         check('what plays goes over the voice link meanwhile', voice and int(voice.group(1)) > 30000, out)
-        out = vm.run('sleep 3; cat /var/log/bluetooth.log; wc -c /tmp/buds.sbc; sleep 2; wc -c /tmp/buds.sbc', 60)
+        # Their buttons: volume goes straight to the earbuds' level, the others become
+        # keys of an input device.
+        out = vm.run('sound volume 50; echo up > /tmp/buds.sbc.tap; sleep 2; sound volume; echo next > /tmp/buds.sbc.tap; sleep 2; '
+                     'grep Name= /proc/bus/input/devices; grep button /var/log/bluetooth.log', 60)
+        check("a tap on the earbuds changes their volume", '57%' in out, out)
+        check('and next is a key of an input device', 'audio-test buttons' in out and 'button Next' in out, out)
+        vm.run('sound volume 100')
+        out = vm.run('sleep 1; cat /var/log/bluetooth.log; wc -c /tmp/buds.sbc; sleep 2; wc -c /tmp/buds.sbc', 60)
         sizes = re.findall(r'(\d+)\s+/tmp/buds.sbc', out)
         check('then back to music', 'microphone off' in out and len(sizes) == 2 and int(sizes[1]) > int(sizes[0]), out)
         # The earbuds leave; the recording is played on the speakers to be listened to here.

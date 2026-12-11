@@ -303,7 +303,7 @@ fn check(staging: &str) -> Result<(), String> {
     }
     if ["devtools", "claude", "agy"].iter().any(|id| version(id).is_some()) {
         match Command::new("/bin/moorust").args(["dev", "check"]).stdin(Stdio::null()).output() {
-            Ok(out) if out.status.success() => found.extend(String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.split_once(' ').map(|(a, b)| (a.to_string(), b.to_string())))),
+            Ok(out) if out.status.success() => found.extend(String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.strip_prefix("update ")?.split_once(' ').map(|(a, b)| (a.to_string(), b.to_string())))),
             Ok(out) => failed.push(String::from_utf8_lossy(&out.stderr).trim().to_string()),
             Err(e) => failed.push(e.to_string()),
         }

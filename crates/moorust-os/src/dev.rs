@@ -339,7 +339,7 @@ fn note_version(tool: &str, version: &str) -> Result<(), String> {
     fs::write(root().join("lib").join(format!("{}-version", tool)), version).map_err(|e| e.to_string())
 }
 
-/// Prints "devtools|claude|agy WHAT" for each installed one that has something newer.
+/// Prints "update devtools|claude|agy WHAT" for each installed one that has something newer.
 fn check() -> Result<(), String> {
     let root = root();
     let noted = |tool: &str| fs::read_to_string(root.join("lib").join(format!("{}-version", tool))).unwrap_or_default();
@@ -347,19 +347,19 @@ fn check() -> Result<(), String> {
     if !have.is_empty() {
         let newer = plan(&[])?.iter().filter(|p| !have.iter().any(|(n, v)| *n == p.name && *v == p.version)).count();
         if newer > 0 {
-            println!("devtools {} packages", newer);
+            println!("update devtools {} packages", newer);
         }
     }
     if root.join("bin/claude").exists() {
         let latest = latest_claude()?;
         if latest != noted("claude") {
-            println!("claude {}", latest);
+            println!("update claude {}", latest);
         }
     }
     if root.join("bin/agy").exists() {
         let latest = json_value(&String::from_utf8_lossy(&fetch(AGY)?), "", "version").ok_or("the manifest has no version")?;
         if latest != noted("agy") {
-            println!("agy {}", latest);
+            println!("update agy {}", latest);
         }
     }
     Ok(())

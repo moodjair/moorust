@@ -92,14 +92,15 @@ pub const APPS: [App; 5] = [
     App {
         id: "vlc",
         name: "VLC",
-        about: "Media player, from Debian. About 600 MB",
+        about: "Media player, from Debian. About 750 MB",
         group: "Media",
-        need: 900,
-        packages: &["vlc", "qt6-wayland", "qtwayland5", "libgl1-mesa-dri"],
+        need: 1200,
+        // VLC 3's interface only starts on X11, so it gets an X server of its own like OnlyOffice.
+        packages: &["vlc", "vlc-plugin-qt", "vlc-plugin-video-output", "libgl1-mesa-dri", "xwayland", "openbox"],
         source: Source::Debian,
-        program: "/usr/bin/vlc",
-        args: &[],
-        env: &[("QT_QPA_PLATFORM", "wayland")],
+        program: "/usr/local/bin/moorust-x11",
+        args: &["vlc"],
+        env: &[],
         command: Some("vlc"),
     },
     App {
@@ -207,6 +208,8 @@ fn prepare() -> Result<(), String> {
     write("/etc/apt/apt.conf.d/99moorust", "APT::Sandbox::User \"root\";\nAPT::Install-Recommends \"false\";\nAcquire::Languages \"none\";\n", 0o644)?;
     // Installing must not start services.
     write("/usr/sbin/policy-rc.d", "#!/bin/sh\nexit 101\n", 0o755)?;
+    // Programs that try an IPv6 address first should not get stuck on a network without it.
+    write("/etc/gai.conf", "precedence ::ffff:0:0/96  100\n", 0o644)?;
     write("/usr/local/bin/moorust-x11", X11, 0o755)
 }
 

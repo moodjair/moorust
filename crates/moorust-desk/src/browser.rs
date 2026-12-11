@@ -9,7 +9,7 @@ use std::process::Command;
 
 const ROOT: &str = "/data/browser";
 
-fn mount(source: &str, target: &str, kind: &str, flags: libc::c_ulong) -> Result<(), String> {
+pub(crate) fn mount(source: &str, target: &str, kind: &str, flags: libc::c_ulong) -> Result<(), String> {
     let c = |s: &str| CString::new(s).map_err(|e| e.to_string());
     let (s, t, k) = (c(source)?, c(target)?, c(kind)?);
     // SAFETY: valid strings; no data argument.
@@ -101,7 +101,7 @@ fn ipc_setup() -> Result<(), String> {
 }
 
 /// Hand a directory to the browser's account, without following a link someone put there.
-fn own(dir: &str, uid: u32, gid: u32) -> Result<(), String> {
+pub(crate) fn own(dir: &str, uid: u32, gid: u32) -> Result<(), String> {
     if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
         return Err(format!("{} is not a directory", dir));
     }

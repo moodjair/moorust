@@ -1,11 +1,14 @@
-//! Software: what `moorust pkg` offers, to install and remove with a click.
+//! Software: the browser add-ons and what `moorust pkg` offers, to install and remove with
+//! a click.
 
 use std::sync::mpsc;
 use std::time::Duration;
 
+use crate::addons;
 use crate::admin::{self, as_root};
 use crate::app::{App, Press};
 use crate::canvas::{glyph_w, Canvas};
+use crate::chromium::Browser;
 use crate::keys::bytes_for;
 use crate::ui::{self, Rect};
 
@@ -22,6 +25,8 @@ struct Package {
     /// "yes", "old" or nothing.
     have: String,
     about: String,
+    /// One of the browser add-ons rather than a `moorust pkg` package.
+    addon: Option<Browser>,
 }
 
 /// The table `moorust pkg list` prints.
@@ -33,7 +38,7 @@ fn parse(table: &str) -> Vec<Package> {
             let mut words = line.split_whitespace().peekable();
             let (name, version) = (words.next()?.to_string(), words.next()?.to_string());
             let have = words.next_if(|w| *w == "yes" || *w == "old").unwrap_or("").to_string();
-            Some(Package { name, version, have, about: words.collect::<Vec<_>>().join(" ") })
+            Some(Package { name, version, have, about: words.collect::<Vec<_>>().join(" "), addon: None })
         })
         .collect()
 }
@@ -44,12 +49,34 @@ pub struct Store {
     top: usize,
     password: String,
     message: String,
+    /// Google Chrome's terms were shown; the next click on Install accepts them.
+    asked: bool,
     /// Waiting for the command that runs in the background.
     working: Option<mpsc::Receiver<Result<String, String>>>,
 }
 
 fn button(row: usize) -> Rect {
     Rect { x: W - 112, y: LIST + row as i32 * ROW + 8, w: 96, h: 26 }
+}
+
+/// Beside "Remove", to install an add-on anew over the old one.
+fn renew(row: usize) -> Rect {
+    Rect { x: W - 216, ..button(row) }
+}
+
+/// The two add-ons, listed above the packages.
+fn browsers() -> [Package; 2] {
+    [Browser::Chromium, Browser::Chrome].map(|b| {
+        let (name, about) = match b {
+            Browser::Chromium => ("Chromium", "Web browser (Debian). From ~/Downloads or a USB stick"),
+            Browser::Chrome => ("Google Chrome", "Google's software and terms. Downloaded from dl.google.com"),
+        };
+        let (version, have) = match addons::version(b) {
+            Some(v) => (v, "yes"),
+            None => (String::new(), ""),
+        };
+        Package { name: name.into(), version, have: have.into(), about: about.into(), addon: Some(b) }
+    })
 }
 
 fn field() -> Rect {
@@ -65,23 +92,54 @@ impl Store {
 
     fn reload(&mut self) {
         let table = std::process::Command::new("/bin/moorust").args(["pkg", "list"]).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-        self.packages = parse(&table.unwrap_or_default());
+        self.packages = browsers().into_iter().chain(parse(&table.unwrap_or_default())).collect();
     }
 
-    fn change(&mut self, i: usize) {
+    fn change(&mut self, i: usize, renewing: bool) {
         if self.working.is_some() {
             return;
         }
         let Some(p) = self.packages.get(i) else { return };
-        let action = if p.have == "yes" { "remove" } else { "install" };
+        let action = if p.have == "yes" && !renewing { "remove" } else { "install" };
         if !admin::am_root() && self.password.is_empty() {
             self.message = "type your password first".into();
             return;
         }
+        let args: Vec<String> = match p.addon {
+            None => vec!["/bin/moorust".into(), "pkg".into(), action.into(), p.name.clone()],
+            Some(browser) => {
+                let mut args: Vec<String> = vec!["/bin/desk".into(), "addon".into(), action.into(), browser.command().into()];
+                if action == "install" && browser == Browser::Chromium {
+                    match addons::source() {
+                        Some(from) => args.push(from),
+                        None => {
+                            self.message = "put moorust-chromium.tar.gz in ~/Downloads or on a USB stick".into();
+                            return;
+                        }
+                    }
+                }
+                if action == "install" && browser == Browser::Chrome {
+                    if !Browser::Chromium.installed() {
+                        self.message = "install Chromium first: Chrome runs on its libraries".into();
+                        return;
+                    }
+                    if !self.asked {
+                        self.asked = true;
+                        self.message = "Terms: google.com/chrome/terms. Click again to accept and download".into();
+                        return;
+                    }
+                }
+                args
+            }
+        };
+        self.asked = false;
         self.message = format!("{} {}...", if action == "install" { "installing" } else { "removing" }, p.name);
-        let (name, password) = (p.name.clone(), self.password.clone());
+        let password = self.password.clone();
         let (send, receive) = mpsc::channel();
-        std::thread::spawn(move || send.send(as_root(&password, &["/bin/moorust", "pkg", action, &name], "")));
+        std::thread::spawn(move || {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            send.send(as_root(&password, &args, ""))
+        });
         self.working = Some(receive);
     }
 }
@@ -101,7 +159,12 @@ impl App for Store {
             let y = LIST + row as i32 * ROW;
             c.fill(8, y + 2, W - 16, ROW - 4, ui::FIELD);
             c.text(18, y + 6, &format!("{}  {}", p.name, p.version), ui::TEXT);
-            c.text(18, y + 23, &ui::clip(&p.about, ((W - 150) / glyph_w()) as usize), ui::DIM);
+            let both = p.addon.is_some() && p.have == "yes";
+            let room = if both { W - 250 } else { W - 150 };
+            c.text(18, y + 23, &ui::clip(&p.about, (room / glyph_w()) as usize), ui::DIM);
+            if both {
+                ui::button(c, renew(row), "Reinstall", ui::BUTTON);
+            }
             let (label, colour) = match p.have.as_str() {
                 "yes" => ("Remove", ui::BUTTON),
                 "old" => ("Update", ui::ACCENT),
@@ -133,7 +196,12 @@ impl App for Store {
 
     fn click(&mut self, x: i32, y: i32, _: bool) {
         if let Some(row) = (0..SHOWN).find(|&r| button(r).has(x, y)) {
-            self.change(self.top + row);
+            self.change(self.top + row, false);
+        } else if let Some(row) = (0..SHOWN).find(|&r| renew(r).has(x, y)) {
+            let i = self.top + row;
+            if self.packages.get(i).is_some_and(|p| p.addon.is_some() && p.have == "yes") {
+                self.change(i, true);
+            }
         }
     }
 

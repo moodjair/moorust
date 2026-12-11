@@ -1,8 +1,10 @@
 //! `desk`: the MooRust desktop. `desk` starts it; `desk term [CMD]` opens a terminal window.
 
+mod addons;
 mod admin;
 mod browser;
 mod calc;
+mod chromium;
 mod disks;
 mod download;
 mod media;
@@ -65,8 +67,11 @@ fn run() -> Result<(), String> {
         Some("logs") => app::run(&mut logs::Logs::new(args.get(1).map(String::as_str))),
         Some("settings") => app::run(&mut settings::Settings::new(args.get(1).map(String::as_str))),
         Some("browser") => browser::run(args.get(1).map(String::as_str), args.get(2).map(String::as_str)),
+        Some("chromium") => chromium::run(chromium::Browser::Chromium, args.get(1).map(String::as_str)),
+        Some("chrome") => chromium::run(chromium::Browser::Chrome, args.get(1).map(String::as_str)),
+        Some("addon") => addons::command(&args[1..]),
         Some("-h" | "--help") => {
-            println!("usage: desk [COMMAND...]   start the desktop, with a terminal window per COMMAND\n       desk files|edit|calc|settings|browser [PATH or URL]  open an application on it\n       desk logs [NAME]  read the system logs (wifi, kernel, sshd, timers, a service...)\n       desk term [COMMAND]  open a terminal window on a running desktop\nLeave with the menu or Ctrl+Alt+Backspace.");
+            println!("usage: desk [COMMAND...]   start the desktop, with a terminal window per COMMAND\n       desk files|edit|calc|settings|browser [PATH or URL]  open an application on it\n       desk chromium|chrome [URL]  open an add-on browser\n       desk addon install chromium FILE|URL | install chrome | remove chromium|chrome\n       desk logs [NAME]  read the system logs (wifi, kernel, sshd, timers, a service...)\n       desk term [COMMAND]  open a terminal window on a running desktop\nLeave with the menu or Ctrl+Alt+Backspace.");
             Ok(())
         }
         _ => {

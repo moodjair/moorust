@@ -27,6 +27,7 @@ mod workspace;
 use crate::canvas::{glyph_w, Canvas, GLYPH_H};
 use crate::input::{self, Event};
 use crate::keys::bytes_for;
+use crate::chromium::Browser;
 use crate::light;
 use crate::media::Media;
 use crate::output::Output;
@@ -45,8 +46,11 @@ const TASK_W: i32 = 170;
 const MIN_W: i32 = 360;
 const MIN_H: i32 = 200;
 /// Menu entries: label and the arguments `desk` is started with.
-const MENU: [(&str, &[&str]); 18] = [
+const MENU: [(&str, &[&str]); 20] = [
     ("Web browser", &["browser"]),
+    // Only listed when their add-ons are installed.
+    ("Chromium", &["chromium"]),
+    ("Google Chrome", &["chrome"]),
     ("File explorer", &["files"]),
     ("Text editor", &["edit"]),
     ("Image viewer", &["view"]),
@@ -472,7 +476,13 @@ impl State {
     /// The menu's entries that match what was typed.
     fn menu_items(&self) -> Vec<usize> {
         let labels: Vec<&str> = MENU.iter().map(|m| m.0).collect();
-        panel::find_entries(&labels, &self.search)
+        let mut items = panel::find_entries(&labels, &self.search);
+        for browser in [Browser::Chromium, Browser::Chrome] {
+            if !browser.installed() {
+                items.retain(|&i| MENU[i].1 != [browser.command()]);
+            }
+        }
+        items
     }
 
     fn popup_rect(&self, p: Popup) -> ui::Rect {
@@ -1803,6 +1813,7 @@ impl State {
                 let kind = match args {
                     ["term", "top"] => "tasks",
                     ["term", "mc"] => "mc",
+                    ["chromium" | "chrome"] => "browser",
                     [first, ..] => first,
                     [] => "logout",
                 };

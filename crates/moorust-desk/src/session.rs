@@ -13,7 +13,7 @@ use crate::ui::{self, Rect};
 
 pub const SOCKET: &str = "/run/desk/wayland-0";
 /// The applications that may be asked for.
-pub const APPS: [&str; 14] = ["term", "files", "edit", "calc", "settings", "browser", "view", "store", "tasks", "network", "play", "pdf", "disks", "logs"];
+pub const APPS: [&str; 16] = ["term", "files", "edit", "calc", "settings", "browser", "chromium", "chrome", "view", "store", "tasks", "network", "play", "pdf", "disks", "logs"];
 
 pub struct Session {
     pub user: User,
@@ -45,8 +45,8 @@ impl Session {
         Ok(Session { user, requests, runtime })
     }
 
-    /// Start `desk ARGS` for this account. The browser starts as root, because it has to
-    /// set up its own view of the file system, and drops its rights itself.
+    /// Start `desk ARGS` for this account. The browsers start as root, because they have to
+    /// set up their own view of the file system, and drop their rights themselves.
     pub fn launch(&self, args: &[&str]) -> std::io::Result<Child> {
         self.command(args).spawn()
     }
@@ -77,7 +77,7 @@ impl Session {
                 Ok(())
             });
         }
-        if args.first() == Some(&"browser") {
+        if args.first().is_some_and(|a| ["browser", "chromium", "chrome"].contains(a)) {
             c.env("DESK_UID", u.uid.to_string()).env("DESK_GID", u.gid.to_string());
         } else if u.uid != 0 {
             let (uid, gid) = (u.uid, u.gid);

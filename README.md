@@ -39,7 +39,7 @@ GitHub Actions can run the same script on demand (Actions tab → CI → Run wor
 ---
 
 ## Desktop test
-`python3 tests/desktop.py` boots the GUI edition in QEMU and drives it with keyboard and mouse (needs `EDITION=gui KERNEL_FLAVOR=lts ./scripts/make-iso.sh`; the browser steps need `build/moorust-browser.tar.gz`). `DESK_SHOTS=DIR` keeps screenshots.
+`python3 tests/desktop.py` boots the GUI edition in QEMU and drives it with keyboard and mouse (needs `EDITION=gui KERNEL_FLAVOR=lts ./scripts/make-iso.sh`; the browser steps need `build/moorust-browser.tar.gz`). `python3 tests/chromium.py` does the same for the Chromium and Google Chrome add-ons (needs `scripts/build-chromium.sh`; Chrome is downloaded from Google inside the VM). `DESK_SHOTS=DIR` keeps screenshots.
 
 ## Console login
 
@@ -442,6 +442,22 @@ Menu "Web browser" (atau `desk browser [URL]`). Dipasang terpisah: `sudo desk br
 - **Unduhan** ke `~/Downloads` (sesi root: `/data/downloads`): otomatis untuk tautan arsip/installer/dokumen (dikenali dari ekstensi), Ctrl+S untuk alamat yang sedang dibuka; bilah unduhan di bawah seperti Chrome ("Show all", klik untuk membuka).
 - Dropdown `<select>` dan dialog `alert`/`confirm` halaman ditampilkan oleh browser.
 - Cookie, bookmark, riwayat, dan pengaturan per user di `/data/browser-profile/NAMA`.
+
+## Chromium dan Google Chrome (tambahan opsional)
+**Chromium** dari paket Debian. Bundel dibuat di komputer pembangun dengan `scripts/build-chromium.sh` (Docker) → `build/moorust-chromium.tar.gz` (±240 MB, terpasang ±580 MB). Pasang lewat **Software** (menu): taruh berkasnya di `~/Downloads` atau USB, ketik password, klik Install pada baris Chromium. Bisa juga dari alamat: `chromium_url=http://...` di `/etc/moorust/addons.conf`. Dari terminal:
+
+```bash
+sudo desk addon install chromium moorust-chromium.tar.gz   # atau: sudo tar -xzf moorust-chromium.tar.gz -C /data
+```
+
+**Google Chrome** adalah perangkat lunak Google dengan syarat Google (google.com/chrome/terms) dan **tidak disertakan** di ISO, bundel, maupun repo. Klik Install di Software (dua kali: yang pertama menampilkan syarat) atau `sudo desk addon install chrome`: `.deb` stable diunduh di mesin itu dari `dl.google.com`, tanda tangan OpenPGP daftar paket Google diperiksa (`sqv`, kunci di `scripts/keys/google-linux.asc`) beserta SHA-256-nya, lalu dibongkar ke `/data/google-chrome`. Perlu Chromium terpasang (memakai pustakanya) dan jam yang benar. Google menambah subkunci penandatangan kira-kira tiap tahun; sesudah itu berkas kuncinya perlu diperbarui.
+
+- Menu "Chromium" / "Google Chrome" muncul sesudah terpasang; atau `desk chromium [URL]`, `desk chrome [URL]`.
+- Memperbarui: tombol Reinstall di Software (Chrome mengambil versi terbaru; Chromium dari bundel baru). Tidak ada pembaruan otomatis. Menghapus: Remove, atau `sudo desk addon remove chromium|chrome`. Profil dan unduhan tidak ikut terhapus.
+- Berjalan sebagai user yang login (sesi root: `nobody`), **sandbox tetap aktif** (user namespace + seccomp). Bundel dipindahkan menjadi `/` di mount namespace sendiri, bukan sekadar chroot, karena kernel menolak user namespace di dalam chroot.
+- Gambar dengan CPU lewat `wl_shm` (`--disable-gpu`; driver Mesa tidak disertakan).
+- Profil di `/data/chromium-profile/NAMA` dan `/data/chrome-profile/NAMA` (ikut `moorust backup`), unduhan di `~/Downloads` (sesi root: `/data/downloads`). Di dalamnya hanya folder Downloads milik user yang terlihat, jadi berkas yang akan diunggah harus ditaruh di situ.
+- RAM: sediakan setidaknya 2 GB bebas. Tanpa disk permanen, `/data` ada di RAM.
 
 ## Dua edisi ISO
 | Edisi | Perintah | Hasil (`build/`) |

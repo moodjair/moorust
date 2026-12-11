@@ -156,7 +156,7 @@ pub(crate) fn check_sum(file: &str, wanted: &str) -> Result<(), String> {
     if out.status.success() && wanted.len() == 64 && sum.split_whitespace().next() == Some(wanted) {
         Ok(())
     } else {
-        Err("the download does not match Google's checksum".into())
+        Err("the download does not match the publisher's checksum".into())
     }
 }
 
@@ -224,13 +224,10 @@ fn member(deb: &str, name: &str, folder: &str) -> Result<String, String> {
     Err(bad())
 }
 
-fn install_chrome(staging: &str) -> Result<(), String> {
-    if !Browser::Chromium.installed() {
-        return Err("install Chromium first: Chrome runs on its libraries".into());
-    }
+/// The version, place and checksum of Google's newest stable Chrome, from its signed list.
+fn latest_chrome(staging: &str) -> Result<(String, String, String), String> {
     let at = |name: &str| format!("{}/{}", staging, name);
-    let (release, signature, list, deb) = (at("Release"), at("Release.gpg"), at("Packages"), at("chrome.deb"));
-    println!("Asking Google for the current version...");
+    let (release, signature, list) = (at("Release"), at("Release.gpg"), at("Packages"));
     fetch(&format!("{}/dists/stable/Release", REPOSITORY), &release)?;
     fetch(&format!("{}/dists/stable/Release.gpg", REPOSITORY), &signature)?;
     check_signature(&release, &signature, GOOGLE_KEY)?;
@@ -239,9 +236,20 @@ fn install_chrome(staging: &str) -> Result<(), String> {
     check_sum(&list, listed(&signed, LIST).ok_or("Google's list is not as expected")?)?;
     let packages = fs::read_to_string(&list).map_err(|e| e.to_string())?;
     let (version, file, sum) = stable(&packages).ok_or("Google's list has no stable Chrome")?;
+    Ok((version.to_string(), file.to_string(), sum.to_string()))
+}
+
+fn install_chrome(staging: &str) -> Result<(), String> {
+    if !Browser::Chromium.installed() {
+        return Err("install Chromium first: Chrome runs on its libraries".into());
+    }
+    let at = |name: &str| format!("{}/{}", staging, name);
+    let deb = at("chrome.deb");
+    println!("Asking Google for the current version...");
+    let (version, file, sum) = latest_chrome(staging)?;
     println!("Downloading Google Chrome {} from Google...", version);
     fetch(&format!("{}/{}", REPOSITORY, file), &deb)?;
-    check_sum(&deb, sum)?;
+    check_sum(&deb, &sum)?;
     println!("Unpacking...");
     let data = member(&deb, "data.tar", staging)?;
     let _ = fs::remove_file(&deb);
@@ -266,6 +274,53 @@ fn developer(what: &str) -> Result<(), String> {
     Err(said.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("moorust dev failed").to_string())
 }
 
+/// What the last check found: lines of an add-on's name and its newer version.
+const UPDATES: &str = "/data/addon-updates";
+
+pub fn updates() -> Vec<(String, String)> {
+    fs::read_to_string(UPDATES).unwrap_or_default().lines().filter_map(|l| l.split_once(' ').map(|(a, b)| (a.to_string(), b.to_string()))).collect()
+}
+
+fn note_updates(found: &[(String, String)]) -> Result<(), String> {
+    let text: String = found.iter().map(|(id, v)| format!("{} {}\n", id, v)).collect();
+    fs::write(UPDATES, text).map_err(|e| format!("{}: {}", UPDATES, e))
+}
+
+/// Ask every publisher for its newest version and note which add-ons are behind. The
+/// Chromium bundle comes from a file, so there is nobody to ask about it.
+fn check(staging: &str) -> Result<(), String> {
+    let (mut found, mut failed) = (Vec::new(), Vec::new());
+    if let Some(have) = version("chrome") {
+        match latest_chrome(staging) {
+            Ok((new, ..)) if new != have => found.push(("chrome".to_string(), new)),
+            Ok(_) => {}
+            Err(e) => failed.push(e),
+        }
+    }
+    match crate::apps::updates() {
+        Ok(apps) => found.extend(apps.into_iter().map(|(id, v)| (id.to_string(), v))),
+        Err(e) => failed.push(e),
+    }
+    if ["devtools", "claude", "agy"].iter().any(|id| version(id).is_some()) {
+        match Command::new("/bin/moorust").args(["dev", "check"]).stdin(Stdio::null()).output() {
+            Ok(out) if out.status.success() => found.extend(String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.split_once(' ').map(|(a, b)| (a.to_string(), b.to_string())))),
+            Ok(out) => failed.push(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+            Err(e) => failed.push(e.to_string()),
+        }
+    }
+    note_updates(&found)?;
+    for (id, v) in &found {
+        println!("{}: {} is available", id, v);
+    }
+    match failed.first() {
+        Some(e) => Err(format!("could not check everything: {}", e)),
+        None => {
+            println!("{} update(s)", found.len());
+            Ok(())
+        }
+    }
+}
+
 /// `desk addon install ID [FILE|URL]` and `desk addon remove ID`.
 pub fn command(args: &[String]) -> Result<(), String> {
     if !crate::admin::am_root() {
@@ -277,6 +332,11 @@ pub fn command(args: &[String]) -> Result<(), String> {
         let _ = fs::remove_dir_all(staging);
         fs::create_dir_all(staging).map_err(|e| format!("{}: {}", staging, e))
     };
+    if words == ["check"] {
+        let result = fresh().and_then(|()| check(staging));
+        let _ = fs::remove_dir_all(staging);
+        return result;
+    }
     let name = words.get(1).and_then(|id| all().into_iter().find(|a| a.id == *id)).map_or("", |a| a.name);
     let result = match words[..] {
         ["install", "chromium", from] => fresh().and_then(|()| install_chromium(from, staging)),
@@ -297,6 +357,10 @@ pub fn command(args: &[String]) -> Result<(), String> {
     };
     let _ = fs::remove_dir_all(staging);
     result?;
+    // Whatever was said about it is now out of date.
+    let mut left = updates();
+    left.retain(|(id, _)| id != words[1]);
+    note_updates(&left)?;
     println!("{} is {}", name, if words[0] == "remove" { "removed" } else { "installed" });
     Ok(())
 }

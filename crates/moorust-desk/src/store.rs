@@ -66,13 +66,19 @@ fn renew(row: usize) -> Rect {
 
 /// The add-ons, listed above the packages.
 fn offers() -> impl Iterator<Item = Package> {
-    addons::all().into_iter().map(|a| {
-        let (version, have) = match addons::version(a.id) {
-            Some(v) => (v, "yes"),
-            None => (String::new(), ""),
+    let newer = addons::updates();
+    addons::all().into_iter().map(move |a| {
+        let (version, have) = match (addons::version(a.id), newer.iter().find(|(id, _)| id == a.id)) {
+            (Some(v), Some((_, new))) => (format!("{} -> {}", v, new), "old"),
+            (Some(v), None) => (v, "yes"),
+            (None, _) => (String::new(), ""),
         };
         Package { name: a.name.into(), version, have: have.into(), about: a.about.into(), addon: Some(a.id) }
     })
+}
+
+fn check_button() -> Rect {
+    Rect { x: W - 192, y: H - 67, w: 176, h: 26 }
 }
 
 fn field() -> Rect {
@@ -96,7 +102,14 @@ impl Store {
             return;
         }
         let Some(p) = self.packages.get(i) else { return };
-        let action = if p.have == "yes" && !renewing { "remove" } else { "install" };
+        // The first button removes what is installed, or updates what is behind; the second
+        // one is "Reinstall", or "Remove" while there is an update.
+        let removing = match p.have.as_str() {
+            "yes" => !renewing,
+            "old" => p.addon.is_some() && renewing,
+            _ => false,
+        };
+        let action = if removing { "remove" } else { "install" };
         if !admin::am_root() && self.password.is_empty() {
             self.message = "type your password first".into();
             return;
@@ -119,7 +132,7 @@ impl Store {
                         return;
                     }
                     let terms = addons::all().into_iter().find(|a| a.id == id).and_then(|a| a.terms);
-                    if let Some(terms) = terms.filter(|_| !renewing && self.asked != Some(id)) {
+                    if let Some(terms) = terms.filter(|_| p.have.is_empty() && self.asked != Some(id)) {
                         self.asked = Some(id);
                         self.message = format!("Terms: {}. Click again to accept and download", terms);
                         return;
@@ -130,6 +143,23 @@ impl Store {
         };
         self.asked = None;
         self.message = format!("{} {}... this can take several minutes", if action == "install" { "installing" } else { "removing" }, p.name);
+        self.run(args);
+    }
+
+    fn check(&mut self) {
+        if self.working.is_some() {
+            return;
+        }
+        if !admin::am_root() && self.password.is_empty() {
+            self.message = "type your password first".into();
+            return;
+        }
+        self.message = "asking the publishers for newer versions...".into();
+        self.run(["/bin/desk", "addon", "check"].map(String::from).to_vec());
+    }
+
+    /// Run a command as root without holding up the window.
+    fn run(&mut self, args: Vec<String>) {
         let password = self.password.clone();
         let (send, receive) = mpsc::channel();
         std::thread::spawn(move || {
@@ -155,11 +185,11 @@ impl App for Store {
             let y = LIST + row as i32 * ROW;
             c.fill(8, y + 2, W - 16, ROW - 4, ui::FIELD);
             c.text(18, y + 6, &format!("{}  {}", p.name, p.version), ui::TEXT);
-            let both = p.addon.is_some() && p.have == "yes";
+            let both = p.addon.is_some() && !p.have.is_empty();
             let room = if both { W - 250 } else { W - 150 };
             c.text(18, y + 23, &ui::clip(&p.about, (room / glyph_w()) as usize), ui::DIM);
             if both {
-                ui::button(c, renew(row), "Reinstall", ui::BUTTON);
+                ui::button(c, renew(row), if p.have == "old" { "Remove" } else { "Reinstall" }, ui::BUTTON);
             }
             let (label, colour) = match p.have.as_str() {
                 "yes" => ("Remove", ui::BUTTON),
@@ -177,6 +207,7 @@ impl App for Store {
             c.fill(f.x, f.y, f.w, f.h, ui::FIELD);
             c.text(f.x + 6, f.y + 4, &format!("{}_", "*".repeat(self.password.chars().count().min(32))), ui::TEXT);
         }
+        ui::button(c, check_button(), "Check for updates", ui::BUTTON);
         c.text(16, H - 28, &ui::clip(&self.message, ((W - 24) / glyph_w()) as usize), ui::NOTE);
     }
 
@@ -191,11 +222,13 @@ impl App for Store {
     }
 
     fn click(&mut self, x: i32, y: i32, _: bool) {
-        if let Some(row) = (0..SHOWN).find(|&r| button(r).has(x, y)) {
+        if check_button().has(x, y) {
+            self.check();
+        } else if let Some(row) = (0..SHOWN).find(|&r| button(r).has(x, y)) {
             self.change(self.top + row, false);
         } else if let Some(row) = (0..SHOWN).find(|&r| renew(r).has(x, y)) {
             let i = self.top + row;
-            if self.packages.get(i).is_some_and(|p| p.addon.is_some() && p.have == "yes") {
+            if self.packages.get(i).is_some_and(|p| p.addon.is_some() && !p.have.is_empty()) {
                 self.change(i, true);
             }
         }

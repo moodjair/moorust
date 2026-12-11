@@ -460,6 +460,21 @@ sudo desk addon install chromium moorust-chromium.tar.gz   # atau: sudo tar -xzf
 - Profil di `/data/chromium-profile/NAMA` dan `/data/chrome-profile/NAMA` (ikut `moorust backup`), unduhan di `~/Downloads` (sesi root: `/data/downloads`). Di dalamnya hanya folder Downloads milik user yang terlihat, jadi berkas yang akan diunggah harus ditaruh di situ.
 - RAM: sediakan setidaknya 2 GB bebas. Tanpa disk permanen, `/data` ada di RAM.
 
+### Program lain di Software
+
+Software juga menawarkan, hanya kalau diminta, langsung dari penerbitnya dan diperiksa
+tanda tangan atau checksum-nya:
+
+- **Python, Git, Node.js**, **Claude Code**, **Antigravity CLI (agy)**: lewat `moorust dev`,
+  disimpan di `/data/dev`.
+- **ArtCraft Launcher**, **VS Code**, **Remmina**, **VLC**, **OnlyOffice**: dipasang ke Debian
+  tersendiri di `/data/apps` (overlay di atas bundel Chromium, jadi Chromium harus ada dulu).
+
+Dari baris perintah: `sudo desk addon install|remove NAMA`. Tombol **Check for updates** (atau
+`sudo desk addon check`) menanyakan versi terbaru ke tiap penerbit; baris yang tertinggal
+mendapat tombol **Update**. Bundel Chromium berasal dari berkas, jadi diperbarui dengan
+memasang bundel yang baru. Tidak ada login atau kredensial yang disalin: masuk sendiri.
+
 ## Dua edisi ISO
 | Edisi | Perintah | Hasil (`build/`) |
 |---|---|---|

@@ -195,9 +195,14 @@ fn prepare() -> Result<(), String> {
     }
     let status = format!("{}/var/lib/dpkg/status", MERGED);
     if !Path::new(&status).exists() {
+        // The accounts a new Debian starts with: its packages add their own to these.
+        let master = |name: &str| fs::read_to_string(format!("{}/usr/share/base-passwd/{}.master", MERGED, name)).map_err(|e| format!("{}.master: {}", name, e));
+        write("/etc/passwd", &(master("passwd")? + "_apt:x:42:65534::/nonexistent:/usr/sbin/nologin\n"), 0o644)?;
+        write("/etc/group", &master("group")?, 0o644)?;
+        write("/etc/shadow", "", 0o640)?;
+        write("/etc/gshadow", "", 0o640)?;
+        // Last: its presence says that the rest is done.
         write("/var/lib/dpkg/status", "", 0o644)?;
-        write("/etc/passwd", "root:x:0:0:root:/root:/bin/sh\n_apt:x:42:65534::/nonexistent:/usr/sbin/nologin\nnobody:x:65534:65534::/nonexistent:/usr/sbin/nologin\n", 0o644)?;
-        write("/etc/group", "root:x:0:\ntty:x:5:\nshadow:x:42:\nutmp:x:43:\nnogroup:x:65534:\n", 0o644)?;
     }
     write("/etc/apt/apt.conf.d/99moorust", "APT::Sandbox::User \"root\";\nAPT::Install-Recommends \"false\";\nAcquire::Languages \"none\";\n", 0o644)?;
     // Installing must not start services.
@@ -263,8 +268,13 @@ fn artcraft_package(sums: &str) -> Option<(&str, &str)> {
     })
 }
 
-/// Download ArtCraft's package into the programs' Debian and check it; its path there.
-fn fetch_artcraft() -> Result<&'static str, String> {
+/// The version in the name of ArtCraft's package.
+fn artcraft_version(name: &str) -> &str {
+    name.trim_start_matches("artcraft-launcher-").trim_end_matches("-linux-x86_64.deb")
+}
+
+/// The name and checksum of ArtCraft's newest package, from its signed list.
+fn latest_artcraft() -> Result<(String, String), String> {
     let staging = format!("{}/download", DATA);
     let _ = fs::remove_dir_all(&staging);
     fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
@@ -274,11 +284,49 @@ fn fetch_artcraft() -> Result<&'static str, String> {
     crate::addons::check_signature(&sums, &signature, ARTCRAFT_KEY)?;
     let list = fs::read_to_string(&sums).map_err(|e| e.to_string())?;
     let (name, sum) = artcraft_package(&list).ok_or("ArtCraft's list has no package for this computer")?;
+    let _ = fs::remove_dir_all(&staging);
+    Ok((name.to_string(), sum.to_string()))
+}
+
+/// Download ArtCraft's package into the programs' Debian and check it; its path there.
+fn fetch_artcraft() -> Result<&'static str, String> {
+    let (name, sum) = latest_artcraft()?;
     let deb = format!("{}/var/cache/artcraft-launcher.deb", MERGED);
     crate::addons::fetch(&format!("{}/{}", ARTCRAFT, name), &deb)?;
-    crate::addons::check_sum(&deb, sum)?;
-    let _ = fs::remove_dir_all(&staging);
+    crate::addons::check_sum(&deb, &sum)?;
     Ok("/var/cache/artcraft-launcher.deb")
+}
+
+/// The installed and the newest version from `apt-cache policy`.
+fn policy(said: &str) -> Option<(&str, &str)> {
+    let field = |name: &str| said.lines().find_map(|l| l.trim().strip_prefix(name)).map(str::trim);
+    Some((field("Installed:")?, field("Candidate:")?))
+}
+
+/// The installed programs whose publisher has a newer version: id and version.
+pub fn updates() -> Result<Vec<(&'static str, String)>, String> {
+    let mine: Vec<&App> = APPS.iter().filter(|a| version(a.id).is_some()).collect();
+    let mut found = Vec::new();
+    if mine.is_empty() {
+        return Ok(found);
+    }
+    mount_root()?;
+    prepare()?;
+    inside(&["/usr/bin/apt-get", "update"])?;
+    for app in mine {
+        if let Source::ArtCraft = app.source {
+            let (name, _) = latest_artcraft()?;
+            let (new, old) = (artcraft_version(&name), version(app.id).unwrap_or_default());
+            if old.split('-').next() != Some(new) {
+                found.push((app.id, new.to_string()));
+            }
+        } else if let Some((old, new)) = policy(&inside(&["/usr/bin/apt-cache", "policy", app.packages[0]])?) {
+            if old != new {
+                found.push((app.id, new.to_string()));
+            }
+        }
+    }
+    Ok(found)
 }
 
 pub fn install(app: &App) -> Result<(), String> {
@@ -298,6 +346,8 @@ pub fn install(app: &App) -> Result<(), String> {
         write(&list, &format!("deb [arch=amd64 signed-by={}] {}\n", keyring, line), 0o644)?;
     }
     inside(&["/usr/bin/apt-get", "update"])?;
+    // Other packages ask it questions while they are unpacked, so it goes first.
+    inside(&["/usr/bin/apt-get", "install", "-y", "debconf"])?;
     let mut args = vec!["/usr/bin/apt-get", "install", "-y"];
     let mut packages = app.packages.to_vec();
     if let Source::ArtCraft = app.source {
@@ -551,6 +601,12 @@ mod tests {
         let (name, exec) = parse_desktop(text).unwrap();
         assert_eq!((name.as_str(), words(&exec)), ("PdfCraft", vec!["/home/a b/pdfcraft".to_string(), "--x".to_string()]));
         assert_eq!(parse_desktop("[Desktop Entry]\nName=x\nExec=y\nNoDisplay=true\n"), None);
+    }
+
+    #[test]
+    fn versions() {
+        assert_eq!(policy("code:\n  Installed: 1.0-1\n  Candidate: 1.1-1\n  Version table:\n"), Some(("1.0-1", "1.1-1")));
+        assert_eq!(artcraft_version("artcraft-launcher-0.20.9-linux-x86_64.deb"), "0.20.9");
     }
 
     #[test]

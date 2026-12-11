@@ -8,6 +8,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use wayland_client::protocol::wl_data_device_manager::DndAction;
+use wayland_client::backend::WaylandError;
 use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
     wl_shm_pool, wl_surface,
@@ -534,6 +535,15 @@ impl Drop for Pixels {
     }
 }
 
+/// "Nothing more just now" is not a failure: half a message has arrived (as happens when
+/// a window is being resized fast), or the socket is full. The next turn carries on.
+fn later(done: Result<(), WaylandError>) -> Result<(), WaylandError> {
+    match done {
+        Err(WaylandError::Io(x)) if x.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
+        other => other,
+    }
+}
+
 /// Open a window for the application and run it until it is closed.
 /// Reach the desktop. A program that loads libraries which may use the connection it was
 /// handed for themselves (the browser) calls this before them.
@@ -598,7 +608,7 @@ pub fn run_on(conn: Connection, app: &mut dyn App) -> Result<(), String> {
             (s.free, dirty) = (false, false);
         }
         queue.dispatch_pending(&mut s).map_err(|x| e(&x))?;
-        conn.flush().map_err(|x| e(&x))?;
+        later(conn.flush()).map_err(|x| e(&x))?;
         let Some(read) = queue.prepare_read() else { continue };
         let mut wait = s.held.map_or(-1, |(_, at)| at.saturating_duration_since(Instant::now()).as_millis() as i32);
         if let Some(every) = app.tick() {
@@ -615,7 +625,7 @@ pub fn run_on(conn: Connection, app: &mut dyn App) -> Result<(), String> {
         unsafe { libc::poll(fds.as_mut_ptr(), 3, wait) };
         let heard = fds[0].revents != 0;
         if heard {
-            read.read().map_err(|x| format!("the desktop went away: {}", x))?;
+            later(read.read().map(drop)).map_err(|x| format!("the desktop went away: {}", x))?;
         } else {
             drop(read);
         }

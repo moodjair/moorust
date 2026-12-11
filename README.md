@@ -163,6 +163,8 @@ moorust install /dev/sda [--data /dev/sdb] --keep-data  # reinstall, keep files 
 reboot                            # remove the ISO or USB stick
 ```
 
+**Guided installer (desktop edition, live session):** menu *System → Install MooRust* (only shown while running from the install media, as root). Pages: the disk (disks in use, too small or the installation media itself are greyed out with the reason; what is on the chosen disk is listed by name, and "EVERYTHING ... will be ERASED" is shown on the disk page and again on the last one), the computer name and the first user with password (an administrator, no other account, no root password), optional WiFi (opens the Network window; a network joined during the install is remembered on the new system), and a confirm page where the disk's name must be typed and the red button pressed twice. Only then `moorust install DISK --yes --hostname NAME --user NAME --password-stdin` runs (the password goes through standard input, never the command line) and the page shows its progress, then "Restart now". The text installer is unchanged and has the same options: `moorust install /dev/sda --hostname kantor --user budi --password-stdin --yes` (password on the first line of stdin). The name and account are checked before the disk is touched.
+
 The disk gets a bootloader for BIOS and UEFI, two system slots and a data partition (`/data`, logs, settings). SSH keys, network settings and services of the running system are copied over, and the **firewall is on (SSH only)**. Add `--serial` for a headless machine with a serial console.
 
 Update from your own machine:

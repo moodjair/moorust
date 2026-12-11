@@ -199,6 +199,15 @@ pub fn icon(c: &mut Canvas, kind: &str, x: i32, y: i32, s: i32) {
             c.circle(x + p(28), y + p(25), p(2).max(1), 0x8fd16f);
             c.fill(x + p(9), y + p(16), p(14), p(2).max(1), 0x5a5a5a);
         }
+        "install" => {
+            // A disk with an arrow into it.
+            c.round(x + p(5), y + p(22), p(30), p(14), p(3), 0x6a6a6a);
+            c.fill(x + p(9), y + p(30), p(8), p(2).max(1), 0x8fd16f);
+            c.fill(x + p(18), y + p(5), p(4), p(12), 0x6f8f57);
+            for k in 0..p(8) {
+                c.fill(x + p(20) - k, y + p(17) + k, 2 * k + 1, 1, 0x6f8f57);
+            }
+        }
         "logs" => {
             // A page of lines, one of them red: something to read through.
             c.round(x + p(7), y + p(3), p(26), p(34), p(3), 0xf0f0f0);

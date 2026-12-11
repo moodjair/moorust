@@ -28,11 +28,14 @@ struct Files {
     last_uid: PathBuf,
     lock: PathBuf,
     password: Box<dyn Fn(&str) -> PathBuf>,
+    /// Where the homes will be once this system runs, when that differs from `homes`
+    /// (an account made for a system that is not running, such as a fresh install).
+    shown: Option<PathBuf>,
 }
 
 impl Files {
     fn system() -> Files {
-        Files { passwd: PASSWD.into(), admins: ADMINS.into(), homes: HOMES.into(), last_uid: LAST_UID.into(), lock: LOCK.into(), password: Box::new(|n| password_path(n).into()) }
+        Files { passwd: PASSWD.into(), admins: ADMINS.into(), homes: HOMES.into(), last_uid: LAST_UID.into(), lock: LOCK.into(), password: Box::new(|n| password_path(n).into()), shown: None }
     }
 
     /// Released when the returned file is dropped.
@@ -212,7 +215,8 @@ fn add_in(files: &Files, name: &str, own: impl Fn(&Path, u32) -> io::Result<()>)
     taken.extend(read_or_empty(&files.last_uid)?.trim().parse::<u32>());
     let uid = next_uid(&users, &taken)?;
     let home = files.homes.join(name);
-    let user = User { name: name.into(), uid, gid: uid, home: home.to_string_lossy().into_owned() };
+    let shown = files.shown.as_ref().unwrap_or(&files.homes).join(name);
+    let user = User { name: name.into(), uid, gid: uid, home: shown.to_string_lossy().into_owned() };
 
     // Nothing left over from an earlier account of this name may open the new one.
     match fs::remove_file((files.password)(name)) {
@@ -231,6 +235,44 @@ fn add_in(files: &Files, name: &str, own: impl Fn(&Path, u32) -> io::Result<()>)
     fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).map_err(fail)?;
     users.push(user.clone());
     write_public(&files.passwd, &passwd_text(&users))?;
+    Ok(user)
+}
+
+/// The first account of a system that is not running yet, such as one being installed:
+/// `etc` is its /etc and `data` its /data, both mounted here. It gets a password and
+/// administrator rights, and a home that belongs to it.
+pub fn provision(etc: &Path, data: &Path, name: &str, password: &str) -> Result<User, String> {
+    provision_in(&provision_files(etc, data), name, password, |home, uid| chown(home, Some(uid), Some(uid)))
+}
+
+fn provision_files(etc: &Path, data: &Path) -> Files {
+    let ssh = etc.join("ssh");
+    Files {
+        passwd: etc.join("passwd"),
+        admins: etc.join("sudo.users"),
+        homes: data.join("home"),
+        last_uid: etc.join("uid.last"),
+        lock: etc.join(".accounts.lock"),
+        password: Box::new(move |n| ssh.join(format!("password.{}", n))),
+        shown: Some(PathBuf::from(HOMES)),
+    }
+}
+
+fn provision_in(files: &Files, name: &str, password: &str, own: impl Fn(&Path, u32) -> io::Result<()>) -> Result<User, String> {
+    if password.chars().count() < MIN_PASSWORD {
+        return Err(format!("password needs at least {} characters", MIN_PASSWORD));
+    }
+    if let Some(dir) = files.passwd.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("{}: {}", dir.display(), e))?;
+    }
+    let user = add_in(files, name, own)?;
+    let stored = (files.password)(name);
+    if let Some(dir) = stored.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("{}: {}", dir.display(), e))?;
+    }
+    write_private(&stored.to_string_lossy(), hash(password)?.as_bytes()).map_err(|e| format!("{}: {}", stored.display(), e))?;
+    let _lock = files.lock()?;
+    set_admin_in(files, name, true)?;
     Ok(user)
 }
 
@@ -372,6 +414,31 @@ mod tests {
     }
 
     #[test]
+    fn the_first_account_of_a_system_being_installed() {
+        let base = std::env::temp_dir().join(format!("moorust-provision-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (etc, data) = (base.join("etc"), base.join("data"));
+        fs::create_dir_all(&etc).unwrap();
+        // The live system's own passwd was carried over; the new account is added to it.
+        fs::write(etc.join("passwd"), "root:x:0:0:root:/root:/bin/sh\n").unwrap();
+        let files = provision_files(&etc, &data);
+        let own = |_: &Path, _| Ok(());
+        assert!(provision_in(&files, "budi", "short", own).is_err());
+        assert!(provision_in(&files, "Bad Name", "long-enough-pass", own).is_err());
+        let user = provision_in(&files, "budi", "long-enough-pass", own).unwrap();
+        // The home is where it will be once running, but made where it is mounted now.
+        assert_eq!((user.uid, user.home.as_str()), (1000, "/data/home/budi"));
+        assert!(data.join("home/budi").is_dir());
+        assert!(fs::read_to_string(etc.join("passwd")).unwrap().contains("budi:x:1000:1000:budi:/data/home/budi:"));
+        assert_eq!(fs::read_to_string(etc.join("sudo.users")).unwrap().trim(), "budi");
+        let stored = fs::read_to_string(etc.join("ssh/password.budi")).unwrap();
+        assert!(matches("long-enough-pass", &stored) && !matches("other-pass-word", &stored));
+        assert_eq!(mode(&etc.join("ssh/password.budi")), 0o600);
+        assert!(provision_in(&files, "budi", "long-enough-pass", own).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn hash_roundtrip() {
         let stored = hash("rahasia-123").unwrap();
         assert!(stored.starts_with("$argon2"));
@@ -392,6 +459,7 @@ mod tests {
             last_uid: dir.join("uid.last"),
             lock: dir.join("lock"),
             password: Box::new(move |n| base.join(format!("password.{}", n))),
+            shown: None,
         };
         (dir, files)
     }

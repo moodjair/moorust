@@ -17,6 +17,7 @@ mod find;
 mod logs;
 mod grid;
 mod input;
+mod installer;
 mod light;
 mod output;
 mod panel;
@@ -64,6 +65,7 @@ fn run() -> Result<(), String> {
         Some("play") => app::run(&mut play::Player::new(args.get(1).map(String::as_str))),
         Some("pdf") => app::run(&mut pdf::PdfViewer::new(args.get(1).map(String::as_str))),
         Some("view") => app::run(&mut viewer::Viewer::new(args.get(1).map(String::as_str))),
+        Some("install") => app::run(&mut installer::Installer::new()),
         Some("disks") => app::run(&mut disks::Disks::new()),
         Some("logs") => app::run(&mut logs::Logs::new(args.get(1).map(String::as_str))),
         Some("settings") => app::run(&mut settings::Settings::new(args.get(1).map(String::as_str))),

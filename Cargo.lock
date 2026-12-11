@@ -1701,6 +1701,7 @@ dependencies = [
  "libc",
  "moorust-fetch",
  "moorust-health",
+ "moorust-users",
  "rsa",
  "sha1 0.10.7",
  "sha2 0.10.9",

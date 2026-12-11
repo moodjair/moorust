@@ -21,7 +21,7 @@ const GROUPS: [&str; 5] = ["Internet", "Office", "Programming", "Media", "System
 
 /// Menu entries: label, group (none for the two below the groups) and the arguments `desk`
 /// is started with.
-pub const MENU: [(&str, &str, &[&str]); 20] = [
+pub const MENU: [(&str, &str, &[&str]); 21] = [
     ("Web browser", "Internet", &["browser"]),
     // Only listed when their add-ons are installed.
     ("Chromium", "Internet", &["chromium"]),
@@ -39,6 +39,8 @@ pub const MENU: [(&str, &str, &[&str]); 20] = [
     ("Disks", "System", &["disks"]),
     ("System logs", "System", &["logs"]),
     ("Settings", "System", &["settings"]),
+    // Only in the live session (see `entries`).
+    ("Install MooRust", "System", &["install"]),
     ("System monitor", "System", &["term", "top"]),
     ("Midnight Commander", "System", &["term", "mc"]),
     ("Lock screen", "", &["lock"]),
@@ -93,6 +95,8 @@ fn entries(home: &str) -> Vec<Entry> {
     let mut all: Vec<Entry> = MENU
         .iter()
         .filter(|m| [Browser::Chromium, Browser::Chrome].iter().all(|b| m.2 != [b.command()] || b.installed()))
+        // A system that is installed has nothing to install.
+        .filter(|m| m.2 != ["install"] || crate::installer::live())
         .map(|&(label, group, args)| Entry { label: label.into(), group, args: args.iter().map(|a| a.to_string()).collect() })
         .collect();
     for app in apps::APPS.iter().filter(|a| apps::version(a.id).is_some()) {

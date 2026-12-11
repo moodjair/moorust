@@ -18,6 +18,8 @@ mod usb;
 
 const USAGE: &str = "usage:
   moorust install DISK [--serial] [--from DIR|BUNDLE] [--yes]   ERASES the disk
+          [--hostname NAME]  the new system's computer name
+          [--user NAME --password-stdin]  its first account (administrator); the password is the first line of stdin, needs --yes
           [--data DISK2]     keep files and settings on a second disk
           [--keep-data]      reinstall the system, leave files and settings as they are
   moorust update BUNDLE|URL|- [--reboot] install a signed new version in the unused slot

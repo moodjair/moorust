@@ -4,6 +4,7 @@
 Usage: qemu.py [group ...]    (default: every group)
 """
 import atexit
+import functools
 import hashlib
 import http.server
 import io
@@ -810,12 +811,15 @@ def firewall():
         vm.kill()
 
 
-def bundle(name, initrd=None, kernel=None):
-    """An update bundle; pieces default to the current build."""
+def bundle(name, initrd=None, kernel=None, release=None):
+    """An update bundle; pieces default to the current build. `release` is the signed note
+    (version and build serial) that images with an update key insist on."""
     files = {
         'vmlinuz': kernel if kernel is not None else open(ROOT + '/build/bzImage', 'rb').read(),
         'initrd': initrd if initrd is not None else open(ROOT + '/build/initramfs.cpio.gz', 'rb').read(),
     }
+    if release is not None:
+        files['release'] = release.encode()
     files['SHA256SUMS'] = ''.join('%s  %s\n' % (hashlib.sha256(v).hexdigest(), k)
                                   for k, v in files.items()).encode()
     out = io.BytesIO()
@@ -880,9 +884,10 @@ def install():
         check('asks before erasing', 'ERASED' in out, out)
         out = vm.send('tidak\r', 20)
         check('anything else cancels', 'nothing was changed' in out, out)
-        out = vm.run('moorust install /dev/vda --serial --yes', 240)
+        out = vm.run("echo 'rahasia-123' | moorust install /dev/vda --serial --yes --hostname kantor-uji --user budi --password-stdin", 240)
         if not check('installs', '[install] done' in out, out):
             return
+        check('installs with the first account', '[install] account budi' in out, out)
         vm.poweroff()
     finally:
         vm.kill()
@@ -919,6 +924,11 @@ def install():
     try:
         if not check('installed disk boots with BIOS', booted(vm), vm.term.screen()):
             return
+        out = vm.run('hostname; cat /etc/hostname; cat /etc/sudo.users; grep budi /etc/passwd; ls -ld /data/home/budi;'
+                     ' ls /etc/ssh/password.budi; cat /etc/ssh/password.budi | head -c 7')
+        check('computer name and first account are on the installed disk',
+              'kantor-uji' in out and 'budi' in out and 'drwx------' in out and '$argon2' in out
+              and '/data/home/budi' in out, out)
         out = vm.run('moorust status; firewall status; df -k /data | grep -o "[0-9]\\{8,\\}" | head -1')
         check('slot a, firewall on', 'running slot : a' in out and '22/tcp' in out, out)
         check('data filesystem fills the disk', int(out.split()[-1]) > 30_000_000, out)
@@ -944,9 +954,60 @@ def install():
         ssh('cat > /usr/lib/moorust/update.pub', public)
         r = ssh('moorust update -', bundle('x'))
         check('an unsigned bundle is refused', r.returncode != 0 and 'not signed' in r.stderr, r.stderr)
+        # The running image says which build it is; older builds are refused even when signed.
+        ssh('printf "version=5.0.0\\nserial=20260601000000\\n" > /usr/lib/moorust/release')
+        r = ssh('moorust update -', signed(bundle('x', release='version=4.0.0\nserial=20260101000000\n'), sign_key))
+        check('a signed but older bundle is refused', r.returncode != 0 and 'older' in r.stderr, r.stdout + r.stderr)
+        r = ssh('moorust update -', signed(bundle('x', release='version=5.0.0\nserial=20260601000000\n'), sign_key))
+        check('the same build is not installed again', r.returncode != 0 and 'already running' in r.stderr, r.stdout + r.stderr)
         r = ssh('moorust update -', signed(bundle('x'), sign_key))
-        check('a signed bundle is accepted', r.returncode == 0 and 'new version is in slot' in r.stdout, r.stdout + r.stderr)
-        ssh('rm /usr/lib/moorust/update.pub')
+        check('a signed bundle without release information is refused', r.returncode != 0 and 'no release' in r.stderr, r.stderr)
+        r = ssh('moorust update -', signed(bundle('x', release='version=5.1.0\nserial=20260701000000\n'), sign_key))
+        check('a signed newer bundle is accepted', r.returncode == 0 and 'new version is in slot' in r.stdout, r.stdout + r.stderr)
+
+        # A configured source: manifest and bundle on a web server, checked by the pinned key.
+        site = WORK + '/site'
+        os.makedirs(site, exist_ok=True)
+        newer = signed(bundle('x', release='version=5.2.0\nserial=20260801000000\n'), sign_key)
+        with open(site + '/moorust-5.2.0.bundle', 'wb') as f:
+            f.write(newer)
+        subprocess.run([ROOT + '/scripts/make-release.sh', site + '/moorust-5.2.0.bundle', site + '/out'],
+                       check=True, capture_output=True, env=dict(os.environ, UPDATE_KEY=sign_key))
+        handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=site + '/out')
+        handler.log_message = lambda *a: None
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        base = 'http://10.0.2.2:%d' % server.server_address[1]
+        r = ssh('moorust update source %s; moorust update check' % base)
+        check('the update source offers the newer build', 'update available: 5.2.0' in r.stdout, r.stdout + r.stderr)
+        r = ssh('moorust update apply; cat /run/moorust/update.progress; cat /var/log/update.last')
+        check('the update is downloaded, checked and staged', r.returncode == 0 and 'slot' in r.stdout and 'done 100' in r.stdout, r.stdout + r.stderr)
+        # The same source after the running image caught up: nothing to do.
+        ssh('printf "version=5.2.0\\nserial=20260801000000\\n" > /usr/lib/moorust/release')
+        r = ssh('moorust update check; moorust update apply')
+        check('up to date is reported and not reinstalled', 'up to date' in r.stdout and 'already running' in r.stderr, r.stdout + r.stderr)
+        # A manifest edited on the way is refused (its signature no longer fits).
+        with open(site + '/out/manifest') as f:
+            text = f.read()
+        with open(site + '/out/manifest', 'w') as f:
+            f.write(text.replace('20260801000000', '20990101000000'))
+        r = ssh('moorust update check')
+        check('a tampered manifest is refused', r.returncode != 0 and 'not signed' in r.stderr, r.stdout + r.stderr)
+        server.shutdown()
+        ssh('rm /usr/lib/moorust/update.pub /usr/lib/moorust/release /etc/update.conf')
+
+        # Scheduled backup to a stick-like target: refused on the same disk, accepted when said so.
+        r = ssh('moorust autobackup set target=/data/stick schedule=daily time=03:00 keep=2; mkdir -p /data/stick;'
+                ' moorust autobackup run; echo rc=$?')
+        check('a backup to the same disk is refused', 'same disk' in r.stdout + r.stderr and 'rc=0' not in r.stdout, r.stdout + r.stderr)
+        r = ssh('moorust autobackup set same-disk=yes; for i in 1 2 3; do moorust autobackup run; sleep 1; done;'
+                ' ls /data/stick/MooRust-backups/*.tar.gz | wc -l; moorust autobackup verify;'
+                ' service timers | grep autobackup; cat /var/log/backup.log | tail -3')
+        check('backups are made, checked and rotated to 2', 'checked' in r.stdout and '\n2\n' in r.stdout and 'complete and readable' in r.stdout, r.stdout + r.stderr)
+        check('the schedule is a timer and the log says it is the same disk', 'autobackup' in r.stdout and 'same disk' in r.stdout, r.stdout)
+        r = ssh('echo changed > /etc/hostname; moorust autobackup restore; cat /etc/hostname')
+        check('restore puts the saved files back', 'kantor-uji' in r.stdout, r.stdout + r.stderr)
+        ssh('moorust autobackup set schedule=off')
 
         damaged = bytearray(bundle('x'))
         damaged[len(damaged) // 2] ^= 1

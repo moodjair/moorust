@@ -14,6 +14,7 @@ fatfs = { version = "0.3", default-features = false, features = ["std", "alloc"]
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 libc = "0.2"
 moorust-health = { path = "../moorust-health" }
+moorust-users = { path = "../moorust-users" }
 sha2 = "0.10"
 sha1 = { version = "0.10", features = ["oid"] }
 rsa = { version = "0.9", default-features = false, features = ["std", "pem"] }

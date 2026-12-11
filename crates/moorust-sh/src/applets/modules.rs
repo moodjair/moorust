@@ -18,6 +18,18 @@ const DIR: &str = "/lib/modules";
 /// driver rather than the sound DSP one, and no waiting for the Intel graphics driver,
 /// which is not included (so there is no sound over HDMI).
 const DEFAULTS: [(&str, &std::ffi::CStr); 2] = [("snd_intel_dspcfg", c"dsp_driver=1"), ("snd_hda_core", c"gpu_bind=0")];
+/// Machines whose firmware describes their sound jack wrongly, by DMI board name.
+const BOARDS: [(&str, &str, &std::ffi::CStr); 1] = [
+    // Intel NUC7i7BN: the front combo jack is listed as headphones only, with no microphone.
+    ("NUC7i7BNB", "snd_hda_intel", c"model=dell-headset-multi"),
+];
+
+/// The options a module is loaded with on this board.
+fn options(name: &str, board: &str) -> &'static std::ffi::CStr {
+    let name = normalize(name);
+    BOARDS.iter().find(|b| b.0 == board.trim() && b.1 == name).map(|b| b.2).or_else(|| DEFAULTS.iter().find(|d| d.0 == name).map(|d| d.1)).unwrap_or(c"")
+}
+
 /// Written once the drivers for the hardware present at boot are in.
 const SETTLED: &str = "/run/modules.settled";
 
@@ -150,7 +162,7 @@ impl Index {
         if Path::new("/sys/module").join(name).join("initstate").exists() {
             return Ok(());
         }
-        let params = DEFAULTS.iter().find(|d| d.0 == normalize(name)).map_or(c"", |d| d.1);
+        let params = options(name, &fs::read_to_string("/sys/class/dmi/id/board_name").unwrap_or_default());
         insert(&Path::new(DIR).join(format!("{}.ko.gz", name)), params)
     }
 }
@@ -368,6 +380,13 @@ mod tests {
         assert!(!m("a[0-9]?c", "axbc"));
         assert!(m("*ab", "aaab"));
         assert!(!m("ab*", "a"));
+    }
+
+    #[test]
+    fn board_options() {
+        assert_eq!(options("snd-hda-intel", "NUC7i7BNB\n"), c"model=dell-headset-multi");
+        assert_eq!(options("snd_hda_intel", "other"), c"");
+        assert_eq!(options("snd_hda_core", "NUC7i7BNB"), c"gpu_bind=0");
     }
 
     #[test]

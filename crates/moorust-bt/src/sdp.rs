@@ -15,6 +15,9 @@ const ERROR_RESPONSE: u8 = 0x01;
 pub const UUID_HID: u16 = 0x1124;
 pub const UUID_PNP: u16 = 0x1200;
 
+/// What `query_hid` says of a device that is no input device.
+pub const NO_HID: &str = "the device has no HID service";
+
 /// A data element: SDP's self-describing values.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Element {
@@ -184,7 +187,7 @@ pub fn query_hid(addr: Addr) -> Result<Hid, String> {
     let hid = search(fd, UUID_HID)?;
     // Not every device has a PnP record; that only loses the vendor's driver.
     let pnp = search(fd, UUID_PNP).unwrap_or_default();
-    hid_from_records(addr, &hid, &pnp).ok_or_else(|| "the device has no HID service".into())
+    hid_from_records(addr, &hid, &pnp).ok_or_else(|| NO_HID.into())
 }
 
 #[cfg(test)]

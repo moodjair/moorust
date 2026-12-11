@@ -193,7 +193,7 @@ fn session(addr: Addr, kind: AddrType, name: &str, adapter: Addr, tell: &mut dyn
         instances.push(Instance { reports, numbered, device });
     }
     if instances.is_empty() {
-        return Err("the device has no HID service".into());
+        return Err(crate::sdp::NO_HID.into());
     }
     // Ask for input reports.
     for i in &instances {

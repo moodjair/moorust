@@ -200,10 +200,10 @@ impl Decoding {
 }
 
 /// The card is held by one player at a time; the last file's thread may still be letting go.
-fn output() -> Result<moorust_sound::alsa::Pcm, String> {
+fn output() -> Result<moorust_sound::Output, String> {
     let mut last = String::new();
     for _ in 0..20 {
-        match moorust_sound::output() {
+        match moorust_sound::Output::open() {
             Ok(p) => return Ok(p),
             Err(e) => last = e,
         }
@@ -227,7 +227,7 @@ fn play_file(path: PathBuf, file: u64, link: Link) {
         let mut s = link.lock().unwrap();
         (s.len, s.title, s.artist) = (d.len, d.title.clone(), d.artist.clone());
     }
-    let pcm = match output() {
+    let mut pcm = match output() {
         Ok(p) => p,
         Err(e) => return fail(e),
     };
@@ -236,7 +236,7 @@ fn play_file(path: PathBuf, file: u64, link: Link) {
         let (playing, seek, volume) = {
             let mut s = link.lock().unwrap();
             if s.file != file {
-                let _ = pcm.stop();
+                pcm.stop();
                 return;
             }
             s.pos = d.pos;
@@ -244,7 +244,7 @@ fn play_file(path: PathBuf, file: u64, link: Link) {
         };
         if let Some(to) = seek {
             if running {
-                let _ = pcm.stop();
+                pcm.stop();
                 running = false;
             }
             d.seek(to);
@@ -252,7 +252,7 @@ fn play_file(path: PathBuf, file: u64, link: Link) {
         }
         if !playing {
             if running {
-                let _ = pcm.stop();
+                pcm.stop();
                 running = false;
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -274,7 +274,7 @@ fn play_file(path: PathBuf, file: u64, link: Link) {
                 }
             }
             Ok(None) => {
-                let _ = pcm.drain();
+                pcm.drain();
                 let mut s = link.lock().unwrap();
                 if s.file == file {
                     (s.ended, s.pos) = (true, s.len);

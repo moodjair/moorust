@@ -290,7 +290,10 @@ impl Settings {
                 }
                 Vec::new()
             }
-            "Sound" => vec![format!("Volume: {}", output("/bin/sound", &["volume"]).trim())],
+            "Sound" => {
+                let to = moorust_sound::bluetooth::device().map_or_else(|| "the speakers".into(), |name| format!("{} (Bluetooth)", name));
+                vec![format!("Volume: {}", output("/bin/sound", &["volume"]).trim()), format!("Sound goes to {}", to)]
+            }
             "Screen" => {
                 // Reading the backlight needs no rights; the desktop writes it.
                 self.brightness = light::Backlight::find(std::path::Path::new(light::BACKLIGHTS)).and_then(|b| b.percent());
@@ -497,8 +500,9 @@ impl Settings {
                 for (i, (label, what)) in [("Quieter", "-10"), ("Louder", "+10"), ("Mute", "mute"), ("Unmute", "unmute"), ("Test tone", "test")].into_iter().enumerate() {
                     button(&mut out, LEFT, 44 + i as i32 * 30, 200, label, Do::Sound(what), ui::BUTTON);
                 }
-                text(&mut out, 210, "Web pages have no sound yet.".into());
-                text(&mut out, 228, "WAV files: sound play FILE".into());
+                text(&mut out, 200, self.lines.get(1).cloned().unwrap_or_default());
+                text(&mut out, 222, "Web pages have no sound yet.".into());
+                text(&mut out, 240, "WAV files: sound play FILE".into());
             }
             "Update" => {
                 for (i, l) in self.lines.iter().take(6).enumerate() {

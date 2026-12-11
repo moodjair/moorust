@@ -1,13 +1,18 @@
-//! `bt`: Bluetooth keyboards, mice and game controllers, without BlueZ. The kernel does
-//! the radio work; we talk to it through its management interface (pairing, keys),
-//! L2CAP + HIDP (classic HID) and GATT + uhid (LE HID).
+//! `bt`: Bluetooth keyboards, mice, game controllers, headphones and speakers, without
+//! BlueZ. The kernel does the radio work; we talk to it through its management interface
+//! (pairing, keys), L2CAP + HIDP (classic HID), GATT + uhid (LE HID) and AVDTP with SBC
+//! (A2DP audio, listening only).
 
+mod a2dp;
 mod att;
+mod avdtp;
 mod daemon;
 mod eir;
 mod hog;
+mod hub;
 mod l2cap;
 mod mgmt;
+mod sbc;
 mod sdp;
 mod store;
 mod uhid;
@@ -31,6 +36,8 @@ const USAGE: &str = "usage:
   bt disconnect ADDRESS     let go of it until the next bt connect
   bt remove ADDRESS         forget a paired device
   bt list                   paired devices
+  bt audio-test FILE [SECONDS]
+                            no radio: take sound as the earbuds would, SBC into FILE
 Logs: /var/log/bluetooth.log";
 
 /// Devices seen by the last `bt scan`: ADDRESS TYPE KIND SIGNAL NAME.
@@ -129,6 +136,8 @@ struct Found {
     kind: AddrType,
     rssi: i8,
     eir: eir::Eir,
+    /// Heard as classic headphones: that is the side to pair, even if it also does LE.
+    classic_audio: bool,
 }
 
 fn scan(seconds: u64) -> Result<Vec<(Addr, Found)>, String> {
@@ -161,6 +170,10 @@ fn scan(seconds: u64) -> Result<Vec<(Addr, Found)>, String> {
                 f.eir.class = new.class.or(f.eir.class);
                 f.eir.appearance = new.appearance.or(f.eir.appearance);
                 f.eir.uuid16.extend(new.uuid16);
+                f.classic_audio |= !kind.is_le() && eir::kind(f.eir.class, None, &f.eir.uuid16) == "audio";
+                if f.classic_audio {
+                    f.kind = AddrType::BrEdr;
+                }
                 // Flag 1: the kernel asks whether to look up the name (classic devices).
                 if flags & 1 != 0 {
                     let mut p = mgmt::addr_param(addr, kind);
@@ -238,6 +251,39 @@ fn line_within(fd: i32, wait: Duration) -> String {
 /// Only a clear yes counts: silence, end of input and anything else mean no.
 fn is_yes(answer: &str) -> bool {
     matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+/// The whole audio path with a stand-in for the earbuds: programs play into it as they
+/// would to real ones, and the SBC frames end up in a file.
+fn audio_test(file: &str, seconds: u64) -> Result<(), String> {
+    require_root()?;
+    if daemon::ask("reload").is_some() {
+        return Err("the Bluetooth daemon runs (bt off does not stop it): audio-test is for a machine without one".into());
+    }
+    // SAFETY: a program that goes away mid-sentence must not end us.
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+    let mut record = fs::File::create(file).map_err(|e| format!("{}: {}", file, e))?;
+    let hub = hub::Hub::new(100, Some(moorust_sound::bluetooth::ROUTE));
+    hub.listen(moorust_sound::bluetooth::SOCKET)?;
+    let (signalling, their_signalling) = a2dp::socket_pair()?;
+    let (media, their_media) = a2dp::socket_pair()?;
+    let (stop, sink_stop) = (AtomicBool::new(false), AtomicBool::new(false));
+    let (_none, incoming) = std::sync::mpsc::channel();
+    let mut media = Some(media);
+    let result = std::thread::scope(|scope| {
+        scope.spawn(|| a2dp::fake_sink(their_signalling, their_media, &mut record, &sink_stop));
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_secs(seconds));
+            stop.store(true, Ordering::Relaxed);
+        });
+        let links = a2dp::Links { signalling, open_media: Box::new(move || media.take().ok_or_else(|| "opened twice".into())), incoming, patience: Duration::ZERO, stop: &stop };
+        let r = a2dp::run(links, "audio-test", &hub, || println!("bt: sound goes to {} for {} s", file, seconds));
+        std::thread::sleep(Duration::from_millis(100));
+        sink_stop.store(true, Ordering::Relaxed);
+        r
+    });
+    let _ = fs::remove_file(moorust_sound::bluetooth::SOCKET);
+    result.map_err(|e| e.to_string())
 }
 
 /// Print a question (a line of its own, which the desktop reads too) and wait for y/n.
@@ -417,9 +463,13 @@ fn pair(addr: Addr) -> Result<(), String> {
     drop(pairing);
     log(&format!("{}: paired (saved as {})", addr, id));
     println!("bt: paired with {}", id);
-    if eir::is_input(&device.what) || device.what == "other" {
+    if !eir::is_input(&device.what) && device.what != "other" && device.what != "audio" {
+        println!("bt: paired, but this {} is {}", device.what, daemon::NOT_USABLE);
+    } else {
         match daemon::ask(&format!("connect {}", id)) {
             Some(Ok(t)) => println!("bt: {}", t),
+            // Nothing to wake it for.
+            Some(Err(e)) if e.starts_with(daemon::NOT_USABLE) => println!("bt: paired, but {}", e),
             Some(Err(e)) => println!("bt: paired, but not connected: {}\nbt: wake it and run: bt connect {}", e, id),
             None => println!("bt: the Bluetooth daemon is not running (bt on starts it)"),
         }
@@ -514,8 +564,15 @@ fn main() {
         Some("disconnect") => address(rest).and_then(disconnect),
         Some("remove") => address(rest).and_then(remove),
         Some("list") => list(),
+        Some("audio-test") => match rest.first() {
+            Some(file) => audio_test(file, rest.get(1).and_then(|s| s.parse().ok()).unwrap_or(10)),
+            None => Err(USAGE.into()),
+        },
         Some("daemon") => {
             DAEMON.store(true, Ordering::Relaxed);
+            // Programs come and go on our sockets: a closed one is an error, not our end.
+            // SAFETY: ignoring a signal.
+            unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
             daemon::run()
         }
         _ => Err(USAGE.into()),

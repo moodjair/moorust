@@ -9,7 +9,7 @@ cargo test --workspace --target x86_64-unknown-linux-musl
 [ -f build/modules/modules.dep ] || ./scripts/fetch-kernel.sh
 ./scripts/build-initramfs.sh
 python3 tests/host.py
-python3 tests/qemu.py basic storage router server box firewall eject
+python3 tests/qemu.py basic storage router server box firewall eject sound
 if command -v grub-mkrescue >/dev/null 2>&1; then
     # test-modules also tells an older download (without WiFi) from a current one.
     [ -f build/lts/test-modules/mac80211_hwsim.ko.gz ] && [ -f build/lts/modules/modules.dep ] || KERNEL_FLAVOR=lts ./scripts/fetch-kernel.sh

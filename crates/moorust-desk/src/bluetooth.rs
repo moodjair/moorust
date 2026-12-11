@@ -1,6 +1,7 @@
-//! The Bluetooth page of Settings: on and off, searching, and pairing keyboards, mice
-//! and game controllers. The work is done by `bt` (as root, through sudo for an
-//! administrator); this shows its tables and, while pairing, the number to type.
+//! The Bluetooth page of Settings: on and off, searching, and pairing keyboards, mice,
+//! game controllers, headphones and speakers. The work is done by `bt` (as root, through
+//! sudo for an administrator); this shows its tables and, while pairing, the number to
+//! type.
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
@@ -61,11 +62,11 @@ pub fn question(line: &str) -> Option<String> {
 }
 
 /// Found devices, the likely ones first: most advertisements in a busy room carry no
-/// name, so named ones lead, then keyboards and the like, then the nearest.
+/// name, so named ones lead, then keyboards, headphones and the like, then the nearest.
 fn most_likely_first(found: &mut [Row]) {
     found.sort_by_key(|r| {
-        let input = matches!(r.what.as_str(), "keyboard" | "mouse" | "gamepad" | "input");
-        (r.name.is_empty(), !input, -r.state.parse::<i32>().unwrap_or(-127))
+        let usable = matches!(r.what.as_str(), "keyboard" | "mouse" | "gamepad" | "joystick" | "input" | "audio");
+        (r.name.is_empty(), !usable, -r.state.parse::<i32>().unwrap_or(-127))
     });
 }
 

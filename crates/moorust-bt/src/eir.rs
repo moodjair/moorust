@@ -13,6 +13,8 @@ pub struct Eir {
 }
 
 pub const UUID_HID_CLASSIC: u16 = 0x1124;
+/// The A2DP sink service: headphones and speakers.
+const UUID_AUDIO_SINK: u16 = 0x110B;
 pub const UUID_HID_LE: u16 = 0x1812;
 
 pub fn parse(mut data: &[u8]) -> Eir {
@@ -85,6 +87,9 @@ pub fn kind(class: Option<u32>, appearance: Option<u16>, uuids: &[u16]) -> &'sta
     if uuids.iter().any(|&u| u == UUID_HID_LE || u == UUID_HID_CLASSIC) {
         return "input";
     }
+    if uuids.contains(&UUID_AUDIO_SINK) {
+        return "audio";
+    }
     "other"
 }
 
@@ -127,6 +132,9 @@ mod tests {
         assert_eq!(kind(None, Some(0x03C4), &[]), "gamepad");
         assert_eq!(kind(None, None, &[0x1812]), "input");
         assert_eq!(kind(None, None, &[]), "other");
+        // Headphones: class 0x240404, or only the A2DP sink service.
+        assert_eq!(kind(Some(0x240404), None, &[]), "audio");
+        assert_eq!(kind(None, None, &[0x110B]), "audio");
         assert!(is_input("gamepad") && !is_input("phone"));
     }
 

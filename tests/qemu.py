@@ -1114,6 +1114,47 @@ def usb_eject():
         vm.kill()
 
 
+def sound():
+    """Sound goes to the card, to the stand-in earbuds of `bt audio-test` while that runs, and
+    back to the card in the middle of a file."""
+    def wav(samples):
+        data = struct.pack('<%dh' % len(samples), *samples)
+        return (b'RIFF' + struct.pack('<I', 36 + len(data)) + b'WAVEfmt ' +
+                struct.pack('<IHHIIHH', 16, 1, 2, 48000, 192000, 4, 16) +
+                b'data' + struct.pack('<I', len(data)) + data)
+
+    # Six seconds of a square wave, louder than the 8000 of `sound test`.
+    long = wav([12000 if (i // 48) % 2 else -12000 for i in range(6 * 48000) for _ in (0, 1)])
+    initrd = initrd_with(WORK, {'/root/long.wav': long})
+    played = WORK + '/speakers.wav'
+    vm = VM(initrd=initrd, extra=['-audiodev', 'wav,id=a0,path=%s,out.frequency=48000' % played,
+                                  '-device', 'virtio-sound-pci,audiodev=a0'])
+    try:
+        if not check('boots', vm.wait_boot(), vm.log):
+            return
+        # QEMU's virtio card reports an I/O error when `sound test` waits for the end, though
+        # the tone is played; what reached the speakers is checked below.
+        vm.run('modprobe virtio_snd; sleep 2; sound test', 60)
+        vm.run('bt audio-test /tmp/buds.sbc 5 > /tmp/at.log 2>&1 &')
+        out = vm.run('sleep 1; cat /run/bluetooth.route; sound volume 50; sound volume', 60)
+        check('the stand-in earbuds take over, with their own volume', 'audio-test' in out and '50%' in out, out)
+        out = vm.run('sound volume 100; sound test; sleep 0.5; wc -c /tmp/buds.sbc', 60)
+        size = re.search(r'(\d+)\s+/tmp/buds.sbc', out)
+        check('sound arrives there as SBC', size and int(size.group(1)) > 20000, out)
+        out = vm.run('sound play /root/long.wav; echo done=$?; cat /tmp/at.log; ls /run', 90)
+        check('a file plays on when the earbuds go', 'done=0' in out and 'bluetooth.route' not in out, out)
+        vm.poweroff()
+    finally:
+        vm.kill()
+    with open(played, 'rb') as f:
+        raw = f.read()[44:]
+    left = struct.unpack('<%dh' % (len(raw) // 2), raw[:len(raw) // 2 * 2])[0::2]
+    tone = sum(1 for v in left if 1000 < abs(v) < 9000) / 48000.0
+    rest = sum(1 for v in left if abs(v) > 11000) / 48000.0
+    check('only the first test tone reached the speakers', 0.2 < tone < 0.7, 'seconds: %.2f' % tone)
+    check('the rest of the file came out of the speakers', 0.5 < rest < 5.5, 'seconds: %.2f' % rest)
+
+
 def wireless():
     """WPA2, PMF and Enterprise logins against a real hostapd."""
     if not os.path.exists(ROOT + '/build/lts/initramfs.cpio.gz'):
@@ -1292,7 +1333,7 @@ def datadisk():
     check('files and accounts survive', out.split() == ['disimpan', '1'], out)
 
 
-GROUPS = {'datadisk': datadisk, 'eject': usb_eject, 'wifi': wireless, 'usb': usb, 'firewall': firewall, 'install': install, 'box': box, 'server': server, 'basic': basic, 'storage': storage, 'router': router, 'iso': iso}
+GROUPS = {'sound': sound, 'datadisk': datadisk, 'eject': usb_eject, 'wifi': wireless, 'usb': usb, 'firewall': firewall, 'install': install, 'box': box, 'server': server, 'basic': basic, 'storage': storage, 'router': router, 'iso': iso}
 
 if __name__ == '__main__':
     try:

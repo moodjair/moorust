@@ -26,7 +26,7 @@ const USAGE: &str = "usage:
   bt status                 the adapter and what is connected
   bt on | off               switch Bluetooth on or off (remembered)
   bt scan [SECONDS]         look for devices (10 s): address, type, kind, signal, name
-  bt pair ADDRESS           pair (for a keyboard: type the number shown on it)
+  bt pair ADDRESS           pair (type or compare the number shown; answer y or n)
   bt connect ADDRESS        use a paired device now
   bt disconnect ADDRESS     let go of it until the next bt connect
   bt remove ADDRESS         forget a paired device
@@ -206,6 +206,72 @@ fn known(addr: Addr) -> Option<Device> {
     from_scan.or_else(|| Store::load().device(addr).cloned())
 }
 
+/// How long a yes/no question waits during pairing: less than the 30 seconds after which
+/// the link gives up on its own.
+const CONFIRM_WAIT: Duration = Duration::from_secs(25);
+
+/// One line from `fd`; empty when none was finished within `wait`. Read byte by byte, so
+/// that nothing after it is taken.
+fn line_within(fd: i32, wait: Duration) -> String {
+    let end = Instant::now() + wait;
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    while line.len() < 64 {
+        let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        let left = end.saturating_duration_since(Instant::now());
+        // SAFETY: one valid pollfd.
+        if left.is_zero() || unsafe { libc::poll(&mut p, 1, left.as_millis() as i32) } <= 0 {
+            return String::new();
+        }
+        // SAFETY: reading one byte into a one byte buffer.
+        if unsafe { libc::read(fd, byte.as_mut_ptr().cast(), 1) } != 1 {
+            return String::new();
+        }
+        if byte[0] == b'\n' {
+            return String::from_utf8_lossy(&line).into_owned();
+        }
+        line.push(byte[0]);
+    }
+    String::new()
+}
+
+/// Only a clear yes counts: silence, end of input and anything else mean no.
+fn is_yes(answer: &str) -> bool {
+    matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+/// Print a question (a line of its own, which the desktop reads too) and wait for y/n.
+fn ask_yes(question: &str, wait: Duration) -> bool {
+    println!("{}  [y/N]", question);
+    let _ = std::io::stdout().flush();
+    is_yes(&line_within(0, wait))
+}
+
+/// Why the keys of a finished pairing must not be saved, if so: `addr` is what was paired,
+/// `id` the identity address the device claims.
+fn refusal(old: &Store, addr: Addr, id: Addr, new: &Store) -> Option<String> {
+    if id != addr && old.knows(id) {
+        return Some(format!("the device calls itself {}, which is already paired (if it is the same one: bt remove {}, then pair again)", id, id));
+    }
+    if old.downgrades(id, &new.link_keys, &new.ltks) {
+        return Some(format!("{} was paired with a code and now pairs without one (to accept that: bt remove {}, then pair again)", id, id));
+    }
+    None
+}
+
+/// Drop from the kernel what a refused pairing left there, then have the daemon load the
+/// saved keys again.
+fn discard(m: &mut Mgmt, index: u16, devices: &[(Addr, AddrType)]) {
+    for &(addr, kind) in devices {
+        let mut p = mgmt::addr_param(addr, kind);
+        p.push(1);
+        if let Err(e) = m.command(mgmt::UNPAIR_DEVICE, index, &p) {
+            log(&format!("{}: unpair: {}", addr, e));
+        }
+    }
+    let _ = daemon::ask("reload");
+}
+
 fn pair(addr: Addr) -> Result<(), String> {
     require_root()?;
     let device = match known(addr) {
@@ -217,6 +283,7 @@ fn pair(addr: Addr) -> Result<(), String> {
             Device { addr, kind: f.kind, what: what(f).into(), name: f.eir.name.clone().unwrap_or_default() }
         }
     };
+    let pairing = store::pairing_lock(store::PAIRING).ok_or("another pairing is running")?;
     let (mut m, index, _) = powered_adapter()?;
     let keyboard = device.what == "keyboard";
     println!("bt: pairing with {} {} ({})...", addr, device.name, device.what);
@@ -226,6 +293,10 @@ fn pair(addr: Addr) -> Result<(), String> {
     let mut identity = (addr, device.kind);
     let mut keys = Store::default();
     let interactive = std::io::stdin().is_terminal();
+    // The user agreed to a keyboard without a code; the user said no.
+    let (mut approved, mut refused) = (false, false);
+    // Bondable only while pairing (the daemon turns it off if we are killed).
+    m.set(mgmt::SET_BONDABLE, index, true)?;
     let result = m.command_with(mgmt::PAIR_DEVICE, index, &params, Duration::from_secs(120), |m, _, event| match event {
         Event::PinRequest { addr: a, kind, secure } if *a == addr => {
             // Old (before 2.1) devices: a keyboard gets a PIN typed on it, the rest "0000".
@@ -237,13 +308,21 @@ fn pair(addr: Addr) -> Result<(), String> {
             let _ = m.send(mgmt::PIN_CODE_REPLY, index, &mgmt::pin_reply(*a, *kind, &pin));
         }
         Event::ConfirmRequest { addr: a, kind, hint, value } if *a == addr => {
-            // We asked to pair with this very device, so its request is accepted; with a
-            // number (hint 0), show it so that it can be checked on a device with a screen.
-            if *hint == 0 {
-                println!("confirm: {:06}  (accepted: the device should show the same number)", value);
-            }
-            log(&format!("{}: confirmation asked (hint {}), accepted", a, hint));
-            let _ = m.send(mgmt::USER_CONFIRM_REPLY, index, &mgmt::addr_param(*a, *kind));
+            // Hint 0: a number to compare, which the user must confirm. Otherwise there
+            // is no code at all ("Just Works"): expected of mice and gamepads, not of
+            // keyboards, which can take one.
+            let yes = if *hint == 0 {
+                ask_yes(&format!("confirm: {:06}  does the device show this same number?", value), CONFIRM_WAIT)
+            } else if keyboard {
+                approved = ask_yes("justworks: this keyboard wants to pair without a code. Pair anyway?", CONFIRM_WAIT);
+                approved
+            } else {
+                true
+            };
+            refused |= !yes;
+            log(&format!("{}: confirmation asked (hint {}), {}", a, hint, if yes { "accepted" } else { "refused" }));
+            let reply = if yes { mgmt::USER_CONFIRM_REPLY } else { mgmt::USER_CONFIRM_NEG_REPLY };
+            let _ = m.send(reply, index, &mgmt::addr_param(*a, *kind));
         }
         Event::PasskeyRequest { addr: a, kind } if *a == addr => {
             log(&format!("{}: the device shows a passkey to type here", a));
@@ -284,6 +363,14 @@ fn pair(addr: Addr) -> Result<(), String> {
         Event::AuthFailed { addr: a, status, .. } if *a == addr => log(&format!("{}: authentication failed: {}", a, mgmt::status_text(*status))),
         _ => {}
     });
+    if let Err(e) = m.set(mgmt::SET_BONDABLE, index, false) {
+        log(&format!("bondable off: {}", e));
+    }
+    if refused {
+        discard(&mut m, index, &[(addr, device.kind)]);
+        log(&format!("{}: pairing refused by the user", addr));
+        return Err("pairing refused".into());
+    }
     match result {
         Ok(_) => {}
         Err(e) if Mgmt::failed_with(&e, mgmt::STATUS_ALREADY_PAIRED) => println!("bt: already paired"),
@@ -295,6 +382,25 @@ fn pair(addr: Addr) -> Result<(), String> {
     // LE keys belong to the identity address, when the device told us one.
     let (id, kind) = identity;
     keys.ltks.retain(|k| k.addr == id || k.addr == addr);
+    let claimed = [(addr, device.kind), (id, kind)];
+    let claimed = if id == addr { &claimed[..1] } else { &claimed[..] };
+    if let Some(why) = refusal(&Store::load(), addr, id, &keys) {
+        discard(&mut m, index, claimed);
+        log(&format!("{}: pairing refused: {}", addr, why));
+        return Err(format!("pairing refused: {}", why));
+    }
+    // The kernel accepts "Just Works" on classic links without asking, so look at what
+    // kind of keys came out.
+    let without_code = keys.link_keys.iter().any(|k| k.just_works()) || keys.ltks.iter().any(|k| k.just_works());
+    let with_code = keys.link_keys.iter().any(|k| k.authenticated()) || keys.ltks.iter().any(|k| k.authenticated());
+    if keyboard && without_code && !with_code && !approved {
+        let question = "justworks: this keyboard paired without a code, so it may not be the one you think. Keep it?";
+        if !ask_yes(question, Duration::from_secs(60)) {
+            discard(&mut m, index, claimed);
+            log(&format!("{}: keyboard without a code, not kept", addr));
+            return Err("pairing refused: the keyboard used no code".into());
+        }
+    }
     let saved = Store::update(|s| {
         for k in keys.link_keys {
             s.add_link_key(k);
@@ -308,6 +414,7 @@ fn pair(addr: Addr) -> Result<(), String> {
         s.add_device(Device { addr: id, kind, what: device.what.clone(), name: device.name.clone() });
     });
     saved?;
+    drop(pairing);
     log(&format!("{}: paired (saved as {})", addr, id));
     println!("bt: paired with {}", id);
     if eir::is_input(&device.what) || device.what == "other" {
@@ -416,5 +523,53 @@ fn main() {
     if let Err(e) = result {
         eprintln!("bt: {}", e);
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mgmt::{LinkKey, Ltk};
+    use std::os::fd::AsRawFd;
+
+    #[test]
+    fn only_a_clear_yes() {
+        assert!(is_yes("y") && is_yes(" Yes\r"));
+        for no in ["", "n", "no", "yess", "password1"] {
+            assert!(!is_yes(no), "{}", no);
+        }
+    }
+
+    #[test]
+    fn answer_lines() {
+        let (r, mut w) = std::io::pipe().unwrap();
+        w.write_all(b"yes\nno\npart").unwrap();
+        let wait = Duration::from_millis(50);
+        assert_eq!(line_within(r.as_raw_fd(), wait), "yes");
+        assert_eq!(line_within(r.as_raw_fd(), wait), "no");
+        // Unfinished, then silent, then closed: no answer.
+        assert_eq!(line_within(r.as_raw_fd(), wait), "");
+        drop(w);
+        assert_eq!(line_within(r.as_raw_fd(), wait), "");
+    }
+
+    #[test]
+    fn no_taking_over_another_record() {
+        let (a, b) = (Addr([1; 6]), Addr([2; 6]));
+        let mut old = Store::default();
+        old.add_device(Device { addr: b, kind: AddrType::LePublic, what: "keyboard".into(), name: "mine".into() });
+        let new = Store::default();
+        assert!(refusal(&old, a, b, &new).unwrap().contains("already paired"));
+        // Its own address, or an identity nobody has, is fine.
+        assert!(refusal(&old, b, b, &new).is_none());
+        assert!(refusal(&old, a, Addr([3; 6]), &new).is_none());
+        // Re-pairing without a code over a key made with one.
+        let ltk = |key_type| Ltk { addr: b, kind: AddrType::LePublic, key_type, central: 0, size: 16, ediv: 0, rand: 0, value: [key_type; 16] };
+        old.add_ltk(ltk(3));
+        let mut new = Store::default();
+        new.add_ltk(ltk(2));
+        assert!(refusal(&old, b, b, &new).unwrap().contains("without one"));
+        new.add_link_key(LinkKey { addr: b, kind: AddrType::BrEdr, key_type: 8, value: [0; 16], pin_len: 0 });
+        assert!(refusal(&old, b, b, &new).is_none());
     }
 }

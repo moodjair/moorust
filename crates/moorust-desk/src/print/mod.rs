@@ -22,6 +22,39 @@ pub mod raster;
 
 use std::time::Duration;
 
+/// Characters that must not reach a terminal or the screen from a printer or the network:
+/// controls (escapes, line breaks) and the ones that reorder or break text.
+pub fn hidden(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// `text` without the `hidden` characters.
+pub fn clean(text: &str) -> String {
+    text.chars().filter(|&c| !hidden(c)).collect()
+}
+
+/// Where a printer address leads, short enough to show: "192.168.1.20", with the port when
+/// it is not the usual one.
+pub fn short_address(uri: &str) -> String {
+    match client::parse_uri(uri) {
+        Ok(a) => {
+            let host = if a.host.contains(':') { format!("[{}]", a.host) } else { a.host };
+            if a.port == 631 { host } else { format!("{}:{}", host, a.port) }
+        }
+        Err(_) => clean(uri),
+    }
+}
+
+/// The row to select in a list of `choices`: the one selected before if it is still there,
+/// else (with nothing selected before) the first saved printer. A found printer is only
+/// ever selected by the person: anyone on the network can announce one.
+pub fn preselect(choices: &[Choice], before: Option<&str>) -> Option<usize> {
+    match before {
+        Some(uri) => choices.iter().position(|c| c.uri == uri),
+        None => choices.iter().position(|c| c.saved),
+    }
+}
+
 /// The name printers show for whoever printed.
 pub fn user() -> String {
     // SAFETY: plain getter.
@@ -72,8 +105,40 @@ pub fn choices(conf: &conf::Conf, found: &[mdns::Found]) -> Vec<Choice> {
     out
 }
 
+/// The saved printer `name` stands for: the exact name, or the only saved name it starts.
+/// None when no saved name does; an error when several do.
+fn saved_match<'a>(conf: &'a conf::Conf, name: &str) -> Result<Option<&'a (String, String)>, String> {
+    if let Some(p) = conf.printers.iter().find(|(n, _)| n == name) {
+        return Ok(Some(p));
+    }
+    let lower = name.to_lowercase();
+    let hits: Vec<&(String, String)> = conf.printers.iter().filter(|(n, _)| !lower.is_empty() && n.to_lowercase().starts_with(&lower)).collect();
+    match hits.as_slice() {
+        [] => Ok(None),
+        [one] => Ok(Some(one)),
+        many => Err(format!("{} saved printers match {}: {}", many.len(), name, many.iter().map(|p| p.0.as_str()).collect::<Vec<_>>().join(", "))),
+    }
+}
+
+/// The only found printer whose name starts with `name`.
+fn found_match<'a>(found: &'a [mdns::Found], name: &str) -> Result<Option<&'a mdns::Found>, String> {
+    let lower = name.to_lowercase();
+    let hits: Vec<&mdns::Found> = found.iter().filter(|f| !lower.is_empty() && f.name.to_lowercase().starts_with(&lower)).collect();
+    match hits.as_slice() {
+        [] => Ok(None),
+        [one] => Ok(Some(one)),
+        many => Err(format!(
+            "{} printers match {}: {} (use the address instead)",
+            many.len(),
+            name,
+            many.iter().map(|f| format!("{} at {}", f.name, short_address(&f.uri()))).collect::<Vec<_>>().join(", ")
+        )),
+    }
+}
+
 /// What `-P` named: a saved printer, an address, or a printer found on the network by
-/// (the start of) its name. None means the default.
+/// (the start of) its name. None means the default. Saved printers come first, so that
+/// nothing announced on the network can stand in for one.
 pub fn target(name: Option<&str>) -> Result<(String, String), String> {
     let conf = conf::Conf::load();
     let Some(name) = name else {
@@ -81,20 +146,19 @@ pub fn target(name: Option<&str>) -> Result<(String, String), String> {
             "no default printer: find one with `print list`, then `print add NAME ADDRESS` and `print default NAME` (or use -P)".to_string()
         });
     };
-    if let Some(uri) = conf.uri(name) {
-        return Ok((name.into(), uri.into()));
+    if let Some((n, uri)) = saved_match(&conf, name)? {
+        return Ok((n.clone(), uri.clone()));
     }
-    if name.contains("://") || name.parse::<std::net::IpAddr>().is_ok() {
+    // A dotted word is a host name: it is not looked for among announced names.
+    let host_name = name.contains('.') && !name.contains(char::is_whitespace);
+    if name.contains("://") || name.parse::<std::net::IpAddr>().is_ok() || host_name {
         return Ok((name.into(), client::normalize(name)?));
     }
     let found = mdns::browse(Duration::from_secs(2))?;
-    let lower = name.to_lowercase();
-    let hits: Vec<&mdns::Found> = found.iter().filter(|f| f.name.to_lowercase().starts_with(&lower)).collect();
-    match hits.as_slice() {
-        [one] => Ok((one.name.clone(), one.uri())),
-        [] if name.contains('.') => Ok((name.into(), client::normalize(name)?)),
-        [] => Err(format!("no printer called {} (saved printers: {}; see `print list`)", name, conf.printers.iter().map(|p| p.0.as_str()).collect::<Vec<_>>().join(", "))),
-        many => Err(format!("{} printers match {}: {}", many.len(), name, many.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", "))),
+    match found_match(&found, name)? {
+        // The address goes along, so that the person sees where the document went.
+        Some(f) => Ok((format!("{} (found at {})", f.name, short_address(&f.uri())), f.uri())),
+        None => Err(format!("no printer called {} (saved printers: {}; see `print list`)", name, conf.printers.iter().map(|p| p.0.as_str()).collect::<Vec<_>>().join(", "))),
     }
 }
 
@@ -123,4 +187,52 @@ pub fn test_page(name: &str, uri: &str) -> Result<i32, String> {
     let pdf = pdfwrite::test_page(&test_page_lines(name, uri, &info), size);
     let p = job::prepare(pdf, "MooRust test page", &info, &job::Choices::default())?;
     client::print_job(uri, &me, "MooRust test page", &p.format, &p.data, &p.options)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn found(name: &str, last: u8) -> mdns::Found {
+        mdns::Found { name: name.into(), address: Some(std::net::Ipv4Addr::new(10, 0, 0, last)), port: 631, ..Default::default() }
+    }
+
+    #[test]
+    fn only_saved_printers_are_preselected() {
+        let none = conf::Conf::default();
+        let list = choices(&none, &[found("Evil", 6)]);
+        assert_eq!(preselect(&list, None), None);
+        assert_eq!(preselect(&list, Some(&list[0].uri)), Some(0));
+        let mut saved = none.clone();
+        saved.add("office", "ipp://10.0.0.2:631/ipp/print").unwrap();
+        let list = choices(&saved, &[found("Evil", 6)]);
+        assert_eq!(preselect(&list, None), Some(0));
+        // A chosen printer that is gone does not turn into another one.
+        assert_eq!(preselect(&list, Some("ipp://10.0.0.9:631/ipp/print")), None);
+    }
+
+    #[test]
+    fn prefixes_are_unambiguous_and_saved_names_come_first() {
+        let mut c = conf::Conf::default();
+        c.add("office", "ipp://a/").unwrap();
+        c.add("office-2", "ipp://b/").unwrap();
+        c.add("lab", "ipp://c/").unwrap();
+        assert_eq!(saved_match(&c, "office").unwrap().unwrap().1, "ipp://a/");
+        assert_eq!(saved_match(&c, "La").unwrap().unwrap().0, "lab");
+        assert!(saved_match(&c, "off").unwrap_err().contains("office-2"));
+        assert_eq!(saved_match(&c, "zz").unwrap(), None);
+        assert_eq!(saved_match(&c, "").unwrap(), None);
+        let two = [found("Laser", 1), found("Laser", 2)];
+        let error = found_match(&two, "las").unwrap_err();
+        assert!(error.contains("10.0.0.1") && error.contains("10.0.0.2"), "{}", error);
+        assert_eq!(found_match(&two[..1], "las").unwrap(), Some(&two[0]));
+        assert_eq!(found_match(&two, "").unwrap(), None);
+    }
+
+    #[test]
+    fn short_addresses_and_cleaning() {
+        assert_eq!(short_address("ipp://10.0.0.2:631/ipp/print"), "10.0.0.2");
+        assert_eq!(short_address("ipps://10.0.0.2:443/ipp/print"), "10.0.0.2:443");
+        assert_eq!(clean("a\u{1b}[2J\r\n\u{9b}\u{202e}b \u{e9}"), "a[2Jb \u{e9}");
+    }
 }

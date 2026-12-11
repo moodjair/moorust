@@ -3,7 +3,7 @@
 //! uhid device. The keyboard lights go the other way. One thread per connected device.
 
 use std::os::fd::AsRawFd;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::att::{self, Characteristic, Failure, Gatt};
 use crate::l2cap;
@@ -17,6 +17,19 @@ const UUID_PNP_ID: u16 = 0x2A50;
 const UUID_HID_INFO: u16 = 0x2A4A;
 const UUID_REPORT_MAP: u16 = 0x2A4B;
 const UUID_REPORT: u16 = 0x2A4D;
+
+/// One per kind of device in a combined one; more is not a keyboard or a mouse.
+const MAX_HID_SERVICES: usize = 4;
+/// For everything from the first request to the last: a slow or endless device is let go.
+const SETUP_TIME: Duration = Duration::from_secs(60);
+
+fn hid_services(services: &[att::Service]) -> Result<Vec<&att::Service>, String> {
+    let found: Vec<_> = services.iter().filter(|s| s.uuid == Some(UUID_HID_SERVICE)).collect();
+    if found.len() > MAX_HID_SERVICES {
+        return Err(format!("the device has {} HID services (at most {})", found.len(), MAX_HID_SERVICES));
+    }
+    Ok(found)
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Report {
@@ -80,13 +93,13 @@ fn read_service(gatt: &mut Gatt, service: &att::Service) -> Result<(Vec<u8>, Vec
     let mut country = 0;
     for (k, c) in chars.iter().enumerate() {
         // A characteristic's descriptors sit between its value and the next declaration.
-        let end = chars.get(k + 1).map_or(service.end, |n: &Characteristic| n.decl - 1);
+        let end = chars.get(k + 1).map_or(service.end, |n: &Characteristic| n.decl.saturating_sub(1));
         match c.uuid {
             Some(UUID_REPORT_MAP) => map = gatt.read_long(c.value).map_err(|e| format!("report map: {}", e))?,
             Some(UUID_HID_INFO) => country = gatt.read_long(c.value).ok().and_then(|v| v.get(2).copied()).unwrap_or(0),
             Some(UUID_REPORT) => {
                 let mut report = Report { handle: c.value, props: c.props, id: 0, rtype: uhid::INPUT_REPORT, ccc: None };
-                for (handle, kind) in gatt.descriptors(c.value + 1, end).map_err(fail)? {
+                for (handle, kind) in gatt.descriptors(c.value.saturating_add(1), end).map_err(fail)? {
                     match kind {
                         Some(att::UUID_CCC) => report.ccc = Some(handle),
                         Some(att::UUID_REPORT_REFERENCE) => {
@@ -143,6 +156,8 @@ fn session(addr: Addr, kind: AddrType, name: &str, adapter: Addr, tell: &mut dyn
     // MEDIUM: the link is encrypted with the stored key before anything is read.
     let sock = l2cap::connect(addr, kind, 0, l2cap::CID_ATT, l2cap::SECURITY_MEDIUM, Duration::from_secs(30))?;
     let mut gatt = Gatt::new(sock);
+    let deadline = Instant::now() + SETUP_TIME;
+    gatt.deadline = Some(deadline);
     if let Err(e) = gatt.exchange_mtu() {
         log(&format!("{}: MTU exchange: {} (staying at 23)", addr, e));
     }
@@ -150,7 +165,7 @@ fn session(addr: Addr, kind: AddrType, name: &str, adapter: Addr, tell: &mut dyn
     log(&format!("{}: {} services, MTU {}", addr, services.len(), gatt.mtu));
     let (vendor, product, version) = pnp(&mut gatt, &services);
     let mut instances = Vec::new();
-    for s in services.iter().filter(|s| s.uuid == Some(UUID_HID_SERVICE)) {
+    for s in hid_services(&services)? {
         let (map, reports, country) = read_service(&mut gatt, s)?;
         let numbered = uhid::has_report_ids(&map);
         log(&format!(
@@ -190,6 +205,10 @@ fn session(addr: Addr, kind: AddrType, name: &str, adapter: Addr, tell: &mut dyn
             }
         }
     }
+    if Instant::now() >= deadline {
+        return Err("the device took too long to set up".into());
+    }
+    gatt.deadline = None;
     let text = format!("{} works as an input device", name);
     log(&format!("{}: {}", addr, text));
     tell(Ok(text));
@@ -261,6 +280,13 @@ fn serve(gatt: &mut Gatt, instances: &mut [Instance]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn few_hid_services() {
+        let s = att::Service { start: 1, end: 2, uuid: Some(UUID_HID_SERVICE) };
+        assert_eq!(hid_services(&vec![s.clone(); MAX_HID_SERVICES]).unwrap().len(), MAX_HID_SERVICES);
+        assert!(hid_services(&vec![s; MAX_HID_SERVICES + 1]).is_err());
+    }
 
     #[test]
     fn report_numbers() {

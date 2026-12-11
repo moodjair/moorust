@@ -74,7 +74,17 @@ impl Conf {
         self.uri(name).map(|u| (name, u))
     }
 
+    /// Save a printer under a new name. A name in use is not given another address
+    /// unasked: documents would go elsewhere without anyone noticing.
     pub fn add(&mut self, name: &str, uri: &str) -> Result<(), String> {
+        if let Some(old) = self.uri(name).filter(|&old| old != uri) {
+            return Err(format!("there is already a printer called {} (at {}): take another name, or remove it first", name, old));
+        }
+        self.replace(name, uri)
+    }
+
+    /// Save a printer, whether or not the name is in use.
+    pub fn replace(&mut self, name: &str, uri: &str) -> Result<(), String> {
         if !valid_name(name) {
             return Err("printer names: letters, digits, '-', '_' and '.'".into());
         }
@@ -118,6 +128,17 @@ mod tests {
         assert_eq!(c.default, None);
         assert!(c.remove("b").is_err());
         assert!(c.add("bad name", "x").is_err());
+    }
+
+    #[test]
+    fn a_name_in_use_is_not_taken_over() {
+        let mut c = Conf::default();
+        c.add("office", "ipp://a/").unwrap();
+        c.add("office", "ipp://a/").unwrap();
+        assert!(c.add("office", "ipp://b/").unwrap_err().contains("already"));
+        assert_eq!(c.uri("office"), Some("ipp://a/"));
+        c.replace("office", "ipp://b/").unwrap();
+        assert_eq!(c.printers, [("office".to_string(), "ipp://b/".to_string())]);
     }
 
     #[test]

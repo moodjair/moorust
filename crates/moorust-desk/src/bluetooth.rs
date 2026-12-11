@@ -46,6 +46,27 @@ pub fn passkey(line: &str) -> Option<String> {
     (!digits.is_empty()).then_some(digits)
 }
 
+/// What to ask the user, from a yes/no question `bt pair` prints.
+pub fn question(line: &str) -> Option<String> {
+    if let Some(rest) = line.strip_prefix("confirm: ") {
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        return Some(format!("Does the device show {}?", digits));
+    }
+    let rest = line.strip_prefix("justworks: ")?;
+    Some(if rest.contains("Keep it?") {
+        "No code was used. Keep this keyboard?".into()
+    } else {
+        "This keyboard uses no code. Pair anyway?".into()
+    })
+}
+
+/// A device's button: the address first, which a name cannot imitate or push away.
+fn label(r: &Row) -> String {
+    let state = if r.paired { r.state.clone() } else { format!("{} dBm", r.state) };
+    let name = if r.name.is_empty() { String::new() } else { format!("  {}", r.name) };
+    format!("{}{}  ({}, {})", r.addr, name, r.what, state)
+}
+
 /// The adapter line of /run/bluetooth.status, or what is missing.
 pub fn adapter() -> (String, Option<bool>) {
     let status = std::fs::read_to_string("/run/bluetooth.status").unwrap_or_default();
@@ -68,6 +89,8 @@ pub enum Act {
     Connect,
     Disconnect,
     Remove,
+    /// Yes or no to what `bt pair` asks.
+    Confirm(bool),
 }
 
 pub enum Item {
@@ -90,14 +113,18 @@ pub struct Page {
     working: Option<mpsc::Receiver<Msg>>,
     /// The number to type on the keyboard being paired.
     passkey: Option<String>,
+    /// A question waiting for yes or no, and where the answer goes.
+    question: Option<String>,
+    answers: Option<mpsc::Sender<bool>>,
     message: Option<String>,
     /// Pairing or removing changed the paired list: read it again.
     stale: bool,
 }
 
 /// Run `bt ARGS` as root, passing each line it prints; the last one is the result.
-fn run_bt(password: &str, args: &[&str], tx: &mpsc::Sender<Msg>) -> Result<String, String> {
-    let mut command = if admin::am_root() {
+fn run_bt(password: &str, args: &[&str], tx: &mpsc::Sender<Msg>, answers: mpsc::Receiver<bool>) -> Result<String, String> {
+    let root = admin::am_root();
+    let mut command = if root {
         Command::new("/bin/bt")
     } else if password.is_empty() {
         return Err("type your password below first".into());
@@ -108,7 +135,16 @@ fn run_bt(password: &str, args: &[&str], tx: &mpsc::Sender<Msg>) -> Result<Strin
     };
     let mut child = command.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
     if let Some(mut pipe) = child.stdin.take() {
-        let _ = pipe.write_all(format!("{}\n", password).as_bytes());
+        // The password is for sudo, which takes only its line: bt reads the answers.
+        if !root {
+            let _ = pipe.write_all(format!("{}\n", password).as_bytes());
+        }
+        // Open until the page lets go of the sender; closed means no.
+        thread::spawn(move || {
+            while let Ok(yes) = answers.recv() {
+                let _ = pipe.write_all(if yes { b"yes\n" } else { b"no\n" });
+            }
+        });
     }
     let mut all = String::new();
     if let Some(out) = child.stdout.take() {
@@ -154,14 +190,16 @@ impl Page {
         }
         out.push(Item::Text(Rect { x: left, y: 72, w: width, h: 18 }, "Paired devices first, then the ones found:".into()));
         for (i, r) in self.rows().iter().enumerate() {
-            let name = if r.name.is_empty() { r.addr.as_str() } else { r.name.as_str() };
-            let state = if r.paired { r.state.clone() } else { format!("{} dBm", r.state) };
-            let label = format!("{}  ({}, {})", name, r.what, state);
             let colour = if self.selected.as_deref() == Some(&r.addr) { ui::ACCENT } else { ui::BUTTON };
-            out.push(Item::Button(Rect { x: left, y: 94 + i as i32 * 28, w: width, h: 24 }, label, Act::Select(r.addr.clone()), colour));
+            out.push(Item::Button(Rect { x: left, y: 94 + i as i32 * 28, w: width, h: 24 }, label(r), Act::Select(r.addr.clone()), colour));
         }
         let y = 94 + ROWS as i32 * 28 + 6;
-        if let Some(r) = self.rows().into_iter().find(|r| Some(&r.addr) == self.selected.as_ref()) {
+        if let Some(q) = &self.question {
+            // Instead of the device's buttons; "No" first, as it is the default.
+            out.push(Item::Button(Rect { x: left, y, w: 106, h: 24 }, "No".into(), Act::Confirm(false), ui::ACCENT));
+            out.push(Item::Button(Rect { x: left + 112, y, w: 106, h: 24 }, "Yes".into(), Act::Confirm(true), ui::BUTTON));
+            out.push(Item::Text(Rect { x: left, y: y + 32, w: width, h: 18 }, q.clone()));
+        } else if let Some(r) = self.rows().into_iter().find(|r| Some(&r.addr) == self.selected.as_ref()) {
             let mut x = left;
             let mut button = |label: &str, act: Act| {
                 out.push(Item::Button(Rect { x, y, w: 106, h: 24 }, label.into(), act, ui::BUTTON));
@@ -175,7 +213,7 @@ impl Page {
                 button("Pair", Act::Pair);
             }
         }
-        if let Some(p) = &self.passkey {
+        if let Some(p) = self.passkey.as_ref().filter(|_| self.question.is_none()) {
             out.push(Item::Text(Rect { x: left, y: y + 32, w: width, h: 18 }, format!("Type {} on the keyboard, then press Enter.", p)));
         }
         out
@@ -185,6 +223,14 @@ impl Page {
     pub fn act(&mut self, act: Act, password: &str) -> Option<String> {
         if let Act::Select(addr) = act {
             self.selected = Some(addr);
+            return None;
+        }
+        if let Act::Confirm(yes) = act {
+            if self.question.take().is_some() {
+                if let Some(a) = &self.answers {
+                    let _ = a.send(yes);
+                }
+            }
             return None;
         }
         if self.working.is_some() {
@@ -198,7 +244,7 @@ impl Page {
             Act::Connect => (vec!["connect".into(), addr], "connecting..."),
             Act::Disconnect => (vec!["disconnect".into(), addr], "disconnecting..."),
             Act::Remove => (vec!["remove".into(), addr.clone()], "forgetting..."),
-            Act::Select(_) => unreachable!(),
+            Act::Select(_) | Act::Confirm(_) => unreachable!(),
         };
         let scan = act == Act::Scan;
         if act == Act::Remove {
@@ -206,13 +252,15 @@ impl Page {
         }
         let (tx, rx) = mpsc::channel();
         let password = password.to_string();
+        let (answers, asked) = mpsc::channel();
         thread::spawn(move || {
             let words: Vec<&str> = args.iter().map(String::as_str).collect();
-            let r = run_bt(&password, &words, &tx);
+            let r = run_bt(&password, &words, &tx, asked);
             let _ = tx.send(Msg::Done(r, scan));
         });
         self.working = Some(rx);
-        self.passkey = None;
+        self.answers = Some(answers);
+        (self.passkey, self.question) = (None, None);
         Some(note.into())
     }
 
@@ -224,7 +272,7 @@ impl Page {
         let (tx, rx) = mpsc::channel();
         let password = password.to_string();
         thread::spawn(move || {
-            let r = run_bt(&password, &["list"], &tx);
+            let r = run_bt(&password, &["list"], &tx, mpsc::channel().1);
             let _ = tx.send(Msg::Done(r.map(|t| format!("LIST\n{}", t)), false));
         });
         self.working = Some(rx);
@@ -242,7 +290,9 @@ impl Page {
             changed = true;
             match msg {
                 Msg::Line(line) => {
-                    if let Some(p) = passkey(&line) {
+                    if let Some(q) = question(&line) {
+                        self.question = Some(q);
+                    } else if let Some(p) = passkey(&line) {
                         self.passkey = Some(p);
                     } else if let Some(t) = line.strip_prefix("bt: ") {
                         self.message = Some(t.to_string());
@@ -250,7 +300,7 @@ impl Page {
                 }
                 Msg::Done(result, scan) => {
                     self.working = None;
-                    self.passkey = None;
+                    (self.passkey, self.question, self.answers) = (None, None, None);
                     match result {
                         Ok(text) if text.starts_with("LIST\n") => self.paired = parse(&text, true),
                         Ok(text) if scan => {
@@ -297,6 +347,34 @@ mod tests {
         assert_eq!((rows[0].what.as_str(), rows[0].state.as_str(), rows[0].name.as_str()), ("gamepad", "input", "Wireless Controller"));
         assert_eq!(rows[1].name, "");
         assert!(parse("bt: looking...\n", false).is_empty());
+    }
+
+    #[test]
+    fn questions() {
+        assert_eq!(question("confirm: 012345  does the device show this same number?  [y/N]").as_deref(), Some("Does the device show 012345?"));
+        assert_eq!(question("justworks: this keyboard wants to pair without a code. Pair anyway?  [y/N]").as_deref(), Some("This keyboard uses no code. Pair anyway?"));
+        assert_eq!(question("justworks: ... Keep it?  [y/N]").as_deref(), Some("No code was used. Keep this keyboard?"));
+        assert_eq!(question("passkey: 012345"), None);
+    }
+
+    #[test]
+    fn question_buttons() {
+        let (tx, rx) = mpsc::channel();
+        let mut page = Page { on: Some(true), question: Some("sure?".into()), answers: Some(tx), working: Some(mpsc::channel().1), ..Page::default() };
+        let asks = |p: &Page| p.items(0, 400).iter().filter(|i| matches!(i, Item::Button(_, _, Act::Confirm(_), _))).count();
+        assert_eq!(asks(&page), 2);
+        assert_eq!(page.act(Act::Confirm(false), ""), None);
+        assert_eq!(rx.try_recv(), Ok(false));
+        assert_eq!(asks(&page), 0);
+        // A second press answers nothing.
+        page.act(Act::Confirm(true), "");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn rows_show_addresses() {
+        let row = parse("ADDRESS\nAA:BB:CC:DD:EE:01  bredr  keyboard  -40  K380\n", false);
+        assert_eq!(label(&row[0]), "AA:BB:CC:DD:EE:01  K380  (keyboard, -40 dBm)");
     }
 
     #[test]

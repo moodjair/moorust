@@ -412,6 +412,11 @@ fn archive_stem(name: &str) -> &str {
     ARCHIVES.iter().filter(|x| lower.ends_with(*x) && lower.len() > x.len()).map(|x| &name[..name.len() - x.len()]).min_by_key(|s| s.len()).unwrap_or(name)
 }
 
+/// Names for `tar` and `zip`: "./" keeps one that starts with "-" from being an option.
+fn archive_operands(names: &[String]) -> Vec<String> {
+    names.iter().map(|n| format!("./{}", n)).collect()
+}
+
 /// A zip archive starts with a local file header (or, when empty, the end record).
 fn is_zip(path: &Path) -> bool {
     let mut head = [0u8; 4];
@@ -883,14 +888,14 @@ impl Files {
         let name = archive_name(paths.len(), &first.file_name().unwrap_or_default().to_string_lossy(), if zip { "zip" } else { "tar.gz" });
         let to = free_name(&dir, &name);
         let names: Vec<String> = paths.iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
+        let operands = archive_operands(&names);
         let mut cmd = if zip {
-            // "./" keeps a name that starts with "-" from being read as an option.
             let mut c = Command::new("/bin/zip");
-            c.current_dir(&dir).arg("-r").arg("-q").arg("-y").arg(&to).args(names.iter().map(|n| format!("./{}", n)));
+            c.current_dir(&dir).arg("-r").arg("-q").arg("-y").arg(&to).args(&operands);
             c
         } else {
             let mut c = Command::new("/bin/tar");
-            c.arg("-czf").arg(&to).arg("-C").arg(&dir).args(&names);
+            c.arg("-czf").arg(&to).arg("-C").arg(&dir).args(&operands);
             c
         };
         let done = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
@@ -1988,6 +1993,12 @@ impl App for Files {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn names_are_never_options() {
+        let names = ["--directory".to_string(), "-x".to_string(), "a".to_string()];
+        assert_eq!(super::archive_operands(&names), ["./--directory", "./-x", "./a"]);
+    }
 
     #[test]
     fn archive_names() {

@@ -18,6 +18,16 @@ impl Format {
     }
 }
 
+// The paper size and the resolution come from the printer: these bound what is drawn.
+/// The most pixels on a page (A3 at 600 dpi is 70 million).
+pub const MAX_PIXELS: u64 = 80_000_000;
+/// The most pixels along one side (the renderer counts them in 16 bits).
+const MAX_SIDE: u32 = 30_000;
+pub const MIN_DPI: u32 = 72;
+pub const MAX_DPI: u32 = 600;
+/// Paper sides in points: a quarter inch to 2000 inches (rolls).
+const POINTS: std::ops::RangeInclusive<f32> = 18.0..=144_000.0;
+
 /// How the pages are to be printed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Setup {
@@ -43,6 +53,15 @@ impl Setup {
     }
     pub fn bytes_per_pixel(&self) -> usize {
         if self.color { 3 } else { 1 }
+    }
+    /// The bytes of one page of pixels; None when there is none or more than can be drawn.
+    pub fn page_bytes(&self) -> Option<usize> {
+        let (w, h) = (self.width(), self.height());
+        let pixels = (w as u64).checked_mul(h as u64)?;
+        if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE || pixels > MAX_PIXELS {
+            return None;
+        }
+        usize::try_from(pixels).ok()?.checked_mul(self.bytes_per_pixel())
     }
 
     /// Mirror the page across (x) and along (y) the paper: what the printer's duplex unit
@@ -91,7 +110,7 @@ pub fn pwg_header(setup: &Setup, page: u32) -> Vec<u8> {
     put_u32(&mut h, 376, ht);
     put_u32(&mut h, 384, 8);
     put_u32(&mut h, 388, 8 * bpp);
-    put_u32(&mut h, 392, w * bpp);
+    put_u32(&mut h, 392, w.saturating_mul(bpp));
     // sRGB is 19 and sGray 18 in the CUPS colour space numbers PWG raster uses.
     put_u32(&mut h, 400, if setup.color { 19 } else { 18 });
     put_u32(&mut h, 420, bpp);
@@ -157,7 +176,7 @@ pub fn pack_line(line: &[u8], bpp: usize, out: &mut Vec<u8>) {
 pub fn write_page(out: &mut Vec<u8>, setup: &Setup, page: u32, pixels: &[u8]) {
     let (w, h) = (setup.width() as usize, setup.height() as usize);
     let bpp = setup.bytes_per_pixel();
-    assert_eq!(pixels.len(), w * h * bpp, "page pixels do not match the page size");
+    assert_eq!(Some(pixels.len()), w.checked_mul(h).and_then(|n| n.checked_mul(bpp)), "page pixels do not match the page size");
     match setup.format {
         Format::Pwg => out.extend(pwg_header(setup, page)),
         Format::Urf => out.extend(urf_header(setup)),
@@ -192,7 +211,8 @@ pub fn write_page(out: &mut Vec<u8>, setup: &Setup, page: u32, pixels: &[u8]) {
 
 /// Read back a page's pixels (for tests, and to check what was made).
 pub fn unpack_page(data: &[u8], w: usize, h: usize, bpp: usize) -> Result<(Vec<u8>, usize), String> {
-    let mut out = Vec::with_capacity(w * h * bpp);
+    let size = w.checked_mul(h).and_then(|n| n.checked_mul(bpp)).ok_or("raster page too large")?;
+    let mut out = Vec::with_capacity(size.min(data.len()));
     let mut at = 0;
     let mut next = || -> Result<u8, String> {
         let b = *data.get(at).ok_or("raster data cut short")?;
@@ -246,7 +266,8 @@ pub fn media_size(name: &str) -> Option<(f32, f32)> {
     let (unit, scale) = if let Some(d) = dims.strip_suffix("mm") { (d, 72.0 / 25.4) } else { (dims.strip_suffix("in")?, 72.0) };
     let (w, h) = unit.split_once('x')?;
     let (w, h): (f32, f32) = (w.parse().ok()?, h.parse().ok()?);
-    (w > 0.0 && h > 0.0).then_some((w * scale, h * scale))
+    let (w, h) = (w * scale, h * scale);
+    (POINTS.contains(&w) && POINTS.contains(&h)).then_some((w, h))
 }
 
 /// The full PWG name for a short one ("a4" → "iso_a4_210x297mm").
@@ -369,6 +390,18 @@ mod tests {
     }
 
     #[test]
+    fn page_sizes_are_bounded() {
+        let mut s = setup(Format::Pwg, true);
+        assert_eq!(s.page_bytes(), Some(10 * 5 * 3));
+        (s.dpi, s.size) = (600, (842.0, 1191.0));
+        assert!(s.page_bytes().is_some());
+        for (dpi, size) in [(u32::MAX, (595.0, 842.0)), (600, (144_000.0, 144_000.0)), (0, (595.0, 842.0)), (600, (f32::INFINITY, 842.0)), (72, (40_000.0, 18.0))] {
+            (s.dpi, s.size) = (dpi, size);
+            assert_eq!(s.page_bytes(), None, "{} {:?}", dpi, size);
+        }
+    }
+
+    #[test]
     fn media_names() {
         let (w, h) = media_size("iso_a4_210x297mm").unwrap();
         assert!((w - 595.28).abs() < 0.1 && (h - 841.89).abs() < 0.1);
@@ -376,6 +409,9 @@ mod tests {
         assert_eq!(media_size("letter"), Some((612.0, 792.0)));
         assert_eq!(media_size("roll_max_36x1000in").map(|s| s.0), Some(2592.0));
         assert_eq!(media_size("nonsense"), None);
+        for bad in ["x_infxinfin", "x_nanx1in", "x_1e30x1e30mm", "x_0x5in", "x_-1x5in", "x_0.001x5in", "x_99999999x5in"] {
+            assert_eq!(media_size(bad), None, "{}", bad);
+        }
         assert_eq!(media_name("A4"), "iso_a4_210x297mm");
     }
 }

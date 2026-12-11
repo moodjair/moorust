@@ -32,6 +32,7 @@ pub const SET_IO_CAPABILITY: u16 = 0x0018;
 pub const PAIR_DEVICE: u16 = 0x0019;
 pub const UNPAIR_DEVICE: u16 = 0x001B;
 pub const USER_CONFIRM_REPLY: u16 = 0x001C;
+pub const USER_CONFIRM_NEG_REPLY: u16 = 0x001D;
 pub const USER_PASSKEY_REPLY: u16 = 0x001E;
 pub const START_DISCOVERY: u16 = 0x0023;
 pub const STOP_DISCOVERY: u16 = 0x0024;
@@ -63,6 +64,7 @@ pub const EV_NEW_IRK: u16 = 0x0018;
 
 // Bits of the controller settings.
 pub const S_POWERED: u32 = 1 << 0;
+pub const S_BONDABLE: u32 = 1 << 4;
 pub const S_SSP: u32 = 1 << 6;
 pub const S_BREDR: u32 = 1 << 7;
 pub const S_LE: u32 = 1 << 9;
@@ -160,6 +162,14 @@ impl fmt::Debug for LinkKey {
 
 impl LinkKey {
     pub const SIZE: usize = 25;
+    /// Made with protection against a man in the middle (types 5 and 8).
+    pub fn authenticated(&self) -> bool {
+        matches!(self.key_type, 5 | 8)
+    }
+    /// Secure simple pairing without any code ("Just Works", types 4 and 7).
+    pub fn just_works(&self) -> bool {
+        matches!(self.key_type, 4 | 7)
+    }
     pub fn encode(&self) -> Vec<u8> {
         let mut v = self.addr.0.to_vec();
         v.extend([self.kind as u8, self.key_type]);
@@ -199,6 +209,13 @@ impl fmt::Debug for Ltk {
 
 impl Ltk {
     pub const SIZE: usize = 36;
+    pub fn authenticated(&self) -> bool {
+        matches!(self.key_type, 1 | 3)
+    }
+    /// Unauthenticated (0 legacy, 2 secure connections) or the public debug key (4).
+    pub fn just_works(&self) -> bool {
+        matches!(self.key_type, 0 | 2 | 4)
+    }
     pub fn encode(&self) -> Vec<u8> {
         let mut v = self.addr.0.to_vec();
         v.extend([self.kind as u8, self.key_type, self.central, self.size]);

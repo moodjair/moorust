@@ -23,6 +23,14 @@ const MEDIA: &str = "/run/moorust/media";
 const HEALTH_TIME: Duration = Duration::from_secs(180);
 /// If the image carries this key, updates must be signed with its private half.
 const UPDATE_KEY: &str = "/usr/lib/moorust/update.pub";
+/// Limits on a bundle, which is read into memory before its signature can be checked.
+/// Two slots share the 512 MiB boot partition.
+const MAX_KERNEL: u64 = 64 << 20;
+const MAX_INITRD: u64 = 256 << 20;
+const MAX_SUMS: u64 = 64 << 10;
+const MAX_SIGNATURE: u64 = 4 << 10;
+/// The whole archive after decompression, headers and unknown entries included.
+const MAX_BUNDLE: u64 = MAX_KERNEL + MAX_INITRD + (16 << 20);
 
 fn signed_by(key: &[u8], message: &[u8], signature: &[u8]) -> bool {
     let (Ok(key), Ok(signature)) = (<[u8; 32]>::try_from(key), Signature::from_slice(signature)) else { return false };
@@ -42,33 +50,44 @@ fn sha256(data: &[u8]) -> String {
 impl Payload {
     /// A bundle is a tar of `vmlinuz`, `initrd` and `SHA256SUMS`, optionally gzipped.
     fn from_bundle(source: impl Read, key: Option<&[u8]>) -> Result<Payload, String> {
-        let mut data = Vec::new();
-        source
-            .take(1 << 30)
-            .read_to_end(&mut data)
-            .map_err(|e| e.to_string())?;
-        if data.starts_with(&[0x1f, 0x8b]) {
-            let mut plain = Vec::new();
-            GzDecoder::new(&data[..])
-                .read_to_end(&mut plain)
-                .map_err(|e| format!("bundle: {}", e))?;
-            data = plain;
-        }
-        let (mut kernel, mut initrd, mut sums, mut signature) = (None, None, String::new(), Vec::new());
-        let mut archive = tar::Archive::new(&data[..]);
-        for entry in archive.entries().map_err(|e| format!("bundle: {}", e))? {
-            let mut entry = entry.map_err(|e| format!("bundle: {}", e))?;
-            let name = entry.path().map_err(|e| e.to_string())?.display().to_string();
-            let mut body = Vec::new();
-            entry.read_to_end(&mut body).map_err(|e| format!("bundle: {}", e))?;
-            match name.as_str() {
-                "vmlinuz" => kernel = Some(body),
-                "initrd" => initrd = Some(body),
-                "SHA256SUMS" => sums = String::from_utf8_lossy(&body).into_owned(),
-                "SHA256SUMS.sig" => signature = body,
-                _ => {}
+        let fail = |e: io::Error| format!("bundle: {}", e);
+        let mut source = source;
+        let mut head = Vec::new();
+        source.by_ref().take(2).read_to_end(&mut head).map_err(fail)?;
+        let gzipped = head == [0x1f, 0x8b];
+        let raw = io::Cursor::new(head).chain(source);
+        let plain: Box<dyn Read + '_> = if gzipped { Box::new(GzDecoder::new(raw)) } else { Box::new(raw) };
+        let mut archive = tar::Archive::new(plain.take(MAX_BUNDLE));
+        let (mut kernel, mut initrd, mut sums, mut signature) = (None, None, None, None);
+        // Raw: long-name and pax records, whose sizes the sender chooses, are not gathered.
+        for entry in archive.entries().map_err(fail)?.raw(true) {
+            let mut entry = entry.map_err(fail)?;
+            let (slot, limit) = match &*entry.path_bytes() {
+                b"vmlinuz" => (&mut kernel, MAX_KERNEL),
+                b"initrd" => (&mut initrd, MAX_INITRD),
+                b"SHA256SUMS" => (&mut sums, MAX_SUMS),
+                b"SHA256SUMS.sig" => (&mut signature, MAX_SIGNATURE),
+                _ => continue,
+            };
+            let name = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
+            let size = entry.size();
+            if !entry.header().entry_type().is_file() || slot.is_some() {
+                return Err(format!("bundle: {} is not a single regular file", name));
             }
+            if size > limit {
+                return Err(format!("bundle: {} is too large", name));
+            }
+            let mut body = Vec::new();
+            entry.read_to_end(&mut body).map_err(fail)?;
+            if body.len() as u64 != size {
+                return Err("bundle: it ends too early".into());
+            }
+            *slot = Some(body);
         }
+        // Whatever follows is read too, so that a sender on a pipe can finish.
+        io::copy(&mut archive.into_inner(), &mut io::sink()).map_err(fail)?;
+        let sums = String::from_utf8_lossy(&sums.unwrap_or_default()).into_owned();
+        let signature: Vec<u8> = signature.unwrap_or_default();
         let (Some(kernel), Some(initrd)) = (kernel, initrd) else {
             return Err("not a MooRust update bundle".into());
         };
@@ -446,6 +465,34 @@ mod tests {
             builder.append_data(&mut h, name, body.as_bytes()).unwrap();
         }
         builder.into_inner().unwrap()
+    }
+
+    /// A header alone, claiming `size` bytes that need not follow.
+    fn header(name: &str, size: u64, kind: tar::EntryType) -> Vec<u8> {
+        let mut h = tar::Header::new_gnu();
+        h.set_path(name).unwrap();
+        h.set_size(size);
+        h.set_entry_type(kind);
+        h.set_cksum();
+        h.as_bytes().to_vec()
+    }
+
+    #[test]
+    fn bundle_limits() {
+        let error = |data: &[u8]| Payload::from_bundle(data, None).err().unwrap();
+        for (name, limit) in [("vmlinuz", MAX_KERNEL), ("initrd", MAX_INITRD), ("SHA256SUMS", MAX_SUMS), ("SHA256SUMS.sig", MAX_SIGNATURE)] {
+            let e = error(&header(name, limit + 1, tar::EntryType::Regular));
+            assert!(e.contains("too large"), "{}", e);
+        }
+        assert!(error(&header("vmlinuz", 0, tar::EntryType::Symlink)).contains("regular"));
+        let twice = [header("vmlinuz", 0, tar::EntryType::Regular), header("vmlinuz", 0, tar::EntryType::Regular)].concat();
+        assert!(error(&twice).contains("single"));
+        assert!(error(&header("initrd", 100, tar::EntryType::Regular)).contains("early"));
+        // Gzipped bundles are read as a stream.
+        let good = format!("{}  vmlinuz\n{}  initrd\n", sha256(b"K"), sha256(b"I"));
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+        io::Write::write_all(&mut gz, &bundle(&good)).unwrap();
+        assert!(Payload::from_bundle(&gz.finish().unwrap()[..], None).is_ok());
     }
 
     #[test]

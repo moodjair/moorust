@@ -19,6 +19,20 @@ use crate::sftp_proto::*;
 
 /// Requests in flight during a transfer.
 const WINDOW: usize = 32;
+/// The most of one directory listing that is kept: entries, and bytes of their names.
+const MAX_ENTRIES: usize = 100_000;
+const MAX_LISTING: usize = 32 << 20;
+
+/// Text from the server (or a name it chose) made safe to print: a terminal acts on
+/// control characters.
+fn clean(text: &str) -> String {
+    text.chars().map(|c| if c.is_control() { '?' } else { c }).collect()
+}
+
+/// A local path to print; its last parts may be names the server chose.
+fn shown(path: &Path) -> String {
+    clean(&path.to_string_lossy())
+}
 
 pub struct Sftp<R, W> {
     r: R,
@@ -51,7 +65,7 @@ fn check_status(body: &[u8]) -> io::Result<u32> {
         FX_OP_UNSUPPORTED => io::ErrorKind::Unsupported,
         _ => io::ErrorKind::Other,
     };
-    let msg = if msg.is_empty() { format!("error {}", code) } else { msg };
+    let msg = if msg.is_empty() { format!("error {}", code) } else { clean(&msg.chars().take(500).collect::<String>()) };
     Err(io::Error::new(kind, msg))
 }
 
@@ -136,6 +150,10 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
             match id_of(&b) {
                 Some(got) if got == id => return Ok(b),
                 Some(got) => {
+                    // We never have more than a window of requests out.
+                    if self.early.len() >= WINDOW {
+                        return Err(proto_err("too many replies we are not waiting for"));
+                    }
                     self.early.insert(got, b);
                 }
                 None => return Err(proto_err("short reply")),
@@ -212,6 +230,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
     pub async fn list(&mut self, path: &[u8]) -> io::Result<Vec<Entry>> {
         let h = self.handle(OPENDIR, |o| { o.bytes(path); }).await?;
         let mut out = Vec::new();
+        let mut bytes = 0usize;
         loop {
             let b = self.call(READDIR, |o| { o.bytes(&h); }).await?;
             let mut r = Reader::new(&b);
@@ -222,10 +241,16 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
                 return Err(proto_err("unexpected reply"));
             }
             r.u32();
-            for _ in 0..r.u32().unwrap_or(0) {
+            // An empty batch would let the listing go on for ever.
+            let count = r.u32().filter(|&n| n >= 1).ok_or_else(|| proto_err("empty name reply"))?;
+            for _ in 0..count {
                 let (Some(name), Some(long), Some(attrs)) = (r.bytes(), r.string(), r.attrs()) else {
                     return Err(proto_err("short name reply"));
                 };
+                bytes += name.len() + long.len();
+                if out.len() >= MAX_ENTRIES || bytes > MAX_LISTING {
+                    return Err(proto_err("directory listing too large"));
+                }
                 if name != b"." && name != b".." {
                     out.push(Entry { name: name.to_vec(), long, attrs });
                 }
@@ -298,6 +323,10 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
                 Some(DATA) => {
                     r.u32();
                     let data = r.bytes().ok_or_else(|| proto_err("short data"))?;
+                    // The end is a status; empty data would be asked for again for ever.
+                    if data.is_empty() {
+                        return Err(proto_err("empty data reply"));
+                    }
                     if data.len() > len as usize {
                         return Err(proto_err("more data than asked for"));
                     }
@@ -307,7 +336,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
                         }
                     }
                     end = end.max(off + data.len() as u64);
-                    if !data.is_empty() && data.len() < len as usize {
+                    if data.len() < len as usize {
                         // A short read: ask again for the rest of that piece.
                         let rest = (off + data.len() as u64, len - data.len() as u32);
                         let id = self.send(READ, |o| { o.bytes(h).u64(rest.0).u32(rest.1); }).await?;
@@ -407,7 +436,7 @@ fn rbase(p: &[u8]) -> &[u8] {
 }
 
 fn show(p: &[u8]) -> String {
-    String::from_utf8_lossy(p).into_owned()
+    clean(&String::from_utf8_lossy(p))
 }
 
 /// A name from the other side must be a plain name before we use it locally: a hostile
@@ -422,14 +451,14 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
         let meta = match fs::metadata(local) {
             Ok(m) => m,
             Err(e) => {
-                eprintln!("{}: {}", local.display(), e);
+                eprintln!("{}: {}", shown(local), e);
                 *errors += 1;
                 return;
             }
         };
         if meta.is_dir() {
             if !recursive {
-                eprintln!("{}: is a directory (use -r)", local.display());
+                eprintln!("{}: is a directory (use -r)", shown(local));
                 *errors += 1;
                 return;
             }
@@ -444,7 +473,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
             let mut names: Vec<_> = match fs::read_dir(local) {
                 Ok(d) => d.filter_map(|e| e.ok()).map(|e| e.file_name()).collect(),
                 Err(e) => {
-                    eprintln!("{}: {}", local.display(), e);
+                    eprintln!("{}: {}", shown(local), e);
                     *errors += 1;
                     return;
                 }
@@ -462,7 +491,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
                 let _ = self.setstat(remote, &a).await;
             }
         } else if let Err(e) = self.upload(local, remote, preserve).await {
-            eprintln!("{} -> {}: {}", local.display(), show(remote), e);
+            eprintln!("{} -> {}: {}", shown(local), show(remote), e);
             *errors += 1;
         }
     }
@@ -485,7 +514,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
             }
             if let Err(e) = fs::create_dir(local) {
                 if !local.is_dir() {
-                    eprintln!("{}: {}", local.display(), e);
+                    eprintln!("{}: {}", shown(local), e);
                     *errors += 1;
                     return;
                 }
@@ -509,7 +538,8 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
             }
             if preserve {
                 if let Some(p) = attrs.perms {
-                    let _ = fs::set_permissions(local, fs::Permissions::from_mode(p & 0o7777));
+                    // No set-id or sticky bits on the server's say-so.
+                    let _ = fs::set_permissions(local, fs::Permissions::from_mode(p & 0o777));
                 }
                 if let Some((at, mt)) = attrs.times {
                     let t = |s: u32| rustix::fs::Timespec { tv_sec: s as i64, tv_nsec: 0 };
@@ -518,7 +548,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Sftp<R, W> {
                 }
             }
         } else if let Err(e) = self.download(remote, local, preserve).await {
-            eprintln!("{} -> {}: {}", show(remote), local.display(), e);
+            eprintln!("{} -> {}: {}", show(remote), shown(local), e);
             *errors += 1;
         }
     }
@@ -869,7 +899,7 @@ pub async fn run_sftp(args: &[String]) -> i32 {
                         l.sort_by(|x, y| x.name.cmp(&y.name));
                         for e in l.iter().filter(|e| all || !e.name.starts_with(b".")) {
                             if long {
-                                println!("{}", e.long);
+                                println!("{}", clean(&e.long));
                             } else {
                                 println!("{}{}", show(&e.name), if e.attrs.is_dir() { "/" } else { "" });
                             }
@@ -884,7 +914,7 @@ pub async fn run_sftp(args: &[String]) -> i32 {
                 fs::read_dir(dir).map(|d| {
                     let mut names: Vec<String> = d.filter_map(|e| e.ok()).map(|e| {
                         let dir = e.file_type().is_ok_and(|t| t.is_dir());
-                        format!("{}{}", e.file_name().to_string_lossy(), if dir { "/" } else { "" })
+                        format!("{}{}", clean(&e.file_name().to_string_lossy()), if dir { "/" } else { "" })
                     }).collect();
                     names.sort();
                     for n in names {
@@ -901,7 +931,7 @@ pub async fn run_sftp(args: &[String]) -> i32 {
                     None if safe_name(&name) => PathBuf::from(std::ffi::OsStr::from_bytes(&name)),
                     None => PathBuf::from("."),
                 };
-                println!("Fetching {} to {}", show(&remote), local.display());
+                println!("Fetching {} to {}", show(&remote), shown(&local));
                 let mut errors = 0;
                 s.get_tree(&remote, &local, flag_r, false, &mut errors).await;
                 if errors > 0 { Err(io::Error::other("download failed")) } else { Ok(()) }
@@ -916,7 +946,7 @@ pub async fn run_sftp(args: &[String]) -> i32 {
                     }
                     None => rjoin(&cwd, &name),
                 };
-                println!("Uploading {} to {}", local.display(), show(&remote));
+                println!("Uploading {} to {}", shown(local), show(&remote));
                 let mut errors = 0;
                 s.put_tree(local, &remote, flag_r, false, &mut errors).await;
                 if errors > 0 { Err(io::Error::other("upload failed")) } else { Ok(()) }
@@ -1011,6 +1041,112 @@ mod tests {
         s.remove(&b(&dir.join("up/big2"))).await.unwrap();
         let names: Vec<String> = s.list(&b(&dir.join("up"))).await.unwrap().iter().map(|e| show(&e.name)).collect();
         assert_eq!(names.len(), 2, "{:?}", names);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A client talking to a made-up server that answers request n with `script(n, id)`.
+    async fn against(script: impl Fn(usize, u32) -> Vec<u8> + Send + 'static) -> Client2 {
+        let (client, server) = duplex(1 << 20);
+        let (mut sr, mut sw) = split(server);
+        tokio::spawn(async move {
+            let mut n = 0;
+            while let Ok(len) = sr.read_u32().await {
+                let mut pkt = vec![0u8; len as usize];
+                if sr.read_exact(&mut pkt).await.is_err() {
+                    break;
+                }
+                let reply = if n == 0 {
+                    let mut o = Out::new(VERSION);
+                    o.u32(3);
+                    o.finish()
+                } else {
+                    script(n, id_of(&pkt).unwrap())
+                };
+                n += 1;
+                if sw.write_all(&reply).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let (r, w) = split(client);
+        Sftp::new(r, w).await.unwrap()
+    }
+
+    fn reply_with(kind: u8, id: u32, build: impl FnOnce(&mut Out)) -> Vec<u8> {
+        let mut o = Out::with_id(kind, id);
+        build(&mut o);
+        o.finish()
+    }
+
+    #[tokio::test]
+    async fn a_hostile_server_gets_errors() {
+        assert_eq!(clean("a\x1b]0;x\x07\r\n\u{9b}b"), "a?]0;x????b");
+        let status = |id| reply_with(STATUS, id, |o| { o.u32(FX_FAILURE).str("no\x1b[2J").str(""); });
+        let mut s = against(move |_, id| status(id)).await;
+        assert_eq!(s.stat(b"x").await.unwrap_err().to_string(), "no?[2J");
+
+        // Empty DATA, again and again.
+        let dir = temp_dir("sftp-hostile");
+        let mut s = against(|n, id| match n {
+            1 => reply_with(HANDLE, id, |o| { o.str("h"); }),
+            n if n >= 3 => reply_with(DATA, id, |o| { o.str(""); }),
+            _ => reply_with(STATUS, id, |o| { o.u32(FX_FAILURE).str("").str(""); }),
+        })
+        .await;
+        let e = s.download(b"x", &dir.join("x"), false).await.unwrap_err();
+        assert!(e.to_string().contains("empty data"), "{}", e);
+
+        // A directory that never ends.
+        let mut s = against(|n, id| match n {
+            1 => reply_with(HANDLE, id, |o| { o.str("h"); }),
+            _ => reply_with(NAME, id, |o| {
+                o.u32(1000);
+                for _ in 0..1000 {
+                    o.str("f").str("f").attrs(&Attrs::default());
+                }
+            }),
+        })
+        .await;
+        assert!(s.list(b"d").await.err().unwrap().to_string().contains("too large"));
+        let mut s = against(|n, id| match n {
+            1 => reply_with(HANDLE, id, |o| { o.str("h"); }),
+            _ => reply_with(NAME, id, |o| { o.u32(0); }),
+        })
+        .await;
+        assert!(s.list(b"d").await.is_err());
+
+        // Replies to requests never made are not hoarded.
+        let (client, server) = duplex(1 << 20);
+        let (mut sr, mut sw) = split(server);
+        tokio::spawn(async move {
+            let mut o = Out::new(VERSION);
+            o.u32(3);
+            sw.write_all(&o.finish()).await.unwrap();
+            for id in 1000..2000 {
+                if sw.write_all(&reply_with(STATUS, id, |o| { o.u32(FX_OK); })).await.is_err() {
+                    break;
+                }
+            }
+            let mut sink = Vec::new();
+            let _ = sr.read_to_end(&mut sink).await;
+        });
+        let (r, w) = split(client);
+        let mut s = Sftp::new(r, w).await.unwrap();
+        assert!(s.stat(b"x").await.unwrap_err().to_string().contains("too many"));
+        assert!(s.early.len() <= WINDOW);
+
+        // Set-id and sticky bits of a downloaded directory are not taken over.
+        let mut s = against(|n, id| match n {
+            1 => reply_with(ATTRS, id, |o| { o.attrs(&Attrs { perms: Some(0o047755), ..Default::default() }); }),
+            2 => reply_with(HANDLE, id, |o| { o.str("h"); }),
+            3 => reply_with(STATUS, id, |o| { o.u32(FX_EOF).str("").str(""); }),
+            _ => reply_with(STATUS, id, |o| { o.u32(FX_OK).str("").str(""); }),
+        })
+        .await;
+        let mut errors = 0;
+        s.get_tree(b"d", &dir.join("d"), true, true, &mut errors).await;
+        assert_eq!(errors, 0);
+        assert_eq!(fs::metadata(dir.join("d")).unwrap().mode() & 0o7777, 0o755);
         let _ = fs::remove_dir_all(&dir);
     }
 

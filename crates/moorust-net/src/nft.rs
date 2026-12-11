@@ -28,6 +28,20 @@ const ACCEPT: u32 = 1;
 const META_IIFNAME: u32 = 6;
 const META_OIFNAME: u32 = 7;
 const META_L4PROTO: u32 = 16;
+const META_NFPROTO: u32 = 15;
+
+/// Printer discovery (moorust-desk, print/mdns.rs) asks the multicast DNS group from one of
+/// eight ports starting here. The answers come from the printers' own addresses, so
+/// connection tracking does not take them for replies.
+const MDNS_QUERY_PORT: u16 = 53536;
+const MDNS_QUERY_MASK: u16 = 0xfff8;
+/// The sources answers are taken from: link-local and private addresses.
+const LOCAL_SOURCES: [(Ipv4Addr, u8); 4] = [
+    (Ipv4Addr::new(169, 254, 0, 0), 16),
+    (Ipv4Addr::new(10, 0, 0, 0), 8),
+    (Ipv4Addr::new(172, 16, 0, 0), 12),
+    (Ipv4Addr::new(192, 168, 0, 0), 16),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Proto {
@@ -183,6 +197,40 @@ fn established() -> [Vec<u8>; 3] {
         ),
         compare(false, &[0; 4]),
     ]
+}
+
+/// Load `length` bytes of a header (base 1: network, 2: transport), keep the bits of
+/// `mask`, and match `value`.
+fn masked(base: u32, offset: u32, mask: &[u8], value: &[u8]) -> [Vec<u8>; 3] {
+    let length = mask.len() as u32;
+    [
+        expr("payload", vec![number(1, 1), number(2, base), number(3, offset), number(4, length)]),
+        expr(
+            "bitwise",
+            vec![
+                number(1, 1),
+                number(2, 1),
+                number(3, length),
+                nested(4, &[attr(1, mask)]),
+                nested(5, &[attr(1, &vec![0; mask.len()])]),
+            ],
+        ),
+        compare(true, value),
+    ]
+}
+
+/// Accept UDP from port 5353 of a local network `net`/`prefix` to the discovery ports.
+fn mdns_answers(net: Ipv4Addr, prefix: u8) -> Vec<Vec<u8>> {
+    let netmask = (u32::MAX << (32 - u32::from(prefix))).to_be_bytes();
+    rule(&[
+        &[meta(META_NFPROTO), compare(true, &[FAMILY_IPV4])],
+        &protocol(17),
+        // IPv4 source address, then the UDP source and destination ports.
+        &masked(1, 12, &netmask, &net.octets()),
+        &masked(2, 0, &[0xff, 0xff], &5353u16.to_be_bytes()),
+        &masked(2, 2, &MDNS_QUERY_MASK.to_be_bytes(), &MDNS_QUERY_PORT.to_be_bytes()),
+        &[verdict(ACCEPT)],
+    ])
 }
 
 fn verdict(code: u32) -> Vec<u8> {
@@ -439,6 +487,9 @@ pub fn apply_host(ports: &[(Proto, u16)], trusted_interface: Option<&str>) -> io
         b.rule(f, t, "input", rule(&[&protocol(1), &accept]));
         b.rule(f, t, "input", rule(&[&protocol(58), &accept]));
         b.rule(f, t, "input", rule(&[&protocol(17), &destination_port(68), &accept]));
+        for (net, prefix) in LOCAL_SOURCES {
+            b.rule(f, t, "input", mdns_answers(net, prefix));
+        }
         for (proto, port) in ports {
             b.rule(
                 f,
@@ -465,6 +516,29 @@ pub fn remove_router() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_ports_match_the_printer_search() {
+        let mdns = include_str!("../../moorust-desk/src/print/mdns.rs");
+        assert!(mdns.contains(&format!("QUERY_PORT: u16 = {};", MDNS_QUERY_PORT)));
+        assert!(mdns.contains(&format!("QUERY_PORTS: u16 = {};", (!MDNS_QUERY_MASK) + 1)));
+        assert_eq!(MDNS_QUERY_PORT & MDNS_QUERY_MASK, MDNS_QUERY_PORT);
+        for (net, prefix) in LOCAL_SOURCES {
+            assert_eq!(u32::from(net) & !(u32::MAX << (32 - u32::from(prefix))), 0, "{}", net);
+        }
+    }
+
+    /// Does the kernel take the rules? Run only in a network namespace of its own:
+    /// `unshare -rn cargo test -p moorust-net ... -- --ignored`.
+    #[test]
+    #[ignore]
+    fn kernel_accepts_the_host_firewall() {
+        let devices = std::fs::read_to_string("/proc/net/dev").unwrap();
+        let names: Vec<&str> = devices.lines().filter_map(|l| l.split_once(':')).map(|(n, _)| n.trim()).collect();
+        assert_eq!(names, ["lo"], "not in an empty network namespace: leaving the firewall alone");
+        apply_host(&[(Proto::Tcp, 22)], Some("lan0")).unwrap();
+        remove_host().unwrap();
+    }
 
     #[test]
     fn attributes_are_padded() {

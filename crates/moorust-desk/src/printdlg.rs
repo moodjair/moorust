@@ -69,7 +69,8 @@ pub struct PrintDialog {
     document: bool,
     found: Vec<mdns::Found>,
     choices: Vec<Choice>,
-    selected: usize,
+    /// None until a saved printer is there or the person picks one.
+    selected: Option<usize>,
     info: Option<(String, Result<Info, String>)>,
     copies: u32,
     pages: String,
@@ -101,7 +102,7 @@ impl PrintDialog {
             document,
             found: Vec::new(),
             choices: Vec::new(),
-            selected: 0,
+            selected: None,
             info: None,
             copies: 1,
             pages: String::new(),
@@ -121,10 +122,14 @@ impl PrintDialog {
     }
 
     fn refresh(&mut self) {
-        let uri = self.choices.get(self.selected).map(|c| c.uri.clone());
+        let uri = self.chosen().map(|c| c.uri.clone());
         self.choices = print::choices(&Conf::load(), &self.found);
-        self.selected = uri.and_then(|u| self.choices.iter().position(|c| c.uri == u)).unwrap_or(0);
+        self.selected = print::preselect(&self.choices, uri.as_deref());
         self.ask_info();
+    }
+
+    fn chosen(&self) -> Option<&Choice> {
+        self.choices.get(self.selected?)
     }
 
     fn search(&mut self) {
@@ -138,12 +143,12 @@ impl PrintDialog {
 
     /// Ask the chosen printer what it can do, unless that is known already.
     fn ask_info(&mut self) {
-        let Some(c) = self.choices.get(self.selected) else { return };
-        if self.info.as_ref().is_some_and(|(u, _)| *u == c.uri) {
+        let Some(uri) = self.chosen().map(|c| c.uri.clone()) else { return };
+        if self.info.as_ref().is_some_and(|(u, _)| *u == uri) {
             return;
         }
         self.info = None;
-        let (tx, uri) = (self.tx.clone(), c.uri.clone());
+        let tx = self.tx.clone();
         std::thread::spawn(move || {
             let info = print::client::printer_info(&uri, &print::user());
             let _ = tx.send(News::Info(uri, info));
@@ -151,7 +156,7 @@ impl PrintDialog {
     }
 
     fn info(&self) -> Option<&Info> {
-        let c = self.choices.get(self.selected)?;
+        let c = self.chosen()?;
         match &self.info {
             Some((u, Ok(i))) if *u == c.uri => Some(i),
             _ => None,
@@ -159,19 +164,19 @@ impl PrintDialog {
     }
 
     fn can_color(&self) -> bool {
-        self.info().map_or_else(|| self.choices.get(self.selected).and_then(|c| c.color).unwrap_or(true), Info::color)
+        self.info().map_or_else(|| self.chosen().and_then(|c| c.color).unwrap_or(true), Info::color)
     }
 
     fn can_duplex(&self) -> bool {
-        self.info().map_or_else(|| self.choices.get(self.selected).and_then(|c| c.duplex).unwrap_or(false), Info::duplex)
+        self.info().map_or_else(|| self.chosen().and_then(|c| c.duplex).unwrap_or(false), Info::duplex)
     }
 
     fn print(&mut self) {
         if self.printing {
             return;
         }
-        let Some(c) = self.choices.get(self.selected).cloned() else {
-            self.message = "no printer: is it on, and on this network?".into();
+        let Some(c) = self.chosen().cloned() else {
+            self.message = if self.choices.is_empty() { "no printer: is it on, and on this network?" } else { "pick a printer first" }.into();
             return;
         };
         let pages = if self.document {
@@ -187,7 +192,7 @@ impl PrintDialog {
             Ok(d) => d,
             Err(e) => return self.message = format!("{}: {}", self.file, e),
         };
-        (self.printing, self.message) = (true, format!("Sending to {}...", c.name));
+        (self.printing, self.message) = (true, format!("Sending to {} ({})...", c.name, print::short_address(&c.uri)));
         let (tx, title) = (self.tx.clone(), self.title.clone());
         std::thread::spawn(move || {
             let result = job::submit(&c.uri, &print::user(), &title, data, &choices).map(|(jobs, notes)| {
@@ -263,10 +268,16 @@ impl App for PrintDialog {
         }
         for (i, r) in self.rows().into_iter().enumerate() {
             let p = &self.choices[i];
-            c.fill(r.x, r.y, r.w, r.h, if i == self.selected { ui::SELECT } else { ui::FIELD });
-            let tag = if p.default { " (default)" } else if p.saved { "" } else { " (found)" };
-            let label = format!("{}{}  {}", p.name, tag, p.model);
-            c.text(r.x + 8, r.y + 4, &ui::clip(&label, ((r.w - 16) / glyph_w()) as usize), ui::TEXT);
+            c.fill(r.x, r.y, r.w, r.h, if Some(i) == self.selected { ui::SELECT } else { ui::FIELD });
+            let room = ((r.w - 16) / glyph_w()) as usize;
+            let label = if p.saved {
+                format!("{}{}  {}", p.name, if p.default { " (default)" } else { "" }, p.model)
+            } else {
+                // A found printer's address always shows: the name is cut to make room.
+                let at = format!(" (found at {})", print::short_address(&p.uri));
+                format!("{}{}  {}", ui::clip(&p.name, room.saturating_sub(at.chars().count()).max(8)), at, p.model)
+            };
+            c.text(r.x + 8, r.y + 4, &ui::clip(&label, room), ui::TEXT);
         }
         let label = |c: &mut Canvas, r: Rect, t: &str| c.text(16, r.y + 4, t, ui::TEXT);
         label(c, k.minus, "Copies");
@@ -310,12 +321,14 @@ impl App for PrintDialog {
         match bytes.as_slice() {
             [0x1b] => self.finished = true,
             [b'\r'] => self.print(),
-            b"\x1b[A" if self.selected > 0 => {
-                self.selected -= 1;
+            b"\x1b[A" if self.selected.is_some_and(|i| i > 0) => {
+                self.selected = self.selected.map(|i| i - 1);
+                self.message.clear();
                 self.ask_info();
             }
-            b"\x1b[B" if self.selected + 1 < self.choices.len().min(ROWS) => {
-                self.selected += 1;
+            b"\x1b[B" if self.selected.map_or(0, |i| i + 1) < self.choices.len().min(ROWS) => {
+                self.selected = Some(self.selected.map_or(0, |i| i + 1));
+                self.message.clear();
                 self.ask_info();
             }
             [0x7f] if self.pages_focus => drop(self.pages.pop()),
@@ -330,7 +343,7 @@ impl App for PrintDialog {
         let k = self.controls();
         self.pages_focus = false;
         if let Some(i) = self.rows().iter().position(|r| r.has(x, y)) {
-            self.selected = i;
+            self.selected = Some(i);
             self.message.clear();
             self.ask_info();
             if double {

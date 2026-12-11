@@ -1,11 +1,14 @@
 //! Optional SSH password. There is none until `passwd` creates one.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead};
+use std::net::IpAddr;
+use std::sync::{Arc, LazyLock};
 
 use moorust_users::{matches, MIN_PASSWORD};
 use rustix::termios::{tcgetattr, tcsetattr, LocalModes, OptionalActions};
-
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 pub fn is_set() -> bool {
     set_for("root")
@@ -15,15 +18,34 @@ pub fn set_for(user: &str) -> bool {
     moorust_users::has_password(user)
 }
 
-pub async fn verify(user: &str, password: &str) -> bool {
-    // Hashing is deliberately expensive, so attempts are checked one at a time.
-    static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let Ok(stored) = fs::read_to_string(moorust_users::password_path(user)) else {
-        return false;
-    };
-    let _guard = ONE_AT_A_TIME.lock().await;
-    let password = password.to_string();
-    tokio::task::spawn_blocking(move || matches(&password, &stored))
+/// Turns at the password check. Hashing is deliberately expensive, so one attempt runs at
+/// a time; each peer queues for that behind its own earlier attempts, so that however
+/// many it makes, it is only once ahead of anyone else.
+#[derive(Default)]
+struct Turns {
+    peers: std::sync::Mutex<HashMap<IpAddr, Arc<Mutex<()>>>>,
+    check: Arc<Mutex<()>>,
+}
+
+impl Turns {
+    async fn take(&self, ip: IpAddr) -> (OwnedMutexGuard<()>, OwnedMutexGuard<()>) {
+        let peer = {
+            let mut peers = self.peers.lock().unwrap();
+            // Forget the peers nobody is waiting for.
+            peers.retain(|_, turn| Arc::strong_count(turn) > 1);
+            peers.entry(crate::limits::peer_key(ip)).or_default().clone()
+        };
+        let own = peer.lock_owned().await;
+        (own, self.check.clone().lock_owned().await)
+    }
+}
+
+pub async fn verify(ip: IpAddr, user: &str, password: &str) -> bool {
+    static TURNS: LazyLock<Turns> = LazyLock::new(Turns::default);
+    let _turn = TURNS.take(ip).await;
+    let (user, password) = (user.to_string(), password.to_string());
+    // Takes as long for an account without a password as for a wrong one.
+    tokio::task::spawn_blocking(move || moorust_users::verify(&user, &password))
         .await
         .unwrap_or(false)
 }
@@ -82,7 +104,9 @@ pub fn run_login() -> i32 {
         };
         let Some(user) = moorust_users::lookup(&name) else {
             // Same wait and answer as a wrong password, so names cannot be guessed.
-            let _ = read_hidden(&format!("Password for {}: ", name));
+            if let Ok(p) = read_hidden(&format!("Password for {}: ", name)) {
+                let _ = moorust_users::verify(&name, &p);
+            }
             std::thread::sleep(std::time::Duration::from_secs(2));
             println!("Login incorrect");
             continue;
@@ -97,7 +121,9 @@ pub fn run_login() -> i32 {
                 Err(_) => return 1,
             },
             Err(_) => {
-                let _ = read_hidden(&format!("Password for {}: ", name));
+                if let Ok(p) = read_hidden(&format!("Password for {}: ", name)) {
+                    let _ = moorust_users::verify(&name, &p);
+                }
             }
         }
         std::thread::sleep(std::time::Duration::from_secs(2));
@@ -183,5 +209,32 @@ pub fn run_passwd(args: &[String]) -> i32 {
             eprintln!("passwd: {}", e);
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn one_peer_cannot_crowd_out_another() {
+        let turns = Arc::new(Turns::default());
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let held = turns.take([10, 0, 0, 9].into()).await;
+        let mut tasks = Vec::new();
+        // Peer 1 asks four times, then peer 2 once.
+        for peer in [1u8, 1, 1, 1, 2] {
+            let (turns, order) = (turns.clone(), order.clone());
+            tasks.push(tokio::spawn(async move {
+                let _turn = turns.take([10, 0, 0, peer].into()).await;
+                order.lock().unwrap().push(peer);
+            }));
+            tokio::task::yield_now().await;
+        }
+        drop(held);
+        for t in tasks {
+            t.await.unwrap();
+        }
+        assert_eq!(*order.lock().unwrap(), [1, 2, 1, 1, 1]);
     }
 }

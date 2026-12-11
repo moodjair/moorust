@@ -5,7 +5,7 @@
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::WebPkiServerVerifier;
@@ -112,9 +112,66 @@ fn tls_config(verify: bool, tls12_only: bool) -> Result<Arc<ClientConfig>, Strin
     Ok(Arc::new(config))
 }
 
+/// A TCP connection whose reads and writes share one end time, besides the limit on each
+/// wait: a server that sends a byte now and then must not hold the client for ever.
+struct Timed {
+    tcp: TcpStream,
+    read_wait: Duration,
+    write_wait: Duration,
+    until: Option<Instant>,
+}
+
+const TOO_LONG: &str = "timed out: the exchange took too long";
+
+/// How long is left before `until`; an error once it has passed.
+fn left(until: Option<Instant>, wait: Duration) -> io::Result<Duration> {
+    let Some(until) = until else { return Ok(wait) };
+    match until.checked_duration_since(Instant::now()) {
+        Some(left) if !left.is_zero() => Ok(left.min(wait)),
+        _ => Err(io::Error::new(io::ErrorKind::TimedOut, TOO_LONG)),
+    }
+}
+
+impl Timed {
+    fn explain(&self, e: io::Error) -> io::Error {
+        let waited = matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut);
+        if waited && self.until.is_some_and(|u| Instant::now() >= u) {
+            io::Error::new(io::ErrorKind::TimedOut, TOO_LONG)
+        } else {
+            e
+        }
+    }
+}
+
+impl Read for Timed {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.tcp.set_read_timeout(Some(left(self.until, self.read_wait)?))?;
+        self.tcp.read(buf).map_err(|e| self.explain(e))
+    }
+}
+
+impl Write for Timed {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.tcp.set_write_timeout(Some(left(self.until, self.write_wait)?))?;
+        self.tcp.write(&buf[..buf.len().min(65536)]).map_err(|e| self.explain(e))
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.tcp.flush()
+    }
+}
+
 enum Stream {
-    Plain(TcpStream),
-    Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
+    Plain(Timed),
+    Tls(Box<StreamOwned<ClientConnection, Timed>>),
+}
+
+impl Stream {
+    fn timed(&mut self) -> &mut Timed {
+        match self {
+            Stream::Plain(s) => s,
+            Stream::Tls(s) => &mut s.sock,
+        }
+    }
 }
 
 impl Read for Stream {
@@ -145,16 +202,17 @@ impl Write for Stream {
     }
 }
 
-fn connect(url: &Url, verify: bool, tls12_only: bool, wait: Option<Duration>) -> Result<Stream, String> {
+fn connect(url: &Url, verify: bool, tls12_only: bool, wait: Option<Duration>, until: Option<Instant>) -> Result<Stream, String> {
     let addrs = (url.host.as_str(), url.port)
         .to_socket_addrs()
         .map_err(|e| format!("cannot resolve {}: {}", url.host, e))?;
     let mut last = format!("cannot connect to {}", url.host);
     for addr in addrs {
-        match TcpStream::connect_timeout(&addr, wait.unwrap_or(Duration::from_secs(15))) {
+        let limit = left(until, wait.unwrap_or(Duration::from_secs(15))).map_err(|e| format!("connect to {}: {}", url.host, e))?;
+        match TcpStream::connect_timeout(&addr, limit) {
             Ok(tcp) => {
-                let _ = tcp.set_read_timeout(Some(wait.unwrap_or(Duration::from_secs(30))));
-                let _ = tcp.set_write_timeout(Some(wait.unwrap_or(Duration::from_secs(30))));
+                let each = wait.unwrap_or(Duration::from_secs(30));
+                let tcp = Timed { tcp, read_wait: each, write_wait: each, until };
                 if !url.https {
                     return Ok(Stream::Plain(tcp));
                 }
@@ -179,6 +237,9 @@ pub struct Options {
     pub user_agent: String,
     /// For connecting and for each wait on the network; None means 15 and 30 seconds.
     pub timeout: Option<Duration>,
+    /// For the whole exchange, redirects and the reading of the body included; None means
+    /// no limit on the body (downloads take as long as they take).
+    pub deadline: Option<Duration>,
 }
 
 impl Options {
@@ -295,8 +356,12 @@ fn read_head(reader: &mut BufReader<Stream>) -> Result<String, String> {
     }
 }
 
-fn one_request(url: &Url, o: &Options, tls12_only: bool) -> Result<Response, String> {
-    let mut stream = connect(url, o.verify, tls12_only, o.timeout)?;
+/// The least time the whole answer header may take once the request is sent, when each
+/// wait is short; four waits otherwise.
+const MIN_HEAD_WAIT: Duration = Duration::from_secs(60);
+
+fn one_request(url: &Url, o: &Options, tls12_only: bool, until: Option<Instant>) -> Result<Response, String> {
+    let mut stream = connect(url, o.verify, tls12_only, o.timeout, until)?;
     let host = if (url.https && url.port == 443) || (!url.https && url.port == 80) {
         url.host.clone()
     } else {
@@ -313,8 +378,16 @@ fn one_request(url: &Url, o: &Options, tls12_only: bool) -> Result<Response, Str
     stream.write_all(req.as_bytes()).map_err(|e| format!("sending the request: {}", e))?;
     stream.write_all(&o.body).map_err(|e| format!("sending the request: {}", e))?;
     stream.flush().map_err(|e| e.to_string())?;
+    // The header is small, so it has an end time even when the body has none.
+    let head_wait = o.timeout.unwrap_or(Duration::from_secs(30)).saturating_mul(4).max(MIN_HEAD_WAIT);
+    let head_until = Instant::now().checked_add(head_wait);
+    stream.timed().until = match (until, head_until) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
     let mut reader = BufReader::with_capacity(65536, stream);
     let head = read_head(&mut reader)?;
+    reader.get_mut().timed().until = until;
     let mut lines = head.lines();
     let status_line = lines.next().unwrap_or("");
     let status: u16 = status_line.split_whitespace().nth(1).and_then(|s| s.parse().ok()).ok_or_else(|| format!("unexpected answer: {}", status_line))?;
@@ -338,10 +411,11 @@ fn one_request(url: &Url, o: &Options, tls12_only: bool) -> Result<Response, Str
 /// Send the request and follow redirects. HTTPS tries TLS 1.3 first, then 1.2.
 pub fn request(url: &str, o: &Options) -> Result<Response, String> {
     let mut url = parse_url(url)?;
+    let until = o.deadline.and_then(|d| Instant::now().checked_add(d));
     for _ in 0..=o.max_redirects {
-        let response = match one_request(&url, o, false) {
+        let response = match one_request(&url, o, false, until) {
             Ok(r) => r,
-            Err(first) if url.https && !first.contains("certificate") => one_request(&url, o, true).map_err(|_| first)?,
+            Err(first) if url.https && !first.contains("certificate") => one_request(&url, o, true, until).map_err(|_| first)?,
             Err(e) => return Err(e),
         };
         if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
@@ -415,6 +489,38 @@ mod tests {
             while s.read(&mut buf).is_ok_and(|n| n > 0) {}
         });
         url
+    }
+
+    /// A server that sends `start`, then one byte every 20 ms for a few seconds.
+    fn trickle(start: &'static str) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.read(&mut [0u8; 4096]);
+            let _ = s.write_all(start.as_bytes());
+            for _ in 0..250 {
+                std::thread::sleep(Duration::from_millis(20));
+                if s.write_all(b"a").is_err() {
+                    break;
+                }
+            }
+        });
+        url
+    }
+
+    #[test]
+    fn a_trickling_answer_meets_the_deadline() {
+        let mut o = Options::new();
+        o.timeout = Some(Duration::from_secs(2));
+        o.deadline = Some(Duration::from_millis(400));
+        let started = Instant::now();
+        let error = request(&trickle("HTTP/1.1 200 OK\r\nX: "), &o).err().unwrap();
+        assert!(error.contains("too long"), "{}", error);
+        let mut response = request(&trickle("HTTP/1.1 200 OK\r\n\r\n"), &o).unwrap();
+        let error = response.read_to_end(&mut Vec::new()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{}", error);
+        assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
     }
 
     #[test]

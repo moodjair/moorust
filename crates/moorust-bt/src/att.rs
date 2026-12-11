@@ -41,6 +41,29 @@ pub const UUID_REPORT_REFERENCE: u16 = 0x2908;
 /// The most we ask for; HID reports are small, this is plenty.
 pub const OUR_MTU: u16 = 247;
 
+// The device decides how much it sends; these are far more than a keyboard has.
+const MAX_PENDING: usize = 64;
+pub const MAX_SERVICES: usize = 64;
+pub const MAX_CHARACTERISTICS: usize = 64;
+pub const MAX_DESCRIPTORS: usize = 16;
+
+/// Keep a notification for later; the oldest go when too many wait.
+fn queue(pending: &mut VecDeque<(u16, Vec<u8>)>, handle: u16, value: &[u8]) {
+    while pending.len() >= MAX_PENDING {
+        pending.pop_front();
+    }
+    pending.push_back((handle, value.to_vec()));
+}
+
+/// Add what one answer listed, refusing a device that lists more than `max` in all.
+fn collect<T>(out: &mut Vec<T>, found: Vec<T>, max: usize) -> Result<(), Failure> {
+    if out.len() + found.len() > max {
+        return Err(Failure::Link(format!("the device lists more than {} attributes of one kind", max)));
+    }
+    out.extend(found);
+    Ok(())
+}
+
 /// 16-bit UUIDs are short forms of 0000xxxx-0000-1000-8000-00805F9B34FB.
 pub fn uuid16(b: &[u8]) -> Option<u16> {
     const BASE: [u8; 12] = [0xFB, 0x34, 0x9B, 0x5F, 0x80, 0x00, 0x00, 0x80, 0x00, 0x10, 0x00, 0x00];
@@ -161,11 +184,13 @@ pub struct Gatt {
     pub mtu: u16,
     /// Notifications that arrived while waiting for an answer.
     pub pending: VecDeque<(u16, Vec<u8>)>,
+    /// No request waits past this: set while a device is being set up.
+    pub deadline: Option<Instant>,
 }
 
 impl Gatt {
     pub fn new(sock: OwnedFd) -> Gatt {
-        Gatt { sock, mtu: 23, pending: VecDeque::new() }
+        Gatt { sock, mtu: 23, pending: VecDeque::new(), deadline: None }
     }
 
     pub fn send(&self, pdu: &[u8]) -> Result<(), Failure> {
@@ -190,8 +215,14 @@ impl Gatt {
 
     /// Send a request and wait for its answer (ATT allows one at a time).
     pub fn request(&mut self, pdu: &[u8], expect: u8) -> Result<Vec<u8>, Failure> {
+        let mut end = Instant::now() + Duration::from_secs(15);
+        if let Some(d) = self.deadline {
+            if Instant::now() >= d {
+                return Err(Failure::Link("the device took too long to set up".into()));
+            }
+            end = end.min(d);
+        }
         self.send(pdu)?;
-        let end = Instant::now() + Duration::from_secs(15);
         loop {
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -207,7 +238,7 @@ impl Gatt {
                         self.send(&answer)?;
                     }
                     if (raw[0] == NOTIFICATION || raw[0] == INDICATION) && raw.len() >= 3 {
-                        self.pending.push_back((u16_at(&raw, 1), raw[3..].to_vec()));
+                        queue(&mut self.pending, u16_at(&raw, 1), &raw[3..]);
                     }
                 }
             }
@@ -225,7 +256,8 @@ impl Gatt {
     }
 
     /// Repeat a range request until the device says there is no more.
-    fn walk<T>(&mut self, (op, rsp_op): (u8, u8), start: u16, end: u16, kind: u16, parse: fn(&[u8]) -> Vec<T>, last: fn(&T) -> u16) -> Result<Vec<T>, Failure> {
+    #[allow(clippy::too_many_arguments)]
+    fn walk<T>(&mut self, (op, rsp_op): (u8, u8), start: u16, end: u16, kind: u16, parse: fn(&[u8]) -> Vec<T>, last: fn(&T) -> u16, max: usize) -> Result<Vec<T>, Failure> {
         let mut out = Vec::new();
         let mut from = start;
         while from <= end && from != 0 {
@@ -236,7 +268,7 @@ impl Gatt {
             };
             let found = parse(&rsp);
             let Some(next) = found.last().map(last) else { break };
-            out.extend(found);
+            collect(&mut out, found, max)?;
             if next <= from.saturating_sub(1) || next == 0xffff {
                 break;
             }
@@ -246,11 +278,11 @@ impl Gatt {
     }
 
     pub fn primary_services(&mut self) -> Result<Vec<Service>, Failure> {
-        self.walk((READ_BY_GROUP_REQ, READ_BY_GROUP_RSP), 1, 0xffff, UUID_PRIMARY, services, |s| s.end)
+        self.walk((READ_BY_GROUP_REQ, READ_BY_GROUP_RSP), 1, 0xffff, UUID_PRIMARY, services, |s| s.end, MAX_SERVICES)
     }
 
     pub fn characteristics(&mut self, s: &Service) -> Result<Vec<Characteristic>, Failure> {
-        self.walk((READ_BY_TYPE_REQ, READ_BY_TYPE_RSP), s.start, s.end, UUID_CHARACTERISTIC, characteristics, |c| c.value)
+        self.walk((READ_BY_TYPE_REQ, READ_BY_TYPE_RSP), s.start, s.end, UUID_CHARACTERISTIC, characteristics, |c| c.value, MAX_CHARACTERISTICS)
     }
 
     pub fn descriptors(&mut self, start: u16, end: u16) -> Result<Vec<(u16, Option<u16>)>, Failure> {
@@ -267,7 +299,7 @@ impl Gatt {
             };
             let found = descriptors(&rsp);
             let Some(&(next, _)) = found.last() else { break };
-            out.extend(found);
+            collect(&mut out, found, MAX_DESCRIPTORS)?;
             if next == 0xffff || next < from {
                 break;
             }
@@ -345,6 +377,31 @@ mod tests {
         assert!(descriptors(&[0x05, 3]).is_empty());
         // Bad lengths give nothing rather than garbage.
         assert!(entries(&[0x09, 0]).is_empty());
+    }
+
+    #[test]
+    fn limits() {
+        let mut pending = VecDeque::new();
+        for i in 0..1000u16 {
+            queue(&mut pending, i, &[1]);
+        }
+        assert_eq!((pending.len(), pending[0].0), (MAX_PENDING, 1000 - MAX_PENDING as u16));
+        let mut out = Vec::new();
+        assert!(collect(&mut out, vec![0; 10], 16).is_ok());
+        assert!(collect(&mut out, vec![0; 7], 16).is_err());
+        assert_eq!(out.len(), 10);
+    }
+
+    #[test]
+    fn setup_deadline() {
+        // A socket pair stands in for the link: the other end never answers.
+        let (a, _b) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let mut gatt = Gatt::new(a.into());
+        gatt.deadline = Some(Instant::now() + Duration::from_millis(50));
+        let started = Instant::now();
+        assert!(gatt.request(&[READ_REQ, 1, 0], READ_RSP).is_err());
+        assert!(gatt.request(&[READ_REQ, 1, 0], READ_RSP).is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

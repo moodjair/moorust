@@ -114,6 +114,12 @@ fn printer_name(found: &str) -> String {
     out.trim_end_matches('-').chars().take(32).collect::<String>().trim_end_matches('-').to_string()
 }
 
+/// `name`, or `name-2`, `name-3`...: one that is not saved for another address.
+fn free_name(conf: &print::conf::Conf, name: &str, uri: &str) -> String {
+    let free = |n: &String| conf.uri(n).is_none_or(|u| u == uri);
+    std::iter::once(name.to_string()).chain((2..).map(|i| format!("{}-{}", name, i))).find(free).unwrap_or_default()
+}
+
 fn printer_report(uri: &str) -> (String, Vec<String>) {
     match print::client::printer_info(uri, &print::user()) {
         Ok(info) => {
@@ -451,7 +457,13 @@ impl Settings {
                 }
                 for (i, p) in list.iter().take(5).enumerate() {
                     let y = 28 + i as i32 * 26;
-                    let label = format!("{}{}{}", if p.default { "* " } else { "" }, p.name, if p.saved { "" } else { " (found)" });
+                    let label = if p.saved {
+                        format!("{}{}", if p.default { "* " } else { "" }, p.name)
+                    } else {
+                        // Names are the printer's own choice: the address tells them apart.
+                        let name: String = p.name.chars().take(22).collect();
+                        format!("{} (found at {})", name, print::short_address(&p.uri))
+                    };
                     button(&mut out, LEFT, y, width - 130, &label, Do::PickPrinter(p.uri.clone()), if p.uri == self.printer { ui::ACCENT } else { ui::BUTTON });
                 }
                 button(&mut out, LEFT + width - 120, 28, 120, if self.searching { "Searching" } else { "Search" }, Do::SearchPrinters, ui::BUTTON);
@@ -754,7 +766,7 @@ impl Settings {
             Do::PickPrinter(uri) => {
                 // A found printer fills in the form, ready to be saved under a short name.
                 if let Some(f) = self.found.iter().find(|f| f.uri() == uri) {
-                    self.fields[PRINTER_NAME] = printer_name(&f.name);
+                    self.fields[PRINTER_NAME] = free_name(&print::conf::Conf::load(), &printer_name(&f.name), &uri);
                     self.fields[PRINTER_ADDRESS] = uri.clone();
                 }
                 self.printer_lines.clear();

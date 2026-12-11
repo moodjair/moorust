@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use flate2::read::MultiGzDecoder;
@@ -146,13 +146,17 @@ struct TarArgs {
     /// Chosen with -z/-J/-j/--zstd; otherwise by the archive name when creating.
     codec: Option<Codec>,
     verbose: bool,
+    /// -p: keep the setuid and setgid bits.
+    preserve: bool,
+    /// --same-owner: give files the archive's owners (only root can).
+    same_owner: bool,
     file: Option<String>,
     dir: Option<String>,
     paths: Vec<String>,
 }
 
 fn parse_tar(args: &[String]) -> Result<TarArgs, String> {
-    let mut t = TarArgs { create: false, extract: false, list: false, codec: None, verbose: false, file: None, dir: None, paths: Vec::new() };
+    let mut t = TarArgs { create: false, extract: false, list: false, codec: None, verbose: false, preserve: false, same_owner: false, file: None, dir: None, paths: Vec::new() };
     let mut it = args.iter().peekable();
     let mut first = true;
     while let Some(a) = it.next() {
@@ -178,7 +182,8 @@ fn parse_tar(args: &[String]) -> Result<TarArgs, String> {
                         // Compression follows the archive's name anyway.
                         'a' => {}
                         'v' => t.verbose = true,
-                        'p' | 'k' => {}
+                        'p' => t.preserve = true,
+                        'k' => {}
                         'f' => t.file = Some(it.next().ok_or("tar: option -f needs a file name")?.clone()),
                         'C' => t.dir = Some(it.next().ok_or("tar: option -C needs a directory")?.clone()),
                         _ => return Err(format!("tar: unknown option -{}", c)),
@@ -193,6 +198,10 @@ fn parse_tar(args: &[String]) -> Result<TarArgs, String> {
             (None, "--bzip2") => t.codec = Some(Codec::Bzip2),
             (None, "--zstd") => t.codec = Some(Codec::Zstd),
             (None, "--auto-compress") => {}
+            (None, "--preserve-permissions" | "--same-permissions") => t.preserve = true,
+            (None, "--no-same-permissions") => t.preserve = false,
+            (None, "--same-owner") => t.same_owner = true,
+            (None, "--no-same-owner") => t.same_owner = false,
             (None, "--verbose") => t.verbose = true,
             (None, "--file") => t.file = Some(it.next().ok_or("tar: --file needs a name")?.clone()),
             (None, "--directory") => t.dir = Some(it.next().ok_or("tar: --directory needs a name")?.clone()),
@@ -214,7 +223,15 @@ fn tar(args: &[String]) -> Res {
         if t.paths.is_empty() {
             return Err("tar: refusing to create an empty archive".into());
         }
-        let sink: Box<dyn Write + Send> = if name == "-" { Box::new(io::stdout()) } else { Box::new(io::BufWriter::new(fs::File::create(&name).map_err(|e| format!("tar: {}: {}", name, e))?)) };
+        // Which file the archive is, so that it is never packed into itself.
+        let (sink, own): (Box<dyn Write + Send>, Option<fs::Metadata>) = if name == "-" {
+            (Box::new(io::stdout()), fs::metadata("/proc/self/fd/1").ok())
+        } else {
+            let file = fs::File::create(&name).map_err(|e| format!("tar: {}: {}", name, e))?;
+            let meta = file.metadata().map_err(|e| format!("tar: {}: {}", name, e))?;
+            (Box::new(io::BufWriter::new(file)), Some(meta))
+        };
+        let own = own.filter(|m| m.is_file()).map(|m| (m.dev(), m.ino()));
         let sink = codec.writer(sink, if codec == Codec::Bzip2 { 9 } else { 6 }).map_err(|e| format!("tar: {}", e))?;
         let mut b = ::tar::Builder::new(sink);
         b.follow_symlinks(false);
@@ -225,12 +242,11 @@ fn tar(args: &[String]) -> Res {
             // Stored without a leading slash, so extracting never writes to an absolute path.
             let stored = p.trim_start_matches('/');
             let stored = if stored.is_empty() { "." } else { stored };
-            let meta = fs::symlink_metadata(p).map_err(|e| format!("tar: {}: {}", p, e))?;
+            fs::symlink_metadata(p).map_err(|e| format!("tar: {}: {}", p, e))?;
             if t.verbose {
                 eprintln!("{}", stored);
             }
-            let r = if meta.is_dir() { b.append_dir_all(stored, p) } else { b.append_path_with_name(p, stored) };
-            r.map_err(|e| format!("tar: {}: {}", p, e))?;
+            add_tree(&mut b, Path::new(p), Path::new(stored), own).map_err(|e| format!("tar: {}: {}", p, e))?;
         }
         let inner = b.into_inner().map_err(|e| format!("tar: {}", e))?;
         inner.done().map_err(|e| format!("tar: {}", e))?;
@@ -251,12 +267,16 @@ fn tar(args: &[String]) -> Res {
                 println!("{}", path);
             }
         }
+        drain(archive)?;
         return Ok(0);
     }
     let dest = PathBuf::from(t.dir.clone().unwrap_or_else(|| ".".into()));
     fs::create_dir_all(&dest).map_err(|e| format!("tar: {}: {}", dest.display(), e))?;
     archive.set_preserve_permissions(true);
-    archive.set_preserve_ownerships(true);
+    archive.set_mask(if t.preserve { 0 } else { 0o6000 });
+    // SAFETY: plain getter.
+    archive.set_preserve_ownerships(t.same_owner && unsafe { libc::geteuid() } == 0);
+    let mut rc = 0;
     for e in archive.entries().map_err(|e| format!("tar: {}", e))? {
         let mut e = e.map_err(|e| format!("tar: {}", e))?;
         let path = e.path().map_err(|e| e.to_string())?.display().to_string();
@@ -269,11 +289,39 @@ fn tar(args: &[String]) -> Res {
         // `unpack_in` refuses names that would land outside the destination.
         match e.unpack_in(&dest) {
             Ok(true) => {}
-            Ok(false) => eprintln!("tar: {}: refused (it would leave the target directory)", path),
+            Ok(false) => {
+                eprintln!("tar: {}: refused (it would leave the target directory)", path);
+                rc = 1;
+            }
             Err(err) => return Err(format!("tar: {}: {}", path, err)),
         }
     }
-    Ok(0)
+    drain(archive)?;
+    Ok(rc)
+}
+
+/// Read to the very end, where the compressed stream has its checksum.
+fn drain(archive: ::tar::Archive<Box<dyn Read>>) -> Result<(), String> {
+    io::copy(&mut archive.into_inner(), &mut io::sink()).map(drop).map_err(|e| format!("tar: {}", e))
+}
+
+/// Add `disk` and everything below it as `stored`; links are not followed.
+fn add_tree<W: Write>(tar: &mut ::tar::Builder<W>, disk: &Path, stored: &Path, own: Option<(u64, u64)>) -> io::Result<()> {
+    let meta = fs::symlink_metadata(disk)?;
+    if own == Some((meta.dev(), meta.ino())) {
+        eprintln!("tar: {}: is the archive itself, not added", disk.display());
+        return Ok(());
+    }
+    if !meta.is_dir() {
+        return tar.append_path_with_name(disk, stored);
+    }
+    tar.append_dir(stored, disk)?;
+    let mut names = fs::read_dir(disk)?.map(|e| e.map(|e| e.file_name())).collect::<io::Result<Vec<_>>>()?;
+    names.sort();
+    for n in names {
+        add_tree(tar, &disk.join(&n), &stored.join(&n), own)?;
+    }
+    Ok(())
 }
 
 // ───────────── diff ─────────────
@@ -690,11 +738,21 @@ fn patch_files(root: &Path, files: &[FilePatch], o: &PatchOpts) -> Res {
 }
 
 fn patch(args: &[String]) -> Res {
-    let o = Opts::parse(args, "Rpu", "ipN").map_err(|e| format!("patch: {}", e))?;
+    // The one long option, taken out before the letters are read.
+    let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    let mut rest = args.to_vec();
+    let mut dry = false;
+    for i in (0..end).rev() {
+        if rest[i] == "--dry-run" {
+            rest.remove(i);
+            dry = true;
+        }
+    }
+    let o = Opts::parse(&rest, "Rpu", "ipN").map_err(|e| format!("patch: {}", e))?;
     let opts = PatchOpts {
         strip: o.value('p').and_then(|v| v.parse().ok()).unwrap_or(0),
         reverse: o.has('R'),
-        dry: args.iter().any(|a| a == "--dry-run"),
+        dry,
         file: o.args.first().cloned(),
     };
     let mut text = String::new();
@@ -879,6 +937,84 @@ mod tests {
         assert_eq!(read(&data), "secret\n");
         assert_eq!(mode(&data), 0o640);
         assert!(!packed.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn run_tar(a: &[&str]) -> Res {
+        tar(&a.iter().map(|x| x.to_string()).collect::<Vec<_>>())
+    }
+
+    fn special(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    #[test]
+    fn tar_extracts_without_setuid_unless_asked() {
+        let base = scratch("tar-suid");
+        let file = base.join("a.tar");
+        let mut b = ::tar::Builder::new(fs::File::create(&file).unwrap());
+        for (name, mode) in [("suid", 0o4755), ("sgid", 0o2750)] {
+            let mut h = ::tar::Header::new_gnu();
+            h.set_size(1);
+            h.set_mode(mode);
+            // Somebody else: only wanted with --same-owner.
+            h.set_uid(12345);
+            h.set_gid(12345);
+            b.append_data(&mut h, name, &b"x"[..]).unwrap();
+        }
+        b.into_inner().unwrap();
+        let (file, plain, kept) = (file.to_str().unwrap(), base.join("plain"), base.join("kept"));
+        assert_eq!(run_tar(&["-xf", file, "-C", plain.to_str().unwrap()]).unwrap(), 0);
+        assert_eq!((special(&plain.join("suid")), special(&plain.join("sgid"))), (0o755, 0o750));
+        assert_eq!(fs::metadata(plain.join("suid")).unwrap().uid(), fs::metadata(&base).unwrap().uid());
+        assert_eq!(run_tar(&["-xpf", file, "-C", kept.to_str().unwrap()]).unwrap(), 0);
+        assert_eq!((special(&kept.join("suid")), special(&kept.join("sgid"))), (0o4755, 0o2750));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn tar_reports_a_refused_entry() {
+        let base = scratch("tar-refused");
+        let file = base.join("a.tar");
+        let mut b = ::tar::Builder::new(fs::File::create(&file).unwrap());
+        let mut h = ::tar::Header::new_gnu();
+        h.as_gnu_mut().unwrap().name[..7].copy_from_slice(b"../evil");
+        h.set_size(1);
+        h.set_mode(0o644);
+        h.set_cksum();
+        b.append(&h, &b"x"[..]).unwrap();
+        b.into_inner().unwrap();
+        let out = base.join("out");
+        assert_eq!(run_tar(&["-xf", file.to_str().unwrap(), "-C", out.to_str().unwrap()]).unwrap(), 1);
+        assert!(!base.join("evil").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn tar_does_not_pack_itself() {
+        let base = scratch("tar-self");
+        fs::write(base.join("data"), "x").unwrap();
+        let file = base.join("self.tar");
+        // Through another name too: it is the file that counts.
+        fs::write(&file, "").unwrap();
+        fs::hard_link(&file, base.join("alias")).unwrap();
+        assert_eq!(run_tar(&["-cf", file.to_str().unwrap(), base.to_str().unwrap()]).unwrap(), 0);
+        let mut a = ::tar::Archive::new(fs::File::open(&file).unwrap());
+        let names: Vec<String> = a.entries().unwrap().map(|e| e.unwrap().path().unwrap().file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert!(names.contains(&"data".to_string()), "{:?}", names);
+        assert!(!names.contains(&"self.tar".to_string()) && !names.contains(&"alias".to_string()), "{:?}", names);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn patch_dry_run_changes_nothing() {
+        let base = scratch("patch-dry");
+        let (file, change) = (base.join("f"), base.join("c.diff"));
+        fs::write(&file, "a\n").unwrap();
+        fs::write(&change, "--- f\n+++ f\n@@ -1 +1 @@\n-a\n+b\n").unwrap();
+        let args: Vec<String> = ["--dry-run", "-i", change.to_str().unwrap(), file.to_str().unwrap()].iter().map(|s| s.to_string()).collect();
+        assert_eq!(patch(&args).unwrap(), 0);
+        assert_eq!(read(&file), "a\n");
         let _ = fs::remove_dir_all(&base);
     }
 

@@ -136,17 +136,27 @@ fn paper(info: &Info, c: &Choices) -> (String, (f32, f32)) {
     (name, size)
 }
 
+const TOO_LARGE: &str = "the paper the printer asks for is too large to draw (choose another with --media)";
+
+/// Lower the resolution until a page of `setup` can be drawn.
+fn bounded(mut setup: Setup) -> Result<Setup, String> {
+    while setup.page_bytes().is_none() && setup.dpi > raster::MIN_DPI {
+        setup.dpi = (setup.dpi * 3 / 4).max(raster::MIN_DPI);
+    }
+    setup.page_bytes().map(|_| setup).ok_or_else(|| TOO_LARGE.into())
+}
+
 /// How to draw pages for this printer, if it takes any raster format.
 fn raster_setup(info: &Info, c: &Choices, color: bool) -> Result<Setup, String> {
     let (media, size) = paper(info, c);
-    let pick_dpi = |list: Vec<u32>| if list.contains(&300) { 300 } else { list.iter().copied().filter(|&d| d >= 150).min().or(list.first().copied()).unwrap_or(300).min(600) };
+    let pick_dpi = |list: Vec<u32>| if list.contains(&300) { 300 } else { list.iter().copied().filter(|&d| d >= 150).min().or(list.first().copied()).unwrap_or(300).clamp(raster::MIN_DPI, raster::MAX_DPI) };
     if info.accepts("image/pwg-raster") {
         let types = info.list("pwg-raster-document-type-supported");
-        let dpis: Vec<u32> = info.0.get("pwg-raster-document-resolution-supported").map(|a| a.values.iter().filter_map(|v| if let super::ipp::Value::Resolution(x, _, 3) = v { Some(*x as u32) } else { None }).collect()).unwrap_or_default();
+        let dpis: Vec<u32> = info.0.get("pwg-raster-document-resolution-supported").map(|a| a.values.iter().filter_map(|v| if let super::ipp::Value::Resolution(x, _, 3) = v { u32::try_from(*x).ok() } else { None }).collect()).unwrap_or_default();
         let has = |t: &str| types.iter().any(|x| x == t);
         let color = (color && has("srgb_8")) || !has("sgray_8");
         let back = info.0.text("pwg-raster-document-sheet-back").unwrap_or("normal").to_string();
-        return Ok(Setup { format: Format::Pwg, dpi: pick_dpi(dpis), color, duplex: c.duplex, size, media, pages: 0, back });
+        return bounded(Setup { format: Format::Pwg, dpi: pick_dpi(dpis), color, duplex: c.duplex, size, media, pages: 0, back });
     }
     if info.accepts("image/urf") {
         let urf = info.list("urf-supported");
@@ -159,16 +169,16 @@ fn raster_setup(info: &Info, c: &Choices, color: bool) -> Result<Setup, String> 
             Some("DM4") => "manual-tumble",
             _ => "normal",
         };
-        return Ok(Setup { format: Format::Urf, dpi: pick_dpi(dpis), color, duplex: c.duplex, size, media, pages: 0, back: back.into() });
+        return bounded(Setup { format: Format::Urf, dpi: pick_dpi(dpis), color, duplex: c.duplex, size, media, pages: 0, back: back.into() });
     }
     Err(format!("the printer takes none of the formats this computer can make (PDF, PWG raster, Apple raster); it takes: {}", info.formats().join(", ")))
 }
 
 /// Paste `src` (w x h, RGB) into the middle of a white page and convert it for `setup`.
-fn compose(setup: &Setup, src: &[u8], w: usize, h: usize) -> Vec<u8> {
+fn compose(setup: &Setup, bytes: usize, src: &[u8], w: usize, h: usize) -> Vec<u8> {
     let (pw, ph) = (setup.width() as usize, setup.height() as usize);
     let bpp = setup.bytes_per_pixel();
-    let mut page = vec![255u8; pw * ph * bpp];
+    let mut page = vec![255u8; bytes];
     let (x0, y0) = (pw.saturating_sub(w) / 2, ph.saturating_sub(h) / 2);
     for y in 0..h.min(ph) {
         for x in 0..w.min(pw) {
@@ -205,6 +215,7 @@ pub fn raster_pdf(data: Vec<u8>, pages: &[(u32, u32)], setup: &mut Setup) -> Res
         return Err(format!("the document has {} pages: none of those chosen", pdf.pages().len()));
     }
     setup.pages = chosen.len() as u32;
+    let bytes = setup.page_bytes().ok_or(TOO_LARGE)?;
     let (pw, ph) = (setup.width() as f32, setup.height() as f32);
     let mut out = raster::begin(setup);
     for (n, &i) in chosen.iter().enumerate() {
@@ -223,14 +234,15 @@ pub fn raster_pdf(data: Vec<u8>, pages: &[(u32, u32)], setup: &mut Setup) -> Res
             rgb = rotate(&rgb, rw, rh);
             (iw, ih) = (rh, rw);
         }
-        raster::write_page(&mut out, setup, n as u32, &compose(setup, &rgb, iw, ih));
+        raster::write_page(&mut out, setup, n as u32, &compose(setup, bytes, &rgb, iw, ih));
     }
     Ok(out)
 }
 
 /// A picture on one page: turned to match the paper, fitted inside a quarter inch margin.
-pub fn raster_picture(p: &Picture, setup: &mut Setup) -> Vec<u8> {
+pub fn raster_picture(p: &Picture, setup: &mut Setup) -> Result<Vec<u8>, String> {
     setup.pages = 1;
+    let bytes = setup.page_bytes().ok_or(TOO_LARGE)?;
     let (pw, ph) = (setup.width() as usize, setup.height() as usize);
     let turned;
     let p = if (p.width > p.height) != (pw > ph) {
@@ -242,8 +254,8 @@ pub fn raster_picture(p: &Picture, setup: &mut Setup) -> Vec<u8> {
     let margin = setup.dpi as usize / 4;
     let fitted = moorust_picture::fit(p, pw.saturating_sub(2 * margin).max(1), ph.saturating_sub(2 * margin).max(1));
     let mut out = raster::begin(setup);
-    raster::write_page(&mut out, setup, 0, &compose(setup, &fitted.rgb, fitted.width, fitted.height));
-    out
+    raster::write_page(&mut out, setup, 0, &compose(setup, bytes, &fitted.rgb, fitted.width, fitted.height));
+    Ok(out)
 }
 
 /// Choose the format and options for this printer, converting the document if needed.
@@ -306,7 +318,7 @@ pub fn prepare(data: Vec<u8>, title: &str, info: &Info, c: &Choices) -> Result<P
         Kind::Jpeg | Kind::Png => {
             let picture = moorust_picture::decode_bytes(&data)?;
             let mut setup = raster_setup(info, c, color)?;
-            data = raster_picture(&picture, &mut setup);
+            data = raster_picture(&picture, &mut setup)?;
             setup.format.mime().to_string()
         }
         other if info.accepts(other.mime()) => other.mime().to_string(),
@@ -345,6 +357,32 @@ mod tests {
             assert!(parse_pages(bad).is_err(), "{}", bad);
         }
         assert!(wanted(&[(2, 3)], 3) && !wanted(&[(2, 3)], 4) && wanted(&[], 9));
+    }
+
+    /// A printer that takes PWG raster only, with this paper and resolution.
+    fn odd_printer(media: &str, dpi: i32) -> Info {
+        use super::super::ipp::{self, Attribute, Message, Value};
+        let mut m = Message { version: (2, 0), code: 0, request_id: 1, groups: Vec::new(), data: Vec::new() };
+        m.add(ipp::PRINTER, Attribute::new("document-format-supported", Value::mime("image/pwg-raster")));
+        m.add(ipp::PRINTER, Attribute::new("media-default", Value::keyword(media)));
+        m.add(ipp::PRINTER, Attribute::new("pwg-raster-document-resolution-supported", Value::Resolution(dpi, dpi, 3)));
+        m.add(ipp::PRINTER, Attribute::new("pwg-raster-document-type-supported", Value::keyword("srgb_8")));
+        Info(m)
+    }
+
+    #[test]
+    fn the_printers_paper_and_resolution_are_bounded() {
+        let c = Choices::default();
+        for dpi in [i32::MIN, -1, 0, 1, 100_000, i32::MAX] {
+            let s = raster_setup(&odd_printer("iso_a4_210x297mm", dpi), &c, true).unwrap();
+            assert!((raster::MIN_DPI..=raster::MAX_DPI).contains(&s.dpi) && s.page_bytes().is_some(), "{}", dpi);
+        }
+        // Nonsense sizes fall back to A4; very large ones lose resolution, or are refused.
+        let s = raster_setup(&odd_printer("x_infxinfin", 300), &c, true).unwrap();
+        assert!((s.size.0 - 595.28).abs() < 0.1);
+        let s = raster_setup(&odd_printer("x_33x47in", 600), &c, true).unwrap();
+        assert!(s.dpi < 600 && s.page_bytes().is_some(), "{}", s.dpi);
+        assert!(raster_setup(&odd_printer("x_2000x2000in", 600), &c, true).unwrap_err().contains("too large"));
     }
 
     #[test]

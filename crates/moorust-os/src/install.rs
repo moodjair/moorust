@@ -99,6 +99,7 @@ pub fn keep_settings(data: &str, enable_firewall: bool) -> Result<(), String> {
         "etc/ntp.conf",
         "etc/passwd",
         "etc/sudo.users",
+        "etc/uid.last",
         "etc/desk.conf",
         "etc/TZ",
         "root/.ssh",

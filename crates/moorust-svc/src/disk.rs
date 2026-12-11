@@ -30,7 +30,7 @@ const WATCHED: [&str; 4] = ["/persist", "/data", "/var/log", "/"];
 /// What is left of a log trimmed because the disk is full.
 pub const TRIM_KEEP: u64 = 256 << 10;
 /// Logs written by programs other than svcd (mostly through init), rotated here.
-const ROTATED: [&str; 10] = ["wifi", "kernel", "update", "sshd", "router", "modprobe", "svcd", "login", "disk", "boot-fs"];
+const ROTATED: [&str; 11] = ["bluetooth", "wifi", "kernel", "update", "sshd", "router", "modprobe", "svcd", "login", "disk", "boot-fs"];
 /// A disk counts as better again only this many points below a threshold, so one that
 /// hovers around 90 % does not write a line every minute.
 const HYSTERESIS: u64 = 2;
@@ -416,6 +416,11 @@ mod tests {
         assert!(size("b.log") < 1100 && size("c.log.1") < 1100);
         assert_eq!((size("a.log"), size("d.txt"), size("e.log")), (5000, 20000, 100));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bluetooth_log_is_rotated() {
+        assert!(ROTATED.contains(&"bluetooth"));
     }
 
     #[test]

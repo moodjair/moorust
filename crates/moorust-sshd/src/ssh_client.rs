@@ -1,6 +1,7 @@
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,6 +28,62 @@ pub struct ClientHandler {
 
 fn known_hosts_path() -> String {
     format!("{}/.ssh/known_hosts", env::var("HOME").unwrap_or_else(|_| "/root".into()))
+}
+
+/// The file's text; empty when there is none yet. A file we cannot read must not look
+/// like one without the host.
+fn read_known_hosts(path: &str) -> io::Result<String> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e),
+    }
+}
+
+/// The key types and blobs recorded for the host `id`.
+fn recorded<'a>(known: &'a str, id: &'a str) -> impl Iterator<Item = (&'a str, &'a str)> {
+    known.lines().filter_map(move |line| {
+        let mut f = line.split_whitespace();
+        f.next()?.split(',').any(|host| host == id).then_some(())?;
+        Some((f.next()?, f.next()?))
+    })
+}
+
+#[derive(Debug, PartialEq)]
+enum Known {
+    Same,
+    Changed,
+    New,
+}
+
+/// A host with recorded keys is only itself with one of them, whatever type it offers.
+fn check_known(known: &str, id: &str, alg: &str, blob: &str) -> Known {
+    let mut seen = false;
+    for entry in recorded(known, id) {
+        if entry == (alg, blob) {
+            return Known::Same;
+        }
+        seen = true;
+    }
+    if seen {
+        Known::Changed
+    } else {
+        Known::New
+    }
+}
+
+/// The host key algorithms to ask for: those of the recorded keys first, so that a server
+/// with several keys shows the one we know.
+fn host_key_order(known: &str, id: &str) -> Vec<Algorithm> {
+    let mut order = russh::Preferred::DEFAULT.key.to_vec();
+    order.sort_by_key(|a| {
+        let kind = match a {
+            Algorithm::Rsa { .. } => "ssh-rsa",
+            other => other.as_str(),
+        };
+        !recorded(known, id).any(|(alg, _)| alg == kind)
+    });
+    order
 }
 
 fn ask_yes_no(prompt: &str) -> bool {
@@ -56,19 +113,23 @@ impl russh::client::Handler for ClientHandler {
             return Ok(false);
         };
         let path = known_hosts_path();
-        let known = fs::read_to_string(&path).unwrap_or_default();
-        for entry in known.lines() {
-            let mut f = entry.split_whitespace();
-            if f.next() == Some(self.id.as_str()) && f.next() == Some(alg) {
-                if f.next() == Some(blob) {
-                    return Ok(true);
-                }
+        let known = match read_known_hosts(&path) {
+            Ok(k) => k,
+            Err(e) => {
+                eprintln!("ssh: {}: {}", path, e);
+                return Ok(false);
+            }
+        };
+        match check_known(&known, &self.id, alg, blob) {
+            Known::Same => return Ok(true),
+            Known::Changed => {
                 eprintln!(
                     "@@@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED for {}! @@@\nSomeone may be doing something nasty, or the server was reinstalled. Remove its line from {} if that is expected.",
                     self.id, path
                 );
                 return Ok(false);
             }
+            Known::New => {}
         }
         let fingerprint = key.fingerprint(russh::keys::ssh_key::HashAlg::Sha256);
         let accept = if env::var_os("MOORUST_SSH_ACCEPT_NEW").is_some() {
@@ -87,7 +148,9 @@ impl russh::client::Handler for ClientHandler {
                 let _ = fs::create_dir_all(dir);
             }
             if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
-                let _ = writeln!(f, "{} {} {}", self.id, alg, blob);
+                // Do not run on from a last line that lacks its end.
+                let gap = if known.is_empty() || known.ends_with('\n') { "" } else { "\n" };
+                let _ = writeln!(f, "{}{} {} {}", gap, self.id, alg, blob);
             }
         }
         Ok(accept)
@@ -165,8 +228,36 @@ pub fn run_ssh_keygen(args: &[String]) -> i32 {
         .first()
         .map(String::as_str)
         .unwrap_or("/root/.ssh/id_ed25519");
-    if let Some(parent) = Path::new(out_path).parent() {
-        let _ = fs::create_dir_all(parent);
+    keygen(out_path, || ask_yes_no(&format!("{} already exists.\nOverwrite (yes/no)? ", out_path)))
+}
+
+/// Write a new key file with `mode`; what is there already is not written into (its mode,
+/// or a link, would stay).
+fn write_new(path: &str, mode: u32, data: &[u8]) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(path)?;
+    f.write_all(data)
+}
+
+/// Make a key pair at `out_path`; `overwrite` is asked when there is one already.
+fn keygen(out_path: &str, overwrite: impl FnOnce() -> bool) -> i32 {
+    let pub_path = format!("{}.pub", out_path);
+    let exists = |p: &str| fs::symlink_metadata(p).is_ok();
+    if (exists(out_path) || exists(&pub_path)) && !overwrite() {
+        eprintln!("ssh-keygen: {} exists; not overwritten", out_path);
+        return 1;
+    }
+    if let Some(parent) = Path::new(out_path).parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Err(e) = fs::DirBuilder::new().recursive(true).mode(0o700).create(parent) {
+            eprintln!("ssh-keygen: {}: {}", parent.display(), e);
+            return 1;
+        }
+        if parent.file_name().is_some_and(|n| n == ".ssh") {
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
     }
     let key = match PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519) {
         Ok(k) => k,
@@ -189,12 +280,11 @@ pub fn run_ssh_keygen(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let pub_path = format!("{}.pub", out_path);
-    if let Err(e) = fs::write(out_path, priv_pem.as_bytes()) {
+    if let Err(e) = write_new(out_path, 0o600, priv_pem.as_bytes()) {
         eprintln!("ssh-keygen: write {}: {}", out_path, e);
         return 1;
     }
-    if let Err(e) = fs::write(&pub_path, pub_line.as_bytes()) {
+    if let Err(e) = write_new(&pub_path, 0o644, pub_line.as_bytes()) {
         eprintln!("ssh-keygen: write {}: {}", pub_path, e);
         return 1;
     }
@@ -223,8 +313,14 @@ pub async fn connect(
     let host = conf.hostname.clone().unwrap_or(nickname);
     let port: u16 = port_opt.or(conf.port).unwrap_or(22);
 
+    let id = if port == 22 { host.clone() } else { format!("[{}]:{}", host, port) };
+    let known = read_known_hosts(&known_hosts_path()).unwrap_or_default();
     let config = Arc::new(russh::client::Config {
         inactivity_timeout: Some(Duration::from_secs(3600)),
+        preferred: russh::Preferred {
+            key: host_key_order(&known, &id).into(),
+            ..russh::Preferred::DEFAULT
+        },
         ..Default::default()
     });
 
@@ -232,7 +328,7 @@ pub async fn connect(
         config,
         (host.as_str(), port),
         ClientHandler {
-            id: if port == 22 { host.clone() } else { format!("[{}]:{}", host, port) },
+            id,
             batch: env::var_os("MOORUST_SSH_BATCH").is_some(),
         },
     )
@@ -541,4 +637,41 @@ pub async fn run_ssh_client(args: &[String]) -> i32 {
     }
 
     exit_code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn a_changed_host_key_of_another_type_is_refused() {
+        let known = "web ssh-rsa AAAArsa\nother,db ssh-ed25519 AAAAdb\n";
+        assert_eq!(check_known(known, "web", "ssh-rsa", "AAAArsa"), Known::Same);
+        assert_eq!(check_known(known, "web", "ssh-ed25519", "AAAAevil"), Known::Changed);
+        assert_eq!(check_known(known, "web", "ssh-rsa", "AAAAevil"), Known::Changed);
+        assert_eq!(check_known(known, "db", "ssh-ed25519", "AAAAdb"), Known::Same);
+        assert_eq!(check_known(known, "new", "ssh-ed25519", "AAAAevil"), Known::New);
+        assert!(matches!(host_key_order(known, "web")[0], Algorithm::Rsa { .. }));
+        assert_eq!(host_key_order(known, "db")[0], Algorithm::Ed25519);
+        assert_eq!(host_key_order(known, "new"), russh::Preferred::DEFAULT.key.to_vec());
+    }
+
+    #[test]
+    fn keygen_keeps_the_private_key_private() {
+        let dir = crate::sftp_server::tests::temp_dir("keygen");
+        let key = dir.join(".ssh/id_ed25519");
+        let path = key.to_str().unwrap();
+        assert_eq!(keygen(path, || panic!("nothing to overwrite")), 0);
+        let mode = |p: &Path| fs::metadata(p).unwrap().mode() & 0o777;
+        assert_eq!((mode(&key), mode(&dir.join(".ssh"))), (0o600, 0o700));
+        let first = fs::read(&key).unwrap();
+        assert_eq!(keygen(path, || false), 1);
+        assert_eq!(fs::read(&key).unwrap(), first);
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(keygen(path, || true), 0);
+        assert_ne!(fs::read(&key).unwrap(), first);
+        assert_eq!(mode(&key), 0o600);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

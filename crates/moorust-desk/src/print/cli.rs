@@ -10,6 +10,7 @@ pub const USAGE: &str = "usage:
         [--media a4|letter|NAME] [--title TITLE] FILE...    print files (- reads standard input)
   print list [--wait SECONDS]       saved printers, and printers found on the network
   print add NAME ADDRESS            save a printer (ipp://HOST[:PORT]/ipp/print, or just HOST)
+        [--replace]                 give a name already saved this address instead
   print remove NAME | default NAME
   print status [PRINTER]            state, paper and toner, what it accepts
   print jobs [PRINTER] [--done]     jobs waiting (or finished) on the printer
@@ -26,11 +27,15 @@ pub fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("list") => list(&args[1..]),
-        Some("add") => match &args[1..] {
+        Some("add") => match args[1..].iter().filter(|a| *a != "--replace").collect::<Vec<_>>().as_slice() {
             [name, address] => {
                 let uri = client::normalize(address)?;
                 let mut c = Conf::load();
-                c.add(name, &uri)?;
+                if args.iter().any(|a| a == "--replace") {
+                    c.replace(name, &uri)?;
+                } else {
+                    c.add(name, &uri)?;
+                }
                 c.save()?;
                 println!("print: added {} at {}", name, uri);
                 Ok(())
@@ -138,7 +143,7 @@ fn list(args: &[String]) -> Result<(), String> {
     eprintln!("Searching the network for {} seconds...", wait);
     let found = mdns::browse(Duration::from_secs_f32(wait.clamp(0.2, 30.0)))?;
     if found.is_empty() {
-        println!("No printers answered. Is the printer on and on this network? A firewall must let UDP from port 5353 in.");
+        println!("No printers answered. Is the printer on and on this network? A firewall must let the answers (UDP from port 5353) in.");
         println!("A printer can also be added by address: print add NAME ipp://ADDRESS/ipp/print");
         return Ok(());
     }

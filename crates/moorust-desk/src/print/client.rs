@@ -80,8 +80,38 @@ fn http_url(a: &Address) -> Result<String, String> {
     Ok(format!("{}://{}:{}{}", if a.secure { "https" } else { "http" }, host, a.port, a.path))
 }
 
+/// The slowest upload still waited for: a printer takes pages as fast as it prints them.
+const SLOWEST: u64 = 32 << 10;
+
+/// The longest a whole exchange may take, for a request of `bytes`.
+fn limit(timeout: Duration, bytes: usize) -> Duration {
+    timeout.saturating_mul(2).saturating_add(Duration::from_secs(bytes as u64 / SLOWEST))
+}
+
+/// Printers' strings end up on terminals: no control characters in any of them.
+fn clean_attributes(attributes: &mut [Attribute]) {
+    fn value(v: &mut Value) {
+        match v {
+            Value::Text(_, s) => *s = super::clean(s),
+            Value::Collection(members) => clean_attributes(members),
+            _ => {}
+        }
+    }
+    for a in attributes {
+        a.name = super::clean(&a.name);
+        a.values.iter_mut().for_each(value);
+    }
+}
+
 /// Send one request and read the answer, with plain words for what went wrong.
 pub fn call(uri: &str, request: &Message, timeout: Duration) -> Result<Message, String> {
+    // The errors may quote what the printer sent.
+    let mut answer = exchange(uri, request, timeout).map_err(|e| super::clean(&e))?;
+    answer.groups.iter_mut().for_each(|g| clean_attributes(&mut g.attributes));
+    Ok(answer)
+}
+
+fn exchange(uri: &str, request: &Message, timeout: Duration) -> Result<Message, String> {
     let address = parse_uri(uri)?;
     let url = http_url(&address)?;
     let mut options = moorust_fetch::Options::new();
@@ -90,6 +120,7 @@ pub fn call(uri: &str, request: &Message, timeout: Duration) -> Result<Message, 
     options.body = request.encode();
     options.max_redirects = 0;
     options.timeout = Some(timeout);
+    options.deadline = Some(limit(timeout, options.body.len()));
     options.user_agent = "MooRust print".into();
     let mut response = moorust_fetch::request(&url, &options).map_err(|e| {
         let place = format!("{}:{}", address.host, address.port);
@@ -381,6 +412,59 @@ mod tests {
         }
         assert!(normalize("ipp://p/x\ny").is_err());
         assert_eq!(normalize(" 10.0.0.1\n").unwrap(), "ipp://10.0.0.1:631/ipp/print");
+    }
+
+    /// A server on loopback that answers one request with `answer`, then `tail` slowly.
+    fn answering(answer: Vec<u8>, tail: usize) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let uri = format!("ipp://127.0.0.1:{}/ipp/print", listener.local_addr().unwrap().port());
+        let thread = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(&answer);
+            for _ in 0..tail {
+                std::thread::sleep(Duration::from_millis(100));
+                if s.write_all(&[0]).is_err() {
+                    break;
+                }
+            }
+            let _ = s.shutdown(std::net::Shutdown::Write);
+            while s.read(&mut buf).is_ok_and(|n| n > 0) {}
+        });
+        (uri, thread)
+    }
+
+    #[test]
+    fn a_slow_answer_meets_the_deadline() {
+        let (uri, thread) = answering(b"HTTP/1.1 200 OK\r\n\r\n".to_vec(), 60);
+        let request = Message::request(ipp::GET_JOBS, 1, &uri, "t");
+        let error = call(&uri, &request, Duration::from_millis(500)).unwrap_err();
+        assert!(error.contains("too long"), "{}", error);
+        thread.join().unwrap();
+        assert_eq!(limit(Duration::from_secs(10), 100), Duration::from_secs(20));
+        assert_eq!(limit(Duration::from_secs(120), 32 << 20), Duration::from_secs(240 + 1024));
+    }
+
+    #[test]
+    fn printer_strings_lose_their_control_characters() {
+        let mut m = Message { version: (2, 0), code: 0, request_id: 1, groups: Vec::new(), data: Vec::new() };
+        let inner = Value::Collection(vec![Attribute::new("a\u{7}", Value::keyword("b\u{1b}[2J"))]);
+        m.add(ipp::PRINTER, Attribute::new("printer-make-and-model", Value::text("Evil\u{1b}]0;x\u{7}\r\n")));
+        m.add(ipp::PRINTER, Attribute::new("media-col-default", inner));
+        let mut answer = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
+        answer.extend(m.encode());
+        let (uri, thread) = answering(answer, 0);
+        let got = call(&uri, &Message::request(ipp::GET_JOBS, 1, &uri, "t"), Duration::from_secs(5)).unwrap();
+        thread.join().unwrap();
+        assert_eq!(got.text("printer-make-and-model"), Some("Evil]0;x"));
+        let Some(Value::Collection(c)) = got.get("media-col-default").and_then(|a| a.values.first()) else { panic!() };
+        assert_eq!((c[0].name.as_str(), c[0].values[0].as_str()), ("a", Some("b[2J")));
+        let (uri, thread) = answering(b"HTTP/1.1 \x1b[2J\r\n\r\n".to_vec(), 0);
+        let error = call(&uri, &Message::request(ipp::GET_JOBS, 1, &uri, "t"), Duration::from_secs(5)).unwrap_err();
+        thread.join().unwrap();
+        assert!(!error.contains('\u{1b}'), "{:?}", error);
     }
 
     #[test]

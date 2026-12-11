@@ -1,6 +1,8 @@
 mod password;
 mod accounts_cli;
 mod input;
+mod limits;
+mod pty_shell;
 
 use moorust_users as users;
 mod ssh_config;
@@ -13,20 +15,21 @@ mod sftp_server;
 use std::collections::HashMap;
 use std::env;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Write;
+use std::net::{IpAddr, SocketAddr};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use russh::keys::ssh_encoding::bytes::Bytes;
 use russh::keys::ssh_key::{PrivateKey, PublicKey};
 use russh::keys::Algorithm;
 use russh::server::{
-    Auth, ChannelOpenHandle, Msg, PublicKeyOffer, Server as _, Session, VerifiedPublicKey,
+    Auth, ChannelOpenHandle, Msg, PublicKeyOffer, Session, VerifiedPublicKey,
 };
 use russh::{Channel, ChannelId, Pty};
 use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
@@ -145,32 +148,23 @@ fn load_or_generate_host_key() -> PrivateKey {
 
 struct PtySession {
     master: File,
-    child: Child,
+    shell: Arc<pty_shell::Shell>,
     input: input::InputTx,
 }
 
-struct SshServer;
-
-impl russh::server::Server for SshServer {
-    type Handler = SshHandler;
-
-    fn new_client(&mut self, peer_addr: Option<std::net::SocketAddr>) -> SshHandler {
-        SshHandler {
-            peer: peer_addr.map_or_else(|| "?".into(), |a| a.to_string()),
-            inputs: HashMap::new(),
-            slots: HashMap::new(),
-            open_channels: Arc::default(),
-            unread: Arc::default(),
-            writers: Vec::new(),
-            pty_sessions: HashMap::new(),
-            pty_size: (80, 24),
-            user: "root".into(),
-        }
+impl Drop for PtySession {
+    /// The channel or the connection is gone: so is its shell.
+    fn drop(&mut self) {
+        self.shell.hang_up();
     }
 }
 
 struct SshHandler {
     peer: String,
+    /// The peer's address, for taking turns at the password check.
+    ip: IpAddr,
+    /// The place among the connections still logging in; None once logged in.
+    preauth: Option<limits::Preauth>,
     inputs: HashMap<ChannelId, input::InputTx>,
     /// Open channels that have not started anything yet.
     slots: HashMap<ChannelId, Slot>,
@@ -183,6 +177,24 @@ struct SshHandler {
     pty_size: (u16, u16),
     /// Who logged in; the shell runs as them.
     user: String,
+}
+
+impl SshHandler {
+    fn new(peer_addr: Option<SocketAddr>, preauth: Option<limits::Preauth>) -> SshHandler {
+        SshHandler {
+            peer: peer_addr.map_or_else(|| "?".into(), |a| a.to_string()),
+            ip: peer_addr.map_or(IpAddr::from([0, 0, 0, 0]), |a| a.ip()),
+            preauth,
+            inputs: HashMap::new(),
+            slots: HashMap::new(),
+            open_channels: Arc::default(),
+            unread: Arc::default(),
+            writers: Vec::new(),
+            pty_sessions: HashMap::new(),
+            pty_size: (80, 24),
+            user: "root".into(),
+        }
+    }
 }
 
 /// One of the MAX_CHANNELS places of a connection, free again when dropped.
@@ -299,34 +311,53 @@ fn open_pty() -> Result<(OwnedFd, String), String> {
     Ok((master, name.to_string_lossy().into_owned()))
 }
 
-/// Append to the authentication log.
-fn audit(text: String) {
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&options().log);
-    if let Ok(mut f) = file {
-        if f.metadata().is_ok_and(|m| m.len() > 1 << 20) {
-            let _ = f.set_len(0);
-        }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let _ = writeln!(f, "{} {}", now, text);
+/// The log is moved aside (to FILE.1) when it grows past this.
+const MAX_LOG: u64 = 1 << 20;
+
+/// Cut a string that came from the network, before it is put into a log line.
+fn clip(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((end, _)) => format!("{}...", &text[..end]),
+        None => text.to_string(),
     }
 }
 
+/// Add a line to the log. A full log is renamed rather than emptied, so that what was
+/// recorded before cannot be wiped by writing a lot.
+fn append_log(path: &str, text: &str, max: u64) {
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() >= max) {
+        let _ = fs::rename(path, format!("{}.1", path));
+    }
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let line: String = text.chars().filter(|c| !c.is_control()).take(MAX_LINE).collect();
+        let _ = writeln!(f, "{} {}", now, line);
+    }
+}
+
+/// Append to the authentication log.
+fn audit(text: String) {
+    append_log(&options().log, &text, MAX_LOG);
+}
+
 impl SshHandler {
-    fn decide(&self, method: &str, user: &str, ok: bool) -> Auth {
+    fn decide(&mut self, method: &str, user: &str, ok: bool) -> Auth {
         // Escape the user name: it comes from the network.
         audit(format!(
             "{} {} for {:?} from {}",
             if ok { "accepted" } else { "rejected" },
             method,
-            user,
+            clip(user, 64),
             self.peer
         ));
         if ok {
+            if let Some(preauth) = self.preauth.take() {
+                preauth.logged_in();
+            }
             Auth::Accept
         } else {
             Auth::Reject {
@@ -343,7 +374,7 @@ impl SshHandler {
     ) -> Result<(), String> {
         // Shells that have ended leave their entry behind: russh reports nothing for a
         // channel that we closed.
-        self.pty_sessions.retain(|_, p| !p.input.is_dead() || !matches!(p.child.try_wait(), Ok(Some(_))));
+        self.pty_sessions.retain(|_, p| !p.input.is_dead());
         let Some(slot) = self.slots.remove(&channel) else {
             return Err("this channel already runs something".into());
         };
@@ -400,6 +431,16 @@ impl SshHandler {
             run_as(&mut cmd, account.uid, account.gid, &account.home).map_err(|e| e.to_string())?;
         }
 
+        // Everything that can fail comes before the shell is started.
+        let master_file = File::from(master_fd);
+        pty_shell::set_nonblocking(&master_file).map_err(|e| format!("master: {}", e))?;
+        let reader = master_file
+            .try_clone()
+            .map_err(|e| format!("clone master: {}", e))?;
+        let writer = master_file
+            .try_clone()
+            .map_err(|e| format!("clone master writer: {}", e))?;
+
         let child = cmd.spawn().map_err(|e| format!("spawn /bin/sh: {}", e))?;
         drop(slave_file);
         // For `who` and `last`: the address without the port, the terminal without /dev/.
@@ -407,51 +448,37 @@ impl SshHandler {
         let from = self.peer.rsplit_once(':').map_or(self.peer.as_str(), |(host, _)| host);
         let tty = slave_path.strip_prefix("/dev/").unwrap_or(&slave_path);
         users::sessions::start(&account.name, tty, from.trim_matches(['[', ']']), shell_pid);
-
-        let master_file = File::from(master_fd);
-        let mut reader = master_file
-            .try_clone()
-            .map_err(|e| format!("clone master: {}", e))?;
+        let shell = Arc::new(pty_shell::Shell::new(child));
 
         let handle = session.handle();
         let (tx, mut rx) = input::channel(self.unread.clone(), slot);
         let stopper = rx.stopper();
 
         // Write from SSH channel -> PTY master
-        let mut writer = master_file
-            .try_clone()
-            .map_err(|e| format!("clone master writer: {}", e))?;
         let runtime = tokio::runtime::Handle::current();
+        let typing = shell.clone();
         std::thread::spawn(move || {
             while let Some(chunk) = runtime.block_on(rx.recv()) {
-                if writer.write_all(&chunk.data).is_err() {
+                if !typing.type_in(&writer, &chunk.data) {
                     break;
                 }
             }
         });
 
         // Read from PTY master -> SSH channel
+        let running = shell.clone();
         tokio::task::spawn_blocking(move || {
-            let mut buf = [0u8; 4096];
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        let data = Bytes::copy_from_slice(&buf[..n]);
-                        let h = handle.clone();
-                        let _ = tokio::runtime::Handle::current().block_on(async move {
-                            let _ = h.data(channel, data).await;
-                        });
-                    }
-                }
-            }
-            // The terminal closed: the shell has ended (or was ended by channel_eof).
+            let runtime = tokio::runtime::Handle::current();
+            running.relay_output(reader, |data| {
+                let _ = runtime.block_on(handle.data(channel, Bytes::copy_from_slice(data)));
+            });
+            // The terminal closed: the shell has ended (or was hung up). Reap it.
+            running.hang_up();
             users::sessions::end(shell_pid);
             stopper.stop();
-            let h = handle.clone();
-            let _ = tokio::runtime::Handle::current().block_on(async move {
-                let _ = h.eof(channel).await;
-                let _ = h.close(channel).await;
+            let _ = runtime.block_on(async {
+                let _ = handle.eof(channel).await;
+                handle.close(channel).await
             });
         });
 
@@ -459,7 +486,7 @@ impl SshHandler {
             channel,
             PtySession {
                 master: master_file,
-                child,
+                shell,
                 input: tx,
             },
         );
@@ -651,7 +678,7 @@ impl russh::server::Handler for SshHandler {
         user: &str,
         password: &str,
     ) -> Result<Auth, Self::Error> {
-        let ok = password::verify(user, password).await;
+        let ok = password::verify(self.ip, user, password).await;
         if ok {
             self.user = user.to_string();
         }
@@ -750,7 +777,7 @@ impl russh::server::Handler for SshHandler {
         let cmd_str = String::from_utf8_lossy(data).into_owned();
         // Legacy scp (`scp -t PATH` receives, `scp -f PATH` sends) is a file transfer: note it.
         if cmd_str.trim_start().starts_with("scp ") {
-            audit(format!("scp for {:?} from {}: {:?}", self.user, self.peer, cmd_str));
+            audit(format!("scp for {:?} from {}: {:?}", self.user, self.peer, clip(&cmd_str, 300)));
         }
         session.channel_success(channel)?;
         self.start_command(channel, session, Some(cmd_str));
@@ -802,6 +829,7 @@ impl russh::server::Handler for SshHandler {
         // A client may close without sending EOF first: let the command see its input end.
         self.inputs.remove(&channel);
         self.slots.remove(&channel);
+        self.pty_sessions.remove(&channel);
         Ok(())
     }
 
@@ -812,10 +840,7 @@ impl russh::server::Handler for SshHandler {
     ) -> Result<(), Self::Error> {
         // Dropping the sender closes the command's standard input.
         self.inputs.remove(&channel);
-        if let Some(mut pty) = self.pty_sessions.remove(&channel) {
-            let _ = pty.child.kill();
-            let _ = pty.child.wait();
-        }
+        self.pty_sessions.remove(&channel);
         Ok(())
     }
 }
@@ -867,22 +892,23 @@ async fn main() {
 
     let key_count = account("root").map_or(0, |u| load_authorized_keys(&u).len());
     // To the log, not the screen: the console may already show a prompt.
-    if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(&opts.log) {
-        use std::io::Write;
-        let _ = writeln!(
-            log,
-            "[sshd] listening on {}:{} (user=root, authorized_keys={}, password login {})",
-            opts.listen,
-            opts.port,
-            key_count,
-            if password::is_set() { "on" } else { "off" }
-        );
-    }
-    let mut server = SshServer;
-    if let Err(e) = server.run_on_address(config, (opts.listen.as_str(), opts.port)).await {
-        eprintln!("[sshd] server error: {}", e);
-        std::process::exit(1);
-    }
+    audit(format!(
+        "[sshd] listening on {}:{} (user=root, authorized_keys={}, password login {})",
+        opts.listen,
+        opts.port,
+        key_count,
+        if password::is_set() { "on" } else { "off" }
+    ));
+    let listener = match tokio::net::TcpListener::bind((opts.listen.as_str(), opts.port)).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("[sshd] server error: {}", e);
+            std::process::exit(1);
+        }
+    };
+    let limits = limits::Limits::new(limits::MAX_UNAUTHENTICATED, limits::MAX_PER_PEER);
+    let handler = |addr, preauth| SshHandler::new(Some(addr), Some(preauth));
+    limits::serve(listener, config, limits, limits::LOGIN_GRACE, handler, audit).await;
 }
 
 #[cfg(test)]
@@ -931,8 +957,26 @@ mod tests {
     }
 
     #[test]
+    fn long_names_cannot_wipe_the_log() {
+        let path = std::env::temp_dir().join(format!("sshd-log-{}", std::process::id()));
+        let path = path.to_str().unwrap();
+        let old = format!("{}.1", path);
+        let _ = (fs::remove_file(path), fs::remove_file(&old));
+        append_log(path, "accepted publickey for \"root\"", 200);
+        append_log(path, &format!("{}\nforged", "x".repeat(100_000)), 200);
+        assert!(fs::metadata(path).unwrap().len() < MAX_LINE as u64 + 200);
+        assert_eq!(fs::read_to_string(path).unwrap().lines().count(), 2);
+        append_log(path, "next", 200);
+        assert!(fs::read_to_string(&old).unwrap().contains("accepted publickey"));
+        assert!(fs::read_to_string(path).unwrap().ends_with(" next\n"));
+        assert_eq!(clip(&"a".repeat(1000), 64).len(), 67);
+        assert_eq!(clip("budi", 64), "budi");
+        let _ = (fs::remove_file(path), fs::remove_file(&old));
+    }
+
+    #[test]
     fn unread_input_closes_the_window_and_channels_are_limited() {
-        let mut handler = SshServer.new_client(None);
+        let mut handler = SshHandler::new(None, None);
         let id = unsafe { std::mem::zeroed::<ChannelId>() };
         assert_eq!(russh::server::Handler::adjust_window(&mut handler, id, 0), WINDOW);
         handler.unread.store(INPUT_SOFT, Ordering::SeqCst);

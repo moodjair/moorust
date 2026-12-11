@@ -242,7 +242,11 @@ impl Read for ZstdFrames {
             if n > 0 || buf.is_empty() {
                 return Ok(n);
             }
-            let Some(mut src) = self.dec.take().map(|d| d.into_inner()) else { return Ok(0) };
+            let Some((mut src, frame)) = self.dec.take().map(|d| d.into_parts()) else { return Ok(0) };
+            // The frame is over and all of it is out: its content checksum, if it has one.
+            if frame.get_checksum_from_data().is_some_and(|sum| frame.get_calculated_checksum() != Some(sum)) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "zstd: content checksum does not match"));
+            }
             if src.fill_buf()?.is_empty() {
                 return Ok(0);
             }
@@ -426,8 +430,10 @@ fn squeeze(name: &str, args: &[String]) -> Res {
                 let _ = fs::remove_file(&target);
                 return Err(e.to_string());
             }
-            // The result has the mode and time of the original, as the real tools do.
-            let _ = keep.set_permissions(fs::Permissions::from_mode(meta.mode() & 0o7777));
+            // The result has the permissions and time of the original (a link's target), but
+            // not its setuid or setgid bit: this is a new file, perhaps with another owner.
+            let mode = fs::metadata(p).map_or(0o600, |m| m.mode() & 0o777);
+            let _ = keep.set_permissions(fs::Permissions::from_mode(mode));
             if let Ok(t) = meta.modified() {
                 let _ = keep.set_modified(t);
             }
@@ -892,6 +898,14 @@ fn through_link(dest: &Path, rel: &Path, last_too: bool) -> bool {
     })
 }
 
+/// `create_dir_all`, noting which folders were not there before.
+fn make_dirs(path: &Path, made: &mut HashSet<PathBuf>) -> io::Result<()> {
+    let new: Vec<PathBuf> = path.ancestors().take_while(|a| !a.as_os_str().is_empty() && fs::symlink_metadata(a).is_err()).map(Path::to_path_buf).collect();
+    fs::create_dir_all(path)?;
+    made.extend(new);
+    Ok(())
+}
+
 fn ask_replace(name: &str, policy: &mut Option<bool>) -> bool {
     if let Some(p) = *policy {
         return p;
@@ -1023,6 +1037,8 @@ fn unzip(args: &[String]) -> Res {
         let mut policy = o.replace;
         let mut dirs: Vec<(PathBuf, Option<u32>, Option<i64>)> = Vec::new();
         let mut out = BufWriter::new(io::stdout());
+        // Only folders made here get the archive's mode and time.
+        let mut made = HashSet::new();
         for i in 0..z.len() {
             let name = match z.by_index_raw(i) {
                 Ok(f) => entry_name(&f),
@@ -1083,12 +1099,14 @@ fn unzip(args: &[String]) -> Res {
             let (mode, mtime) = (f.unix_mode(), entry_mtime(&f));
             let res = (|| -> io::Result<Option<&'static str>> {
                 if f.is_dir() {
-                    fs::create_dir_all(&target)?;
-                    dirs.push((target.clone(), mode, mtime));
+                    make_dirs(&target, &mut made)?;
+                    if made.contains(&target) {
+                        dirs.push((target.clone(), mode, mtime));
+                    }
                     return Ok(Some("   creating"));
                 }
                 if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent)?;
+                    make_dirs(parent, &mut made)?;
                 }
                 if let Ok(m) = fs::symlink_metadata(&target) {
                     if !ask_replace(&name, &mut policy) {
@@ -1505,6 +1523,66 @@ mod tests {
             assert_eq!(super::super::archive::run("tar", &args(&["-xf", &p(&theirs), "-C", &p(&out)])).unwrap().unwrap(), 0);
             same_file(&src.join("sub/big.txt"), &out.join("tree/sub/big.txt"));
         }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn zstd_content_checksum_is_checked() {
+        let base = scratch("zstdsum");
+        let f = base.join("data.zst");
+        compress_to(Codec::Zstd, b"checked data\n", &f);
+        let mut bytes = fs::read(&f).unwrap();
+        // Bit 2 of the frame header descriptor: a content checksum follows the last block.
+        assert!(bytes[4] & 4 != 0, "our frames carry a checksum");
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&f, &bytes).unwrap();
+        let (codec, r) = sniff_reader(Box::new(File::open(&f).unwrap())).unwrap();
+        assert!(codec.reader(r).unwrap().read_to_end(&mut Vec::new()).is_err());
+        assert_eq!(squeeze("unzstd", &args(&[&p(&f)])).unwrap(), 1);
+        assert!(!base.join("data").exists());
+        // tar stops at its end marker, but still reads on to the checksum.
+        let tar = base.join("t.tar.zst");
+        fs::write(base.join("x"), "x").unwrap();
+        let run = |a: &[&str]| super::super::archive::run("tar", &args(a)).unwrap();
+        run(&["-cf", &p(&tar), &p(&base.join("x"))]).unwrap();
+        let mut bytes = fs::read(&tar).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&tar, &bytes).unwrap();
+        assert!(run(&["-tf", &p(&tar)]).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn compressed_copies_drop_setuid() {
+        let base = scratch("suid");
+        for (prog, suffix) in [("xz", "xz"), ("bzip2", "bz2"), ("zstd", "zst")] {
+            let f = base.join(prog);
+            fs::write(&f, "x").unwrap();
+            fs::set_permissions(&f, fs::Permissions::from_mode(0o6755)).unwrap();
+            assert_eq!(squeeze(prog, &args(&["-k", &p(&f)])).unwrap(), 0);
+            assert_eq!(fs::metadata(base.join(format!("{}.{}", prog, suffix))).unwrap().mode() & 0o7777, 0o755);
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unzip_leaves_existing_folders_alone() {
+        let base = scratch("dirmode");
+        let archive = base.join("d.zip");
+        {
+            let mut w = ZipWriter::new(File::create(&archive).unwrap());
+            let o = FullFileOptions::default().unix_permissions(0o777);
+            w.add_directory("old/", o.clone()).unwrap();
+            w.start_file("new/f", o.clone()).unwrap();
+            w.add_directory("new/", FullFileOptions::default().unix_permissions(0o750)).unwrap();
+            w.finish().unwrap();
+        }
+        let out = base.join("out");
+        fs::create_dir_all(out.join("old")).unwrap();
+        fs::set_permissions(out.join("old"), fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(unzip(&args(&["-qn", &p(&archive), "-d", &p(&out)])).unwrap(), 0);
+        let mode = |d: &str| fs::metadata(out.join(d)).unwrap().mode() & 0o777;
+        assert_eq!((mode("old"), mode("new")), (0o700, 0o750));
         let _ = fs::remove_dir_all(&base);
     }
 

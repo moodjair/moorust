@@ -24,6 +24,35 @@ pub const DIR: &str = "/etc/bluetooth";
 pub const KEYS: &str = "/etc/bluetooth/keys.conf";
 pub const CONFIG: &str = "/etc/bluetooth/bluetooth.conf";
 const LOCK: &str = "/run/bluetooth.lock";
+/// Locked by `bt pair` for as long as it runs.
+pub const PAIRING: &str = "/run/bluetooth.pairing";
+
+fn pairing_file(path: &str) -> Option<fs::File> {
+    fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(path).ok()
+}
+
+fn flock(f: &fs::File, how: libc::c_int) -> bool {
+    // SAFETY: a valid descriptor; the lock goes with it when the file is dropped.
+    unsafe { libc::flock(f.as_raw_fd(), how | libc::LOCK_NB) == 0 }
+}
+
+/// Held while a pairing runs; None when another one holds it.
+pub fn pairing_lock(path: &str) -> Option<fs::File> {
+    let f = pairing_file(path)?;
+    // Tried a few times: the daemon's look (`pairing_active`) locks it for a moment.
+    for _ in 0..10 {
+        if flock(&f, libc::LOCK_EX) {
+            return Some(f);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    None
+}
+
+/// Whether `bt pair` runs now. A killed one lets go of the lock by itself.
+pub fn pairing_active(path: &str) -> bool {
+    pairing_file(path).is_some_and(|f| !flock(&f, libc::LOCK_SH))
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Device {
@@ -192,13 +221,36 @@ impl Store {
         }
     }
 
+    /// Whether anything at all is kept under this address.
+    pub fn knows(&self, addr: Addr) -> bool {
+        self.device(addr).is_some()
+            || self.hid(addr).is_some()
+            || self.link_keys.iter().any(|k| k.addr == addr)
+            || self.ltks.iter().any(|k| k.addr == addr)
+            || self.irks.iter().any(|k| k.addr == addr)
+    }
+
+    /// Whether these new keys would put unauthenticated ones in the place of authenticated.
+    pub fn downgrades(&self, addr: Addr, link: &[LinkKey], ltks: &[Ltk]) -> bool {
+        let had = self.link_keys.iter().any(|k| k.addr == addr && k.authenticated()) || self.ltks.iter().any(|k| k.addr == addr && k.authenticated());
+        let new = !link.is_empty() || !ltks.is_empty();
+        had && new && !link.iter().any(LinkKey::authenticated) && !ltks.iter().any(Ltk::authenticated)
+    }
+
+    /// An authenticated key is never replaced by an unauthenticated one.
     pub fn add_link_key(&mut self, k: LinkKey) {
+        if !k.authenticated() && self.link_keys.iter().any(|x| x.addr == k.addr && x.authenticated()) {
+            return;
+        }
         self.link_keys.retain(|x| x.addr != k.addr);
         self.link_keys.push(k);
     }
 
     /// One key per side of the link (legacy LE pairing hands out one for each).
     pub fn add_ltk(&mut self, k: Ltk) {
+        if !k.authenticated() && self.ltks.iter().any(|x| x.addr == k.addr && x.central == k.central && x.authenticated()) {
+            return;
+        }
         self.ltks.retain(|x| !(x.addr == k.addr && x.central == k.central));
         self.ltks.push(k);
     }
@@ -296,6 +348,44 @@ mod tests {
     fn damaged_lines_are_skipped() {
         let text = format!("{}linkkey AA:BB:CC:DD:EE:02 bredr 4 nothex 0\nltk zz\nirk AA:BB:CC:DD:EE:02 le-public 0011\n", sample().render());
         assert_eq!(Store::parse(&text), sample());
+    }
+
+    #[test]
+    fn authenticated_keys_stay() {
+        let mut s = sample();
+        let a = s.devices[0].addr;
+        let key = |key_type, value| LinkKey { addr: a, kind: AddrType::BrEdr, key_type, value: [value; 16], pin_len: 0 };
+        s.add_link_key(key(5, 1));
+        s.add_link_key(key(4, 2));
+        assert_eq!((s.link_keys.len(), s.link_keys[0].value), (1, [1; 16]));
+        assert!(s.downgrades(a, &[key(7, 2)], &[]));
+        assert!(!s.downgrades(a, &[key(8, 2)], &[]));
+        assert!(!s.downgrades(a, &[], &[]));
+        let b = s.devices[1].addr;
+        let mut ltk = s.ltks[0].clone();
+        ltk.key_type = 3;
+        s.add_ltk(ltk.clone());
+        let mut weak = ltk.clone();
+        (weak.key_type, weak.value) = (2, [9; 16]);
+        s.add_ltk(weak.clone());
+        assert_eq!(s.ltks, vec![ltk]);
+        // The other side of a legacy pairing is no way around it.
+        weak.central = 1;
+        assert!(s.downgrades(b, &[], &[weak]));
+        assert!(s.knows(b) && !s.knows(Addr([9; 6])));
+    }
+
+    #[test]
+    fn pairing_marker() {
+        let path = std::env::temp_dir().join(format!("moorust-bt-pairing-{}", std::process::id()));
+        let path = path.to_str().unwrap();
+        assert!(!pairing_active(path));
+        let held = pairing_lock(path).unwrap();
+        assert!(pairing_active(path));
+        assert!(pairing_lock(path).is_none());
+        drop(held);
+        assert!(!pairing_active(path));
+        let _ = fs::remove_file(path);
     }
 
     #[test]

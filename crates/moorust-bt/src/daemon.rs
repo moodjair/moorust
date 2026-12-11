@@ -19,7 +19,7 @@ use std::time::Duration;
 use crate::eir;
 use crate::l2cap;
 use crate::log;
-use crate::mgmt::{self, Addr, AddrType, Event, Info, Mgmt};
+use crate::mgmt::{self, Addr, AddrType, Event, Info, LinkKey, Ltk, Mgmt};
 use crate::store::{self, Device, Hid, Store};
 use crate::{hog, sdp};
 
@@ -123,7 +123,10 @@ fn setup(m: &mut Mgmt, index: u16, state: &State) {
     let Ok(info) = m.info(index) else { return };
     log(&format!("adapter hci{} {} \"{}\" (Bluetooth version code {}, maker {:#06x}, class {:06x})", index, info.addr, info.name, info.version, info.manufacturer, info.class));
     try_command(m, "io capability", mgmt::SET_IO_CAPABILITY, index, &[mgmt::IO_KEYBOARD_DISPLAY]);
-    try_command(m, "bondable", mgmt::SET_BONDABLE, index, &[1]);
+    // Only `bt pair` makes the adapter bondable, for as long as it runs.
+    if !store::pairing_active(store::PAIRING) {
+        try_command(m, "not bondable", mgmt::SET_BONDABLE, index, &[0]);
+    }
     if info.supported & mgmt::S_SSP != 0 {
         try_command(m, "secure simple pairing", mgmt::SET_SSP, index, &[1]);
     }
@@ -456,6 +459,39 @@ pub fn ask(request: &str) -> Option<Result<String, String>> {
     })
 }
 
+/// A saved key for this address (and side) that the new one differs from.
+fn replaces_link_key(s: &Store, new: &LinkKey) -> bool {
+    s.link_keys.iter().any(|k| k.addr == new.addr && k.value != new.value)
+}
+
+fn replaces_ltk(s: &Store, new: &Ltk) -> bool {
+    let mut same = s.ltks.iter().filter(|k| k.addr == new.addr).peekable();
+    same.peek().is_some() && !same.any(|k| k.value == new.value)
+}
+
+/// Put the saved keys back into the kernel and drop the link made with the new one.
+fn refuse_key(m: &mut Mgmt, state: &State, index: u16, addr: Addr, kind: AddrType) {
+    log(&format!("{}: new key outside a pairing, refused (bt remove, then bt pair)", addr));
+    load_keys(m, index, state);
+    try_command(m, "disconnect", mgmt::DISCONNECT, index, &mgmt::addr_param(addr, kind));
+}
+
+/// `bt pair` was killed before it could turn bondable off again.
+fn keep_unbondable(state: State) {
+    loop {
+        thread::sleep(Duration::from_secs(5));
+        let (index, bondable) = {
+            let s = lock(&state);
+            (s.index, s.info.as_ref().is_some_and(|i| i.current & mgmt::S_BONDABLE != 0))
+        };
+        if let (Some(index), true) = (index, bondable && !store::pairing_active(store::PAIRING)) {
+            if let Ok(mut m) = Mgmt::open() {
+                try_command(&mut m, "not bondable", mgmt::SET_BONDABLE, index, &[0]);
+            }
+        }
+    }
+}
+
 fn on_event(m: &mut Mgmt, state: &State, index: u16, event: Event) {
     let ours = lock(state).index;
     match event {
@@ -490,22 +526,16 @@ fn on_event(m: &mut Mgmt, state: &State, index: u16, event: Event) {
             }
             write_status(state);
         }
-        Event::NewLinkKey { store: true, key } => {
-            log(&format!("{}: new link key (type {})", key.addr, key.key_type));
-            if let Err(e) = Store::update(|s| s.add_link_key(key)) {
-                log(&format!("saving the key: {}", e));
+        // Keys are saved by `bt pair` alone. Outside a pairing, a new key for a paired
+        // device (a reset one, or someone posing as it) is not wanted.
+        Event::NewLinkKey { key, .. } => {
+            if !store::pairing_active(store::PAIRING) && replaces_link_key(&Store::load(), &key) {
+                refuse_key(m, state, index, key.addr, key.kind);
             }
         }
-        Event::NewLtk { store: true, key } => {
-            log(&format!("{}: new long term key (type {}, central {})", key.addr, key.key_type, key.central));
-            if let Err(e) = Store::update(|s| s.add_ltk(key)) {
-                log(&format!("saving the key: {}", e));
-            }
-        }
-        Event::NewIrk { store: true, random, key } => {
-            log(&format!("{}: identity key (seen as {})", key.addr, random));
-            if let Err(e) = Store::update(|s| s.add_irk(key)) {
-                log(&format!("saving the key: {}", e));
+        Event::NewLtk { key, .. } => {
+            if !store::pairing_active(store::PAIRING) && replaces_ltk(&Store::load(), &key) {
+                refuse_key(m, state, index, key.addr, key.kind);
             }
         }
         Event::Connected { addr, kind, .. } => {
@@ -532,8 +562,8 @@ fn on_event(m: &mut Mgmt, state: &State, index: u16, event: Event) {
         Event::PinRequest { addr, .. } | Event::ConfirmRequest { addr, .. } | Event::PasskeyRequest { addr, .. } | Event::PasskeyNotify { addr, .. } => {
             log(&format!("{}: pairing question (answered by bt pair, if it runs)", addr))
         }
-        // Keys the kernel says not to keep; they never go to the log either.
-        Event::NewLinkKey { .. } | Event::NewLtk { .. } | Event::NewIrk { .. } => {}
+        // Identity keys are saved by `bt pair` too; they never go to the log.
+        Event::NewIrk { .. } => {}
         Event::Found { .. } | Event::Discovering { .. } | Event::Complete { .. } | Event::Status { .. } => {}
         other => log(&format!("event {:?}", other)),
     }
@@ -550,6 +580,8 @@ pub fn run() -> Result<(), String> {
         thread::spawn(move || control(s));
         let s = state.clone();
         thread::spawn(move || listen(s));
+        let s = state.clone();
+        thread::spawn(move || keep_unbondable(s));
     }
     loop {
         let mut m = match Mgmt::open() {
@@ -578,6 +610,21 @@ pub fn run() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_keys_for_paired_devices() {
+        let a = Addr([1; 6]);
+        let link = |value| LinkKey { addr: a, kind: AddrType::BrEdr, key_type: 4, value: [value; 16], pin_len: 0 };
+        let ltk = |central, value| Ltk { addr: a, kind: AddrType::LePublic, key_type: 0, central, size: 16, ediv: 0, rand: 0, value: [value; 16] };
+        let mut s = Store::default();
+        assert!(!replaces_link_key(&s, &link(1)) && !replaces_ltk(&s, &ltk(0, 1)));
+        s.add_link_key(link(1));
+        s.add_ltk(ltk(0, 1));
+        s.add_ltk(ltk(1, 2));
+        // The same key told again is no change.
+        assert!(!replaces_link_key(&s, &link(1)) && !replaces_ltk(&s, &ltk(1, 2)));
+        assert!(replaces_link_key(&s, &link(3)) && replaces_ltk(&s, &ltk(0, 3)));
+    }
 
     #[test]
     fn who_may_connect_by_itself() {

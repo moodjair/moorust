@@ -2,17 +2,35 @@
 //! (RFC 6762, RFC 6763): ask 224.0.0.251:5353 who offers `_ipp._tcp.local` and
 //! `_ipps._tcp.local`, then read the PTR, SRV, TXT and A records of the answers.
 //!
-//! The question goes out from an ordinary (random) port, which makes it a "legacy unicast"
+//! The question goes out from a port other than 5353, which makes it a "legacy unicast"
 //! query: printers answer straight back to that port, from port 5353. So nothing has to
-//! listen on 5353 here, but a firewall must let those answers in (see `firewall` in
-//! moorust-net, which accepts UDP from source port 5353 to the high ports).
+//! listen on 5353 here, but a firewall must let those answers in. It cannot tell that they
+//! answer a multicast question, so the question is asked from one of a few fixed ports that
+//! `firewall` in moorust-net opens to port 5353 of private and link-local addresses.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::time::{Duration, Instant};
 
 pub const GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
 pub const PORT: u16 = 5353;
+/// The ports questions are asked from, as in `nft.rs` of moorust-net (the firewall).
+pub const QUERY_PORT: u16 = 53536;
+const QUERY_PORTS: u16 = 8;
+
+// Anyone on the network can send any number of announcements: what is kept is bounded.
+const MAX_SOURCES: usize = 32;
+const MAX_INSTANCES: usize = 32;
+const MAX_NAMES: usize = 128;
+const MAX_TXT: usize = 64;
+
+/// A socket on one of the query ports; any other one when all are taken (the answers
+/// then reach us only without a firewall).
+fn query_socket() -> std::io::Result<UdpSocket> {
+    (QUERY_PORT..QUERY_PORT + QUERY_PORTS)
+        .find_map(|p| UdpSocket::bind((Ipv4Addr::UNSPECIFIED, p)).ok())
+        .map_or_else(|| UdpSocket::bind("0.0.0.0:0"), Ok)
+}
 
 pub const TYPE_A: u16 = 1;
 pub const TYPE_PTR: u16 = 12;
@@ -46,11 +64,9 @@ pub fn key(labels: &[String]) -> String {
     labels.iter().map(|l| l.to_lowercase()).collect::<Vec<_>>().join("\u{1f}")
 }
 
-/// Anyone on the network can announce anything: keep control characters (line breaks,
-/// terminal escapes) out of what is shown and saved.
-fn clean(text: &str) -> String {
-    text.chars().filter(|c| !c.is_control()).collect()
-}
+// Anyone on the network can announce anything: `clean` keeps control characters (line
+// breaks, terminal escapes) out of what is shown and saved.
+use super::{clean, hidden};
 
 /// An announced address that can be a printer: not this machine, not a group of hosts.
 fn usable(ip: Ipv4Addr) -> bool {
@@ -237,7 +253,7 @@ impl Found {
     pub fn uri(&self) -> String {
         let host = self.address.map_or_else(|| self.host.clone(), |a| a.to_string());
         // A path with spaces or line breaks is not a path; the usual one is used instead.
-        let rp = self.txt("rp").filter(|p| !p.chars().any(|c| c.is_control() || c.is_whitespace()));
+        let rp = self.txt("rp").filter(|p| !p.chars().any(|c| hidden(c) || c.is_whitespace()));
         let path = rp.unwrap_or("ipp/print").trim_start_matches('/');
         format!("{}://{}:{}/{}", if self.secure { "ipps" } else { "ipp" }, host, self.port, path)
     }
@@ -264,41 +280,52 @@ impl Found {
     }
 }
 
-/// What the answers so far say about each printer: collected records by name.
+/// What the answers so far say about each printer. Kept apart for each address answers
+/// came from, so that one machine cannot change what another one announced.
 #[derive(Default)]
-pub struct Collected {
+pub struct Collected(Vec<(Option<Ipv4Addr>, Source)>);
+
+/// The records one address sent, by name.
+#[derive(Default)]
+struct Source {
     ptr: Vec<(bool, Vec<String>)>,
+    seen: HashSet<(bool, String)>,
     srv: HashMap<String, (u16, Vec<String>)>,
     txt: HashMap<String, Vec<String>>,
     a: HashMap<String, Ipv4Addr>,
-    /// Where each instance's answer came from: the printer itself, nearly always.
-    from: HashMap<String, Ipv4Addr>,
+}
+
+/// Insert or update, but do not grow past `MAX_NAMES`.
+fn keep<T>(map: &mut HashMap<String, T>, name: String, value: T) {
+    if map.len() < MAX_NAMES || map.contains_key(&name) {
+        map.insert(name, value);
+    }
 }
 
 impl Collected {
     pub fn add(&mut self, records: &[Record], from: Option<Ipv4Addr>) {
+        let at = match self.0.iter().position(|(f, _)| *f == from) {
+            Some(at) => at,
+            None if self.0.len() < MAX_SOURCES => {
+                self.0.push((from, Source::default()));
+                self.0.len() - 1
+            }
+            None => return,
+        };
+        let source = &mut self.0[at].1;
+        let services = [key(&labels(SERVICES[0])), key(&labels(SERVICES[1]))];
         for r in records {
             let name = key(&r.name);
             match &r.data {
                 Data::Ptr(target) => {
-                    let service = name.as_str();
-                    let secure = service == key(&labels(SERVICES[1]));
-                    if (secure || service == key(&labels(SERVICES[0]))) && !self.ptr.iter().any(|(s, t)| *s == secure && key(t) == key(target)) {
-                        self.ptr.push((secure, target.clone()));
-                        if let Some(ip) = from {
-                            self.from.insert(key(target), ip);
-                        }
+                    let secure = name == services[1];
+                    if (secure || name == services[0]) && source.ptr.len() < MAX_INSTANCES && source.seen.insert((secure, key(target))) {
+                        source.ptr.push((secure, target.clone()));
                     }
                 }
-                Data::Srv { port, target, .. } => {
-                    self.srv.insert(name, (*port, target.clone()));
-                }
-                Data::Txt(items) => {
-                    self.txt.insert(name, items.clone());
-                }
-                Data::A(ip) if usable(*ip) => {
-                    self.a.insert(name, *ip);
-                }
+                Data::Srv { port, target, .. } => keep(&mut source.srv, name, (*port, target.clone())),
+                Data::Txt(items) => keep(&mut source.txt, name, items.iter().take(MAX_TXT).cloned().collect()),
+                Data::A(ip) if usable(*ip) => keep(&mut source.a, name, *ip),
                 Data::A(_) => {}
                 Data::Other(_) => {}
             }
@@ -308,54 +335,73 @@ impl Collected {
     /// Questions still worth asking: SRV and TXT of instances, A of hosts.
     pub fn missing(&self) -> Vec<(Vec<String>, u16)> {
         let mut out = Vec::new();
-        for (_, instance) in &self.ptr {
-            let k = key(instance);
-            match self.srv.get(&k) {
-                None => out.push((instance.clone(), TYPE_SRV)),
-                Some((_, host)) if !self.a.contains_key(&key(host)) => out.push((host.clone(), TYPE_A)),
-                _ => {}
+        let mut asked = HashSet::new();
+        let mut ask = |name: &Vec<String>, kind: u16| {
+            if asked.insert((key(name), kind)) {
+                out.push((name.clone(), kind));
             }
-            if !self.txt.contains_key(&k) {
-                out.push((instance.clone(), TYPE_TXT));
+        };
+        for (_, source) in &self.0 {
+            for (_, instance) in &source.ptr {
+                let k = key(instance);
+                match source.srv.get(&k) {
+                    None => ask(instance, TYPE_SRV),
+                    Some((_, host)) if !source.a.contains_key(&key(host)) => ask(host, TYPE_A),
+                    _ => {}
+                }
+                if !source.txt.contains_key(&k) {
+                    ask(instance, TYPE_TXT);
+                }
             }
         }
-        out.dedup();
         out
     }
 
-    /// One entry per printer: the plain `ipp` service when a printer offers both.
+    /// One entry per printer and address: the plain `ipp` service when a printer offers
+    /// both. The same name at two addresses stays two entries.
     pub fn printers(&self) -> Vec<Found> {
         let mut out: Vec<Found> = Vec::new();
-        for (secure, instance) in &self.ptr {
-            let k = key(instance);
-            let Some((port, host)) = self.srv.get(&k) else { continue };
-            let txt = self.txt.get(&k).map(|items| {
-                items
-                    .iter()
-                    .map(|i| {
-                        let (k, v) = i.split_once('=').unwrap_or((i, ""));
-                        // `rp` is kept as sent, so that `uri` can refuse a bad one whole.
-                        let k = k.to_lowercase();
-                        let v = if k == "rp" { v.to_string() } else { clean(v) };
-                        (k, v)
-                    })
-                    .collect()
-            });
-            let found = Found {
-                name: instance.first().map(|n| clean(n)).unwrap_or_default(),
-                secure: *secure,
-                host: clean(&host.join(".")),
-                address: self.a.get(&key(host)).copied().or_else(|| self.from.get(&k).copied()),
-                port: *port,
-                txt: txt.unwrap_or_default(),
-            };
-            match out.iter_mut().find(|f| f.name.eq_ignore_ascii_case(&found.name)) {
-                Some(f) if f.secure && !found.secure => *f = found,
-                Some(_) => {}
-                None => out.push(found),
+        let mut places: HashMap<(String, Option<Ipv4Addr>, String), usize> = HashMap::new();
+        for (from, source) in &self.0 {
+            for (secure, instance) in &source.ptr {
+                let k = key(instance);
+                let Some((port, host)) = source.srv.get(&k) else { continue };
+                let txt = source.txt.get(&k).map(|items| {
+                    items
+                        .iter()
+                        .map(|i| {
+                            let (k, v) = i.split_once('=').unwrap_or((i, ""));
+                            // `rp` is kept as sent, so that `uri` can refuse a bad one whole.
+                            let k = clean(&k.to_lowercase());
+                            let v = if k == "rp" { v.to_string() } else { clean(v) };
+                            (k, v)
+                        })
+                        .collect()
+                });
+                let found = Found {
+                    name: instance.first().map(|n| clean(n)).unwrap_or_default(),
+                    secure: *secure,
+                    host: clean(&host.join(".")),
+                    address: source.a.get(&key(host)).copied().or(*from),
+                    port: *port,
+                    txt: txt.unwrap_or_default(),
+                };
+                let by_host = if found.address.is_some() { String::new() } else { found.host.to_lowercase() };
+                match places.entry((found.name.to_lowercase(), found.address, by_host)) {
+                    std::collections::hash_map::Entry::Occupied(e) => {
+                        let f = &mut out[*e.get()];
+                        if f.secure && !found.secure {
+                            *f = found;
+                        }
+                    }
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(out.len());
+                        out.push(found);
+                    }
+                }
             }
         }
-        out.sort_by_key(|f| f.name.to_lowercase());
+        out.sort_by_key(|f| (f.name.to_lowercase(), f.address));
         out
     }
 }
@@ -399,7 +445,7 @@ fn use_interface(socket: &UdpSocket, ip: Ipv4Addr) {
 /// Ask `to` (the multicast group on every interface, or one address, for tests), and
 /// gather what answers within `wait`.
 pub fn browse_at(to: Option<SocketAddr>, wait: Duration) -> Result<Vec<Found>, String> {
-    let socket = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("mDNS: {}", e))?;
+    let socket = query_socket().map_err(|e| format!("mDNS: {}", e))?;
     let send = |packet: &[u8]| -> usize {
         match to {
             Some(addr) => socket.send_to(packet, addr).map_or(0, |_| 1),
@@ -459,7 +505,7 @@ pub fn browse(wait: Duration) -> Result<Vec<Found>, String> {
 
 /// The address of a `.local` host name, asked of the network.
 pub fn resolve(host: &str, wait: Duration) -> Option<Ipv4Addr> {
-    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+    let socket = query_socket().ok()?;
     let name = labels(host);
     let packet = query(&[(name.as_slice(), TYPE_A)]);
     for ip in interfaces() {
@@ -542,11 +588,11 @@ mod tests {
         c.add(&all[..1], Some(Ipv4Addr::new(10, 0, 0, 9)));
         let want = c.missing();
         assert!(want.contains(&(n("P._ipps._tcp.local"), TYPE_SRV)) && want.contains(&(n("P._ipps._tcp.local"), TYPE_TXT)));
-        c.add(&all[1..2], None);
+        c.add(&all[1..2], Some(Ipv4Addr::new(10, 0, 0, 9)));
         assert_eq!(c.missing(), vec![(n("p.local"), TYPE_A), (n("P._ipps._tcp.local"), TYPE_TXT)]);
         // Without an A record, where the answer came from is the address.
         assert_eq!(c.printers()[0].uri(), "ipps://10.0.0.9:443/ipp/print");
-        c.add(&printer_records("P", "_ipp._tcp.local", "p.local", Ipv4Addr::new(10, 0, 0, 9), 631), None);
+        c.add(&printer_records("P", "_ipp._tcp.local", "p.local", Ipv4Addr::new(10, 0, 0, 9), 631), Some(Ipv4Addr::new(10, 0, 0, 9)));
         assert_eq!(c.printers().len(), 1);
         assert_eq!(c.printers()[0].uri(), "ipp://10.0.0.9:631/ipp/print");
     }
@@ -606,5 +652,44 @@ mod tests {
             c.add(&printer_records("P", "_ipp._tcp.local", "p.local", ip, 631), Some(source));
             assert_eq!(c.printers()[0].address, Some(source), "{}", ip);
         }
+    }
+
+    #[test]
+    fn the_same_name_at_two_addresses_stays_two_printers() {
+        let (real, other) = (Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::new(10, 0, 0, 66));
+        let mut c = Collected::default();
+        c.add(&printer_records("Office", "_ipps._tcp.local", "o.local", real, 443), Some(real));
+        // The same instance and host name from another machine changes nothing of the first.
+        c.add(&printer_records("Office", "_ipp._tcp.local", "o.local", other, 631), Some(other));
+        c.add(&printer_records("OFFICE", "_ipps._tcp.local", "o.local", other, 443), Some(other));
+        let uris: Vec<String> = c.printers().iter().map(Found::uri).collect();
+        assert_eq!(uris, ["ipps://10.0.0.2:443/ipp/print", "ipp://10.0.0.66:631/ipp/print"]);
+    }
+
+    #[test]
+    fn a_flood_is_bounded() {
+        let ip = Ipv4Addr::new(10, 0, 0, 3);
+        let mut c = Collected::default();
+        for source in 0..200u8 {
+            for i in 0..200 {
+                let records = printer_records(&format!("p{}", i), "_ipp._tcp.local", &format!("h{}.local", i), ip, 631);
+                c.add(&records, Some(Ipv4Addr::new(10, 0, 1, source)));
+                c.add(&records, Some(Ipv4Addr::new(10, 0, 1, source)));
+            }
+        }
+        assert_eq!(c.0.len(), MAX_SOURCES);
+        assert!(c.0.iter().all(|(_, s)| s.ptr.len() == MAX_INSTANCES && s.srv.len() <= MAX_NAMES && s.a.len() <= MAX_NAMES));
+        // All announce the same names at one address.
+        assert_eq!(c.printers().len(), MAX_INSTANCES);
+        assert!(c.missing().is_empty());
+    }
+
+    #[test]
+    fn questions_are_not_repeated() {
+        let mut c = Collected::default();
+        let all = printer_records("P", "_ipp._tcp.local", "p.local", Ipv4Addr::new(10, 0, 0, 9), 631);
+        c.add(&all[..1], Some(Ipv4Addr::new(10, 0, 0, 1)));
+        c.add(&all[..1], Some(Ipv4Addr::new(10, 0, 0, 2)));
+        assert_eq!(c.missing().len(), 2);
     }
 }

@@ -2,8 +2,8 @@
 //! tar.gz. The system itself is not in it: that comes from the image.
 
 use std::fs;
-use std::io::{self, BufReader, BufWriter};
-use std::os::unix::fs::{lchown, OpenOptionsExt, PermissionsExt};
+use std::io::{self, BufReader, BufWriter, Read, Seek};
+use std::os::unix::fs::{lchown, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use flate2::read::GzDecoder;
@@ -11,9 +11,10 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 
 /// What is kept, below `/`.
-const KEPT: [&str; 15] = [
+const KEPT: [&str; 16] = [
     "etc/passwd",
     "etc/sudo.users",
+    "etc/uid.last",
     "etc/ssh",
     "etc/hostname",
     "etc/network.conf",
@@ -35,11 +36,11 @@ fn wanted(path: &Path) -> bool {
 }
 
 /// Add a tree; links are stored as links and never followed.
-fn add<W: io::Write>(tar: &mut tar::Builder<W>, root: &Path, relative: &Path, skip: &Path, count: &mut u64) -> io::Result<()> {
+fn add<W: io::Write>(tar: &mut tar::Builder<W>, root: &Path, relative: &Path, skip: &[(u64, u64)], count: &mut u64) -> io::Result<()> {
     let full = root.join(relative);
     let Ok(meta) = fs::symlink_metadata(&full) else { return Ok(()) };
-    // Never the backup that is being written.
-    if full == skip || relative.file_name().is_some_and(|n| n == ".Trash") {
+    // Never the backup that is being written, nor the one it replaces, by whatever name.
+    if skip.contains(&(meta.dev(), meta.ino())) || relative.file_name().is_some_and(|n| n == ".Trash") {
         return Ok(());
     }
     if meta.is_dir() {
@@ -60,11 +61,16 @@ fn write_backup(root: &Path, out: &Path) -> io::Result<u64> {
     let _ = fs::remove_file(&part);
     // It holds password hashes and keys: for root's eyes only.
     let file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&part)?;
+    let own = file.metadata()?;
+    let mut skip = vec![(own.dev(), own.ino())];
+    if let Ok(old) = fs::metadata(out) {
+        skip.push((old.dev(), old.ino()));
+    }
     let mut tar = tar::Builder::new(GzEncoder::new(BufWriter::new(file), Compression::fast()));
     tar.follow_symlinks(false);
     let mut count = 0;
     for path in KEPT.iter().chain(&["data/browser-profile"]) {
-        add(&mut tar, root, Path::new(path), &part, &mut count)?;
+        add(&mut tar, root, Path::new(path), &skip, &mut count)?;
     }
     let mut writer = tar.into_inner()?.finish()?;
     io::Write::flush(&mut writer)?;
@@ -83,14 +89,36 @@ fn through_link(root: &Path, relative: &Path) -> bool {
     })
 }
 
+/// Read all of a backup, to the checksum at its end, without writing anything.
+fn check_backup(from: impl Read) -> io::Result<()> {
+    let mut archive = tar::Archive::new(GzDecoder::new(BufReader::new(from)));
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        entry.path()?;
+        let header = entry.header();
+        (header.uid()?, header.gid()?, header.mode()?);
+        let size = entry.size();
+        if io::copy(&mut entry, &mut io::sink())? != size {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the backup ends too early"));
+        }
+    }
+    io::copy(&mut archive.into_inner(), &mut io::sink())?;
+    Ok(())
+}
+
 fn read_backup(root: &Path, from: &Path) -> io::Result<u64> {
-    let mut archive = tar::Archive::new(GzDecoder::new(BufReader::new(fs::File::open(from)?)));
+    // Nothing is touched until the whole backup has been read once.
+    let mut file = fs::File::open(from)?;
+    check_backup(&file).map_err(|e| io::Error::new(e.kind(), format!("the backup is damaged, nothing was changed: {}", e)))?;
+    file.rewind()?;
+    let mut archive = tar::Archive::new(GzDecoder::new(BufReader::new(file)));
     let mut count = 0;
     for entry in archive.entries()? {
         let mut entry = entry?;
         let path = entry.path()?.into_owned();
         let kind = entry.header().entry_type();
-        if !wanted(&path) || !(kind.is_dir() || kind.is_file() || kind.is_symlink()) || through_link(root, &path) {
+        // Files with holes are stored as GNU sparse entries.
+        if !wanted(&path) || !(kind.is_dir() || kind.is_file() || kind.is_gnu_sparse() || kind.is_symlink()) || through_link(root, &path) {
             eprintln!("restore: skipping {}", path.display());
             continue;
         }
@@ -99,23 +127,28 @@ fn read_backup(root: &Path, from: &Path) -> io::Result<u64> {
             fs::create_dir_all(parent)?;
         }
         let (uid, gid, mode) = (entry.header().uid()? as u32, entry.header().gid()? as u32, entry.header().mode()?);
-        let there = fs::symlink_metadata(&to);
+        let finish = |at: &Path| -> io::Result<()> {
+            if !kind.is_symlink() {
+                fs::set_permissions(at, fs::Permissions::from_mode(mode & 0o1777))?;
+            }
+            lchown(at, Some(uid), Some(gid))
+        };
         if kind.is_dir() {
-            if there.as_ref().is_ok_and(|m| !m.is_dir()) {
+            if fs::symlink_metadata(&to).is_ok_and(|m| !m.is_dir()) {
                 fs::remove_file(&to)?;
             }
             fs::create_dir_all(&to)?;
+            finish(&to)?;
         } else {
-            if there.is_ok() {
-                fs::remove_file(&to)?;
+            // Made beside it and renamed over, so the old file stays if this fails.
+            let temp = to.with_file_name(format!(".restore-{}", std::process::id()));
+            let _ = fs::remove_file(&temp);
+            if let Err(e) = entry.unpack(&temp).map(drop).and_then(|()| finish(&temp)).and_then(|()| fs::rename(&temp, &to)) {
+                let _ = fs::remove_file(&temp);
+                return Err(e);
             }
-            entry.unpack(&to)?;
             count += 1;
         }
-        if !kind.is_symlink() {
-            fs::set_permissions(&to, fs::Permissions::from_mode(mode & 0o1777))?;
-        }
-        lchown(&to, Some(uid), Some(gid))?;
     }
     Ok(count)
 }
@@ -159,6 +192,56 @@ mod tests {
         assert_eq!(fs::read_to_string(to.join("data/home/budi/a")).unwrap(), "isi");
         assert_eq!(fs::read_link(to.join("data/home/budi/link")).unwrap(), Path::new("/etc"));
         assert!(!to.join("etc/secret").exists() && !to.join("data/home/budi/.Trash").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let base = std::env::temp_dir().join(format!("backup-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        base
+    }
+
+    #[test]
+    fn a_damaged_backup_changes_nothing() {
+        let base = scratch("damaged");
+        let (from, to) = (base.join("from"), base.join("to"));
+        for dir in [&from, &to] {
+            fs::create_dir_all(dir.join("etc")).unwrap();
+        }
+        fs::write(from.join("etc/passwd"), "new").unwrap();
+        fs::write(to.join("etc/passwd"), "old").unwrap();
+        let file = base.join("b.tar.gz");
+        write_backup(&from, &file).unwrap();
+        let good = fs::read(&file).unwrap();
+        let mut wrong_sum = good.clone();
+        let at = wrong_sum.len() - 8;
+        wrong_sum[at] ^= 1;
+        for bad in [&good[..good.len() / 2], &good[..good.len() - 4], &wrong_sum[..]] {
+            fs::write(&file, bad).unwrap();
+            assert!(read_backup(&to, &file).is_err());
+            assert_eq!(fs::read_to_string(to.join("etc/passwd")).unwrap(), "old");
+        }
+        fs::write(&file, &good).unwrap();
+        read_backup(&to, &file).unwrap();
+        assert_eq!(fs::read_to_string(to.join("etc/passwd")).unwrap(), "new");
+        assert_eq!(fs::read_dir(to.join("etc")).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_backup_is_not_in_itself() {
+        let base = scratch("self");
+        let (from, to) = (base.join("from"), base.join("to"));
+        fs::create_dir_all(from.join("root")).unwrap();
+        fs::write(from.join("root/kept"), "x").unwrap();
+        // Written inside a kept place, over an earlier one.
+        let file = from.join("root/b.tar.gz");
+        fs::write(&file, "earlier").unwrap();
+        write_backup(&from, &file).unwrap();
+        read_backup(&to, &file).unwrap();
+        assert!(to.join("root/kept").exists());
+        assert!(!to.join("root/b.tar.gz").exists() && !to.join("root/b.tar.part").exists());
         let _ = fs::remove_dir_all(&base);
     }
 

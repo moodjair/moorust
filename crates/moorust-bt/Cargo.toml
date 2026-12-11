@@ -2,7 +2,7 @@
 name = "moorust-bt"
 version = "0.1.0"
 edition = "2021"
-description = "Bluetooth for MooRust OS: the kernel's management interface, HID over L2CAP and over GATT"
+description = "Bluetooth for MooRust OS: the kernel's management interface, HID over L2CAP and over GATT, and A2DP audio"
 
 [[bin]]
 name = "bt"
@@ -10,3 +10,8 @@ path = "src/main.rs"
 
 [dependencies]
 libc = "0.2"
+moorust-sound = { path = "../moorust-sound" }
+
+[dev-dependencies]
+# Another SBC decoder than our own code, to check the encoder against.
+nanoaudio-sbc = "0.1"

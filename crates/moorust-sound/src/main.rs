@@ -1,6 +1,6 @@
 //! `sound`: the volume, and playing WAV files.
 
-use moorust_sound::{mixers, percent, play, set, wav, RATE};
+use moorust_sound::{play, set, volume, wav, RATE};
 
 const USAGE: &str = "usage:
   sound volume            show it
@@ -22,13 +22,13 @@ fn tone() -> Vec<i16> {
 fn run(args: &[&str]) -> Result<(), String> {
     match args {
         ["volume"] => {
-            let (level, muted) = mixers().iter().find_map(percent).ok_or("no volume control")?;
+            let (level, muted) = volume()?;
             println!("{}%{}", level, if muted { " muted" } else { "" });
             Ok(())
         }
         ["volume", value] => {
             let number: i64 = value.parse().map_err(|_| USAGE)?;
-            let level = if value.starts_with(['+', '-']) { mixers().iter().find_map(percent).ok_or("no volume control")?.0 + number } else { number };
+            let level = if value.starts_with(['+', '-']) { volume()?.0.saturating_add(number) } else { number };
             set(Some(level.clamp(0, 100)), Some(true))
         }
         ["mute"] => set(None, Some(false)),

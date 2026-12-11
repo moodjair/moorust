@@ -97,6 +97,8 @@ impl Session {
 
 /// Hand the sound devices to an account (root again at logout).
 pub fn give_sound(uid: u32, gid: u32) {
+    // The same for sound over Bluetooth: `bt daemon` lets this account play.
+    let _ = std::fs::write("/run/sound.user", format!("{}\n", uid));
     for device in std::fs::read_dir("/dev/snd").into_iter().flatten().flatten() {
         let _ = chown(device.path(), Some(uid), Some(gid));
     }

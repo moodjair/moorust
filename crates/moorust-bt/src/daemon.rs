@@ -1,8 +1,9 @@
 //! `bt daemon`: run by init while /etc/bluetooth exists. It sets the adapter up (power,
 //! keys from /etc/bluetooth/keys.conf), saves new keys, accepts classic HID devices that
 //! reconnect by themselves (only input devices set up before with `bt pair`/`bt connect`), connects LE input devices when the kernel finds them, and
-//! answers `bt connect` / `bt disconnect` on /run/bluetooth.sock. What it does goes to
-//! /var/log/bluetooth.log (init sends our output there).
+//! answers `bt connect` / `bt disconnect` on /run/bluetooth.sock. Headphones and speakers get an
+//! A2DP stream (`a2dp`), fed by the programs that play into /run/bluetooth.audio (`hub`).
+//! What it does goes to /var/log/bluetooth.log (init sends our output there).
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -11,12 +12,15 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use crate::a2dp;
 use crate::eir;
+use crate::hub::Hub;
 use crate::l2cap;
 use crate::log;
 use crate::mgmt::{self, Addr, AddrType, Event, Info, LinkKey, Ltk, Mgmt};
@@ -25,6 +29,20 @@ use crate::{hog, sdp};
 
 pub const STATUS: &str = "/run/bluetooth.status";
 pub const SOCKET: &str = "/run/bluetooth.sock";
+const NOT_USABLE: &str = "MooRust cannot use this device: only keyboards, mice, game controllers and headphones or speakers";
+
+type Reply = mpsc::Sender<Result<String, String>>;
+
+/// The one audio connection there can be.
+struct Audio {
+    addr: Addr,
+    stop: Arc<AtomicBool>,
+    /// Channels the device opens to us go to the session.
+    incoming: mpsc::Sender<OwnedFd>,
+    ready: bool,
+    /// `bt connect` commands waiting to hear how it went.
+    waiting: Vec<Reply>,
+}
 
 #[derive(Default)]
 struct Shared {
@@ -35,6 +53,10 @@ struct Shared {
     sessions: HashSet<Addr>,
     /// Disconnected on purpose: not connected again until `bt connect`.
     held: HashSet<Addr>,
+    audio: Option<Audio>,
+    hub: Option<Arc<Hub>>,
+    /// The earbuds' volume was taken from the speakers' once.
+    volume_set: bool,
 }
 
 type State = Arc<Mutex<Shared>>;
@@ -57,7 +79,14 @@ fn write_status(state: &State) {
         _ => "no adapter\n".to_string(),
     };
     for (addr, kind) in &s.connected {
-        text += &format!("device {} {} {}\n", addr, kind.name(), if s.sessions.contains(addr) { "input" } else { "connected" });
+        let state = if s.audio.as_ref().is_some_and(|a| a.ready && a.addr == *addr) {
+            "audio"
+        } else if s.sessions.contains(addr) {
+            "input"
+        } else {
+            "connected"
+        };
+        text += &format!("device {} {} {}\n", addr, kind.name(), state);
     }
     for addr in s.sessions.iter().filter(|a| !s.connected.contains_key(a)) {
         text += &format!("device {} - input\n", addr);
@@ -110,7 +139,7 @@ fn load_keys(m: &mut Mgmt, index: u16, state: &State) {
     try_command(m, "load identity keys", mgmt::LOAD_IRKS, index, &mgmt::load_irks(&s.irks));
     log(&format!("loaded {} link keys, {} long term keys, {} identity keys", link.len(), s.ltks.len(), s.irks.len()));
     let held = lock(state).held.clone();
-    for d in s.devices.iter().filter(|d| eir::is_input(&d.what) && !held.contains(&d.addr)) {
+    for d in s.devices.iter().filter(|d| (eir::is_input(&d.what) || is_audio(d)) && !held.contains(&d.addr)) {
         // Classic: let it in when it calls. LE: connect whenever it advertises.
         let action = if d.kind.is_le() { 2 } else { 1 };
         let mut p = mgmt::addr_param(d.addr, d.kind);
@@ -217,12 +246,186 @@ fn hidp_connect(state: &State, addr: Addr, timeout: Duration) -> Result<String, 
     Ok(text)
 }
 
+/// Headphones and speakers are classic devices.
+fn is_audio(d: &Device) -> bool {
+    d.what == "audio" && !d.kind.is_le()
+}
+
+/// Whether a device that calls us may get our sound: set up before as an audio device,
+/// and not one the user disconnected.
+fn accept_audio(s: &Store, held: &HashSet<Addr>, addr: Addr) -> Result<(), &'static str> {
+    let device = s.device(addr).ok_or("not paired")?;
+    if !is_audio(device) {
+        return Err("not an audio device");
+    }
+    if held.contains(&addr) {
+        return Err("disconnected on request (bt connect takes it back)");
+    }
+    Ok(())
+}
+
+/// Start the audio connection to a device, or pass it the channel the device opened.
+/// A request by the user (`reply`) takes the place of another device's connection.
+fn start_audio(state: &State, addr: Addr, channel: Option<OwnedFd>, reply: Option<Reply>) {
+    let answer = |r: &Option<Reply>, result| {
+        if let Some(r) = r {
+            let _ = r.send(result);
+        }
+    };
+    let name = Store::load().device(addr).map(|d| d.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| addr.to_string());
+    let mut sh = lock(state);
+    if sh.held.contains(&addr) {
+        return answer(&reply, Err("disconnected on request".into()));
+    }
+    let Some(hub) = sh.hub.clone() else {
+        return answer(&reply, Err("sound over Bluetooth did not start (see /var/log/bluetooth.log)".into()));
+    };
+    if let Some(a) = sh.audio.as_mut() {
+        if a.addr == addr && !a.stop.load(Ordering::Relaxed) {
+            if let Some(c) = channel {
+                let _ = a.incoming.send(c);
+            }
+            match reply {
+                Some(r) if a.ready => answer(&Some(r), Ok("already connected".into())),
+                Some(r) => a.waiting.push(r),
+                None => {}
+            }
+            return;
+        }
+        if reply.is_none() && a.addr != addr && !a.stop.load(Ordering::Relaxed) {
+            log(&format!("{}: sound already goes to {}", addr, a.addr));
+            return;
+        }
+        a.stop.store(true, Ordering::Relaxed);
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let (incoming, channels) = mpsc::channel();
+    sh.audio = Some(Audio { addr, stop: stop.clone(), incoming, ready: false, waiting: reply.into_iter().collect() });
+    drop(sh);
+    let state = state.clone();
+    thread::spawn(move || {
+        let result = audio_session(&state, addr, &name, channel, channels, &hub, &stop);
+        let mut sh = lock(&state);
+        // Not when another device has taken our place meanwhile.
+        if sh.audio.as_ref().is_some_and(|a| Arc::ptr_eq(&a.stop, &stop)) {
+            let waiting = sh.audio.take().map(|a| a.waiting).unwrap_or_default();
+            drop(sh);
+            let why = match &result {
+                Err(a2dp::Failure::NotAudio(_)) => format!("{} ({})", NOT_USABLE, result.as_ref().err().map(ToString::to_string).unwrap_or_default()),
+                Err(e) => format!("no sound connection: {}", e),
+                Ok(()) => "disconnected".into(),
+            };
+            for r in waiting {
+                let _ = r.send(Err(why.clone()));
+            }
+            write_status(&state);
+        }
+        match result {
+            Ok(()) => log(&format!("{}: sound connection ended", addr)),
+            Err(e) => log(&format!("{}: sound connection ended: {}", addr, e)),
+        }
+    });
+}
+
+fn audio_session(state: &State, addr: Addr, name: &str, channel: Option<OwnedFd>, channels: mpsc::Receiver<OwnedFd>, hub: &Hub, stop: &Arc<AtomicBool>) -> Result<(), a2dp::Failure> {
+    let open = |timeout| l2cap::connect(addr, AddrType::BrEdr, l2cap::PSM_AVDTP, 0, l2cap::SECURITY_MEDIUM, Duration::from_secs(timeout));
+    // After a call from the device, give it a moment to set the stream up itself.
+    let mut patience = Duration::from_millis(1500);
+    let signalling = match channel {
+        Some(c) => c,
+        None => match open(10) {
+            Ok(c) => {
+                patience = Duration::ZERO;
+                c
+            }
+            // It may have called while we were calling.
+            Err(e) => channels.try_recv().map_err(|_| a2dp::Failure::Link(e))?,
+        },
+    };
+    let links = a2dp::Links { signalling, open_media: Box::new(move || open(10)), incoming: channels, patience, stop };
+    a2dp::run(links, name, hub, || {
+        let mut sh = lock(state);
+        if !sh.volume_set {
+            // Not louder than the speakers were left.
+            hub.set_volume(moorust_sound::speaker_volume().map_or(50, |(level, _)| level.clamp(0, 100) as u8));
+            sh.volume_set = true;
+        }
+        let Some(a) = sh.audio.as_mut().filter(|a| Arc::ptr_eq(&a.stop, stop)) else { return };
+        a.ready = true;
+        let waiting = std::mem::take(&mut a.waiting);
+        drop(sh);
+        write_status(state);
+        for r in waiting {
+            let _ = r.send(Ok(format!("sound goes to {}", name)));
+        }
+    })
+}
+
+/// `bt connect` for headphones and speakers.
+fn audio_connect(state: &State, index: u16, addr: Addr) -> Result<String, String> {
+    let mut m = Mgmt::open()?;
+    let mut p = mgmt::addr_param(addr, AddrType::BrEdr);
+    p.push(1);
+    try_command(&mut m, "add device", mgmt::ADD_DEVICE, index, &p);
+    let (tx, rx) = mpsc::channel();
+    start_audio(state, addr, None, Some(tx));
+    rx.recv_timeout(Duration::from_secs(40)).unwrap_or_else(|_| Err("no sound connection: the device did not answer in time".into()))
+}
+
+/// Audio devices open the signalling channel themselves when they come back.
+fn listen_audio(state: State) {
+    loop {
+        match l2cap::listen(l2cap::PSM_AVDTP, l2cap::SECURITY_MEDIUM) {
+            Ok(listener) => loop {
+                match l2cap::accept(listener.as_raw_fd()) {
+                    Ok((sock, addr)) => {
+                        let refused = accept_audio(&Store::load(), &lock(&state).held, addr).err();
+                        match refused {
+                            None => start_audio(&state, addr, Some(sock), None),
+                            Some(why) => log(&format!("{}: audio channel, {}, refused", addr, why)),
+                        }
+                    }
+                    Err(e) => {
+                        log(&e);
+                        break;
+                    }
+                }
+            },
+            Err(e) => log(&format!("cannot wait for audio devices: {}", e)),
+        }
+        thread::sleep(Duration::from_secs(30));
+    }
+}
+
+/// A paired audio device connected: if it does not open the stream itself, we do.
+fn follow_up_audio(state: &State, addr: Addr) {
+    let state = state.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_secs(3));
+        let wanted = {
+            let sh = lock(&state);
+            sh.connected.contains_key(&addr) && sh.audio.is_none() && accept_audio(&Store::load(), &sh.held, addr).is_ok()
+        };
+        if wanted {
+            start_audio(&state, addr, None, None);
+        }
+    });
+}
+
 /// Try once to connect every paired classic input device; most are asleep and will call
 /// us themselves on the next key press, which `listen` takes.
 fn reconnect_all(state: &State) {
     let state = state.clone();
     thread::spawn(move || {
         let s = Store::load();
+        // One audio device: the first that is not held.
+        let audio = {
+            let sh = lock(&state);
+            s.devices.iter().find(|d| accept_audio(&s, &sh.held, d.addr).is_ok() && sh.audio.is_none()).map(|d| d.addr)
+        };
+        if let Some(addr) = audio {
+            start_audio(&state, addr, None, None);
+        }
         for d in s.devices.iter().filter(|d| !d.kind.is_le() && eir::is_input(&d.what) && s.hid(d.addr).is_some()) {
             let skip = {
                 let sh = lock(&state);
@@ -379,7 +582,13 @@ fn handle(state: &State, line: &str) -> Result<String, String> {
         "connect" => {
             let device = device.ok_or("not paired (bt pair first)")?;
             lock(state).held.remove(&addr);
-            if device.kind.is_le() {
+            if is_audio(&device) {
+                audio_connect(state, index, addr)
+            } else if device.what == "audio" {
+                Err("this audio device was paired over Low Energy, which MooRust cannot play to: bt remove it, put it in pairing mode, and pair the entry marked bredr".into())
+            } else if !eir::is_input(&device.what) && device.what != "other" {
+                Err(format!("{} (this one is a {})", NOT_USABLE, device.what))
+            } else if device.kind.is_le() {
                 let mut m = Mgmt::open()?;
                 let mut p = mgmt::addr_param(addr, device.kind);
                 p.push(2);
@@ -390,11 +599,27 @@ fn handle(state: &State, line: &str) -> Result<String, String> {
             } else if lock(state).sessions.contains(&addr) {
                 Ok("already connected".into())
             } else {
-                hidp_connect(state, addr, Duration::from_secs(15))
+                match hidp_connect(state, addr, Duration::from_secs(15)) {
+                    // A device of unknown kind with no HID service may be a speaker.
+                    Err(e) if device.what == "other" && e == sdp::NO_HID => {
+                        let r = audio_connect(state, index, addr);
+                        if r.is_ok() {
+                            Store::update(|s| s.mark_audio(addr))?;
+                        }
+                        r.map_err(|e| format!("{} ({})", NOT_USABLE, e))
+                    }
+                    r => r,
+                }
             }
         }
         "disconnect" | "forget" => {
-            lock(state).held.insert(addr);
+            {
+                let mut sh = lock(state);
+                sh.held.insert(addr);
+                if let Some(a) = sh.audio.as_ref().filter(|a| a.addr == addr) {
+                    a.stop.store(true, Ordering::Relaxed);
+                }
+            }
             let mut m = Mgmt::open()?;
             let kind = device.as_ref().map_or(AddrType::BrEdr, |d| d.kind);
             if what == "forget" && !kind.is_le() && lock(state).sessions.contains(&addr) {
@@ -501,8 +726,14 @@ fn on_event(m: &mut Mgmt, state: &State, index: u16, event: Event) {
         }
         Event::IndexRemoved if ours == Some(index) => {
             log(&format!("adapter hci{} went away", index));
-            let held = lock(state).held.clone();
-            *lock(state) = Shared { held, ..Shared::default() };
+            {
+                let mut s = lock(state);
+                if let Some(a) = s.audio.take() {
+                    a.stop.store(true, Ordering::Relaxed);
+                }
+                let (held, hub, volume_set) = (std::mem::take(&mut s.held), s.hub.take(), s.volume_set);
+                *s = Shared { held, hub, volume_set, ..Shared::default() };
+            }
             write_status(state);
             // Another adapter may still be there.
             if let Ok(list) = m.indexes() {
@@ -545,6 +776,9 @@ fn on_event(m: &mut Mgmt, state: &State, index: u16, event: Event) {
             if kind.is_le() && Store::load().device(addr).is_some_and(|d| eir::is_input(&d.what)) {
                 start_gatt(state, addr, kind, None);
             }
+            if !kind.is_le() && Store::load().device(addr).is_some_and(is_audio) {
+                follow_up_audio(state, addr);
+            }
         }
         Event::Disconnected { addr, kind, reason } => {
             log(&format!("{}: disconnected ({}, reason {})", addr, kind.name(), reason));
@@ -552,6 +786,9 @@ fn on_event(m: &mut Mgmt, state: &State, index: u16, event: Event) {
             s.connected.remove(&addr);
             if !kind.is_le() {
                 s.sessions.remove(&addr);
+                if let Some(a) = s.audio.as_ref().filter(|a| a.addr == addr) {
+                    a.stop.store(true, Ordering::Relaxed);
+                }
             }
             drop(s);
             write_status(state);
@@ -574,12 +811,19 @@ pub fn run() -> Result<(), String> {
     // uhid has no device node until loaded; hidp would load on demand, but say it now.
     let _ = Command::new("/bin/modprobe").args(["-q", "uhid", "hidp"]).status();
     let state: State = Arc::default();
+    let hub = Hub::new(50, Some(moorust_sound::bluetooth::ROUTE));
+    match hub.listen(moorust_sound::bluetooth::SOCKET) {
+        Ok(()) => lock(&state).hub = Some(hub),
+        Err(e) => log(&format!("sound: {}", e)),
+    }
     write_status(&state);
     {
         let s = state.clone();
         thread::spawn(move || control(s));
         let s = state.clone();
         thread::spawn(move || listen(s));
+        let s = state.clone();
+        thread::spawn(move || listen_audio(s));
         let s = state.clone();
         thread::spawn(move || keep_unbondable(s));
     }
@@ -624,6 +868,24 @@ mod tests {
         // The same key told again is no change.
         assert!(!replaces_link_key(&s, &link(1)) && !replaces_ltk(&s, &ltk(1, 2)));
         assert!(replaces_link_key(&s, &link(3)) && replaces_ltk(&s, &ltk(0, 3)));
+    }
+
+    #[test]
+    fn who_may_get_our_sound() {
+        let a = Addr([1; 6]);
+        let device = |kind, what: &str| Device { addr: a, kind, what: what.into(), name: "x".into() };
+        let mut s = Store::default();
+        let mut held = HashSet::new();
+        assert_eq!(accept_audio(&s, &held, a), Err("not paired"));
+        s.devices = vec![device(AddrType::BrEdr, "audio")];
+        assert!(accept_audio(&s, &held, a).is_ok());
+        for (kind, what) in [(AddrType::LePublic, "audio"), (AddrType::BrEdr, "phone"), (AddrType::BrEdr, "keyboard"), (AddrType::BrEdr, "other")] {
+            s.devices = vec![device(kind, what)];
+            assert!(accept_audio(&s, &held, a).is_err(), "{}", what);
+        }
+        s.devices = vec![device(AddrType::BrEdr, "audio")];
+        held.insert(a);
+        assert!(accept_audio(&s, &held, a).is_err());
     }
 
     #[test]

@@ -221,6 +221,13 @@ impl Store {
         }
     }
 
+    /// The same for one that proved to take our sound.
+    pub fn mark_audio(&mut self, addr: Addr) {
+        if let Some(d) = self.devices.iter_mut().find(|d| d.addr == addr && d.what == "other") {
+            d.what = "audio".into();
+        }
+    }
+
     /// Whether anything at all is kept under this address.
     pub fn knows(&self, addr: Addr) -> bool {
         self.device(addr).is_some()

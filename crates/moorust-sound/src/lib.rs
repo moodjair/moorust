@@ -1,10 +1,15 @@
 //! Sound on the kernel's ALSA interface: the volume and the playback device, for the
-//! `sound` command and the desktop's media player.
+//! `sound` command and the desktop's media player. While Bluetooth earbuds are connected
+//! both go to them instead (see `bluetooth`).
 
 pub mod alsa;
+pub mod bluetooth;
+mod output;
 pub mod wav;
 
 use std::fs;
+
+pub use output::Output;
 
 use alsa::{Mixer, Pcm};
 
@@ -36,8 +41,41 @@ pub fn percent(mixer: &Mixer) -> Option<(i64, bool)> {
     Some((((value - volume.low) * 100 + (volume.high - volume.low) / 2) / (volume.high - volume.low).max(1), muted))
 }
 
-/// Set every output control: to a level, and on or off.
+/// The volume of what sound goes to now, in percent, and whether it is muted.
+pub fn volume() -> Result<(i64, bool), String> {
+    if bluetooth::routed() {
+        if let Ok(answer) = bluetooth::ask(bluetooth::SOCKET, "volume") {
+            if let Some((level, rest)) = answer.split_once('%') {
+                if let Ok(level) = level.parse() {
+                    return Ok((level, rest.contains("muted")));
+                }
+            }
+        }
+    }
+    speaker_volume().ok_or_else(|| "no volume control".into())
+}
+
+/// The volume of the sound card.
+pub fn speaker_volume() -> Option<(i64, bool)> {
+    mixers().iter().find_map(percent)
+}
+
+/// Set the volume of what sound goes to now: to a level, and on or off.
 pub fn set(level: Option<i64>, on: Option<bool>) -> Result<(), String> {
+    if bluetooth::routed() {
+        let done = level.map(|l| bluetooth::ask(bluetooth::SOCKET, &format!("volume {}", l.clamp(0, 100)))).transpose().and_then(|_| {
+            on.map(|on| bluetooth::ask(bluetooth::SOCKET, if on { "unmute" } else { "mute" })).transpose()
+        });
+        // Gone just now: the speakers take it.
+        if done.is_ok() {
+            return Ok(());
+        }
+    }
+    set_speakers(level, on)
+}
+
+/// Set every output control of the sound cards.
+fn set_speakers(level: Option<i64>, on: Option<bool>) -> Result<(), String> {
     let all = mixers();
     if all.is_empty() {
         return Err("this sound card has no volume control".into());
@@ -63,7 +101,7 @@ fn devices() -> Vec<String> {
 }
 
 /// The first playback device that opens, set to 48 kHz, 16 bit, stereo.
-pub fn output() -> Result<Pcm, String> {
+fn card() -> Result<Pcm, String> {
     let mut last = "no sound card".to_string();
     for d in devices() {
         match Pcm::open(&format!("/dev/snd/{}", d)) {
@@ -74,8 +112,16 @@ pub fn output() -> Result<Pcm, String> {
     Err(last)
 }
 
-/// Play interleaved stereo samples to the end, on the first device that takes them.
+/// Play interleaved stereo samples to the end, on the earbuds when they are there, else
+/// on the first device that takes them.
 pub fn play(samples: &[i16]) -> Result<(), String> {
+    if bluetooth::routed() {
+        // Moves to the speakers by itself if the earbuds go away.
+        let mut out = Output::open()?;
+        out.start().and_then(|()| samples.chunks(2048).try_for_each(|c| out.write(c))).map_err(|e| e.to_string())?;
+        out.drain();
+        return Ok(());
+    }
     let mut last = "no sound card".to_string();
     for d in devices() {
         match Pcm::open(&format!("/dev/snd/{}", d)).and_then(|p| p.play(samples)) {

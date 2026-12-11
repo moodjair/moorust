@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -35,8 +36,15 @@ fn held() -> bool {
         .is_ok_and(|pid| fs::metadata(format!("/proc/{}", pid.trim())).is_ok())
 }
 
+/// Set by SIGTERM, which init sends everyone before a reboot.
+static STOPPING: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn stop(_: libc::c_int) {
+    STOPPING.store(true, Ordering::Relaxed);
+}
+
 fn reload_requested() -> bool {
-    fs::metadata(RELOAD).is_ok() || held()
+    STOPPING.load(Ordering::Relaxed) || fs::metadata(RELOAD).is_ok() || held()
 }
 
 fn pause(time: Duration) {
@@ -150,7 +158,14 @@ fn session(config: &Config, wifi: &mut Wireless, avoid: &mut Option<String>) -> 
 pub fn run() -> Result<(), String> {
     let mut last_error = String::new();
     let mut avoid = None;
+    // Leave the network before going down: an access point that still thinks we are there
+    // can turn the next boot away for minutes.
+    // SAFETY: the handler only stores to an atomic.
+    unsafe { libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t) };
     loop {
+        if STOPPING.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         while held() {
             thread::sleep(Duration::from_millis(300));
         }

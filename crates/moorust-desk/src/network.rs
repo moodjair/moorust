@@ -50,6 +50,14 @@ pub fn parse(table: &str) -> Vec<Found> {
     list
 }
 
+/// The network `wifi status` says we are on.
+fn connected_to(status: &str) -> Option<&str> {
+    let rest = status.split_once("connected to ")?.1;
+    let name = rest.rsplit_once(" on ")?.0;
+    // Associated is not yet usable.
+    (!status.starts_with("WiFi: failed") && !status.starts_with("WiFi: lost")).then_some(name)
+}
+
 enum Done {
     Scanned(Result<Vec<Found>, String>),
     Said(Result<String, String>),
@@ -195,12 +203,19 @@ impl App for Network {
         c.text(300, TOP - 18, "Signal", ui::DIM);
         c.text(400, TOP - 18, "Security", ui::DIM);
         c.fill(8, TOP, W - 16, SHOWN as i32 * ROW, ui::FIELD);
+        let current = self.status.first().and_then(|s| connected_to(s));
         for (row, f) in self.found.iter().skip(self.top).take(SHOWN).enumerate() {
             let y = TOP + row as i32 * ROW;
             if Some(&f.name) == self.selected.as_ref() {
                 c.fill(8, y, W - 16, ROW, ui::SELECT);
             }
-            c.text(14, y + 4, &ui::clip(&f.name, 34), ui::TEXT);
+            if current == Some(f.name.as_str()) {
+                // A bar and a word, which show on a picked row too.
+                c.fill(8, y, 4, ROW, ui::ACCENT);
+                c.text(14, y + 4, &format!("{} - connected", ui::clip(&f.name, 21)), ui::NOTE);
+            } else {
+                c.text(14, y + 4, &ui::clip(&f.name, 34), ui::TEXT);
+            }
             // Four bars from -90 dBm to -50 dBm.
             for bar in 0..4 {
                 let lit = f.signal > -90 + bar * 12;
@@ -294,6 +309,13 @@ impl App for Network {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_connected_network_is_read_from_the_status() {
+        assert_eq!(super::connected_to("WiFi: connected to my home on wlan0"), Some("my home"));
+        assert_eq!(super::connected_to("WiFi: connected to x on wlan0, but the router does not answer"), Some("x"));
+        assert_eq!(super::connected_to("WiFi: connecting to x"), None);
+    }
+
     use super::*;
 
     #[test]

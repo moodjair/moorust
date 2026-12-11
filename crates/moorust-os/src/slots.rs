@@ -21,6 +21,9 @@ const ENV: &str = "grub/grubenv";
 const HEADER: &str = "# GRUB Environment Block\n";
 const MEDIA: &str = "/run/moorust/media";
 const HEALTH_TIME: Duration = Duration::from_secs(180);
+/// With WiFi saved: an access point may refuse a machine that just rebooted for several
+/// minutes before letting it back in.
+const WIFI_HEALTH_TIME: Duration = Duration::from_secs(420);
 /// If the image carries this key, updates must be signed with its private half.
 const UPDATE_KEY: &str = "/usr/lib/moorust/update.pub";
 /// Limits on a bundle, which is read into memory before its signature can be checked.
@@ -411,7 +414,8 @@ pub fn confirm() -> Result<(), String> {
     }
     drop(s);
     say(&format!("[update] new version on trial in slot {}", booted));
-    let end = Instant::now() + HEALTH_TIME;
+    let limit = if Path::new("/etc/wifi.conf").exists() { WIFI_HEALTH_TIME } else { HEALTH_TIME };
+    let end = Instant::now() + limit;
     let mut good = 0;
     let mut problem = "";
     while Instant::now() < end {

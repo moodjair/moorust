@@ -470,6 +470,9 @@ tanda tangan atau checksum-nya:
 - **ArtCraft Launcher**, **VS Code**, **Remmina**, **VLC**, **OnlyOffice**: dipasang ke Debian
   tersendiri di `/data/apps` (overlay di atas bundel Chromium, jadi Chromium harus ada dulu).
 
+VLC dan OnlyOffice hanya bisa tampil lewat X11, jadi berjalan di Xwayland (satu jendela). Program
+yang dipasang oleh ArtCraft Launcher muncul di grup Office pada menu mulai.
+
 Dari baris perintah: `sudo desk addon install|remove NAMA`. Tombol **Check for updates** (atau
 `sudo desk addon check`) menanyakan versi terbaru ke tiap penerbit; baris yang tertinggal
 mendapat tombol **Update**. Bundel Chromium berasal dari berkas, jadi diperbarui dengan

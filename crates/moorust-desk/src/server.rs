@@ -16,6 +16,7 @@ use wayland_server::protocol::{
 use wayland_server::{Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, New, Resource};
 
 mod history;
+mod menu;
 mod osk;
 mod cliphist;
 mod cursors;
@@ -28,7 +29,6 @@ mod workspace;
 use crate::canvas::{glyph_w, Canvas, GLYPH_H};
 use crate::input::{self, Event};
 use crate::keys::bytes_for;
-use crate::chromium::Browser;
 use crate::light;
 use crate::media::Media;
 use crate::output::Output;
@@ -36,40 +36,16 @@ use crate::panel;
 use crate::session::{Choice, Greeter, Session, APPS, SOCKET};
 use crate::settings;
 use crate::ui;
+use menu::MENU_W;
 
 const KEYMAP: &str = include_str!("../assets/us.xkb");
 const TITLE_H: i32 = 26;
 const PANEL_H: i32 = 34;
-const MENU_W: i32 = 220;
 const ITEM_H: i32 = 28;
 const BUTTON_W: i32 = 84;
 const TASK_W: i32 = 170;
 const MIN_W: i32 = 360;
 const MIN_H: i32 = 200;
-/// Menu entries: label and the arguments `desk` is started with.
-const MENU: [(&str, &[&str]); 20] = [
-    ("Web browser", &["browser"]),
-    // Only listed when their add-ons are installed.
-    ("Chromium", &["chromium"]),
-    ("Google Chrome", &["chrome"]),
-    ("File explorer", &["files"]),
-    ("Text editor", &["edit"]),
-    ("Image viewer", &["view"]),
-    ("Media player", &["play"]),
-    ("Document viewer", &["pdf"]),
-    ("Terminal", &["term"]),
-    ("Calculator", &["calc"]),
-    ("Network", &["network"]),
-    ("Software", &["store"]),
-    ("Task manager", &["tasks"]),
-    ("Disks", &["disks"]),
-    ("System logs", &["logs"]),
-    ("Settings", &["settings"]),
-    ("System monitor", &["term", "top"]),
-    ("Midnight Commander", &["term", "mc"]),
-    ("Lock screen", &["lock"]),
-    ("Log out", &["logout"]),
-];
 /// Shortcuts on the panel, and the icons on the desktop.
 /// The last one opens and closes the on-screen keyboard.
 const QUICK: [(&str, &str); 5] = [("files", "folder"), ("browser", "browser"), ("term", "term"), ("edit", "edit"), ("osk", "keyboard")];
@@ -85,9 +61,6 @@ const ICONS: [(&str, &[&str], &str); 6] = [
 const DESKTOP_MENU: [&str; 5] = ["Open Terminal Here", "New Folder", "Change Background...", "Display Settings", "Refresh"];
 /// Room on the panel for the battery, when there is one.
 const BATTERY_W: i32 = 70;
-/// Above the menu's entries: the user's name and the search field.
-const MENU_HEAD: i32 = 66;
-
 /// What a click on the panel (or the desktop) has opened over everything.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Popup {
@@ -239,6 +212,8 @@ struct State {
     /// A button went down in a window's contents: it keeps the pointer until released.
     held: bool,
     menu: bool,
+    /// What the open menu lists and where in it the user is.
+    start_menu: menu::Menu,
     dirty: bool,
     mods: u32,
     locked: u32,
@@ -499,17 +474,6 @@ impl State {
     }
 
     /// The menu's entries that match what was typed.
-    fn menu_items(&self) -> Vec<usize> {
-        let labels: Vec<&str> = MENU.iter().map(|m| m.0).collect();
-        let mut items = panel::find_entries(&labels, &self.search);
-        for browser in [Browser::Chromium, Browser::Chrome] {
-            if !browser.installed() {
-                items.retain(|&i| MENU[i].1 != [browser.command()]);
-            }
-        }
-        items
-    }
-
     fn popup_rect(&self, p: Popup) -> ui::Rect {
         let (w, h) = self.screen;
         let top = h - PANEL_H;
@@ -972,13 +936,12 @@ impl State {
         }
     }
 
-    fn menu_top(&self) -> i32 {
-        self.screen.1 - PANEL_H - ITEM_H * (self.menu_items().len() as i32).max(1)
-    }
-
     fn pointer_moved(&mut self) {
         let (x, y) = self.pointer;
         self.dirty = true;
+        if self.menu {
+            self.menu_hover();
+        }
         if self.dragging() {
             return self.drag_motion();
         }
@@ -1132,27 +1095,17 @@ impl State {
             return;
         }
         if self.menu {
+            if self.on_menu(x, y) {
+                return self.menu_click(x, y);
+            }
             self.menu = false;
-            let top = self.menu_top();
-            if x < MENU_W && y >= top && y < self.screen.1 - PANEL_H {
-                if let Some(&i) = self.menu_items().get(((y - top) / ITEM_H) as usize) {
-                    self.launch(MENU[i].1);
-                }
-                return;
-            }
             if x < BUTTON_W && y >= self.screen.1 - PANEL_H {
-                return;
-            }
-            // The name and the search field at the top of the menu are not buttons.
-            if x < MENU_W && y >= top - MENU_HEAD && y < top {
-                self.menu = true;
                 return;
             }
         }
         if y >= self.screen.1 - PANEL_H {
             if x < BUTTON_W {
-                self.menu = true;
-                self.search.clear();
+                self.open_menu();
             } else {
                 let w = self.screen.0;
                 let opened = |p: Popup| closed == Some(std::mem::discriminant(&p));
@@ -1395,8 +1348,11 @@ impl State {
                 return;
             }
             if code == 125 {
-                self.menu = !self.menu;
-                self.search.clear();
+                if self.menu {
+                    self.menu = false;
+                } else {
+                    self.open_menu();
+                }
                 self.popup = None;
                 self.dirty = true;
                 return;
@@ -1410,25 +1366,10 @@ impl State {
                 self.dirty = true;
                 return;
             }
-            // Typing into the open menu finds an entry; Enter starts the first one found.
+            // Keys go to the open menu: arrows, Enter, and typing to find an entry.
             if self.menu && self.mods & 12 == 0 {
-                match code {
-                    14 => {
-                        self.search.pop();
-                    }
-                    28 | 96 => {
-                        if let Some(&i) = self.menu_items().first() {
-                            self.menu = false;
-                            self.launch(MENU[i].1);
-                        }
-                    }
-                    _ => {
-                        let typed = String::from_utf8_lossy(&bytes_for(code, self.mods, self.locked, false)).into_owned();
-                        if typed.chars().all(|c| !c.is_control()) && self.search.chars().count() < 24 {
-                            self.search.push_str(&typed);
-                        }
-                    }
-                }
+                let typed = String::from_utf8_lossy(&bytes_for(code, self.mods, self.locked, false)).into_owned();
+                self.menu_key(code, &typed);
                 self.dirty = true;
                 return;
             }
@@ -1803,53 +1744,7 @@ impl State {
         c.fill(sx + 17, top + 9, 2, 16, 0xdadada);
         self.draw_osk(c);
         if self.menu {
-            let mt = self.menu_top();
-            c.shadow(0, mt - MENU_HEAD, MENU_W, top - mt + MENU_HEAD, 10);
-            c.round(0, mt - MENU_HEAD, MENU_W, top - mt + MENU_HEAD + 6, 6, 0x2f2f2f);
-            let who = self.session.as_ref().map_or("", |s| s.user.name.as_str());
-            let hy = mt - MENU_HEAD + 6;
-            c.circle(18, hy + 11, 10, ui::ACCENT);
-            c.glyph(15, hy + 3, who.chars().next().unwrap_or('?').to_ascii_uppercase(), 0xffffff, true);
-            c.text(36, hy + 3, who, 0xdadada);
-            // The search field: what was typed, or a hint.
-            let field = ui::Rect { x: 8, y: mt - 34, w: MENU_W - 16, h: 26 };
-            c.round(field.x, field.y, field.w, field.h, 4, if self.search.is_empty() { 0x454545 } else { ui::ACCENT });
-            c.round(field.x + 1, field.y + 1, field.w - 2, field.h - 2, 3, ui::FIELD);
-            // A magnifier.
-            c.circle(field.x + 13, field.y + 11, 5, 0x9d9d9d);
-            c.circle(field.x + 13, field.y + 11, 3, ui::FIELD);
-            for k in 0..4 {
-                c.fill(field.x + 16 + k, field.y + 15 + k, 2, 2, 0x9d9d9d);
-            }
-            if self.search.is_empty() {
-                c.text(field.x + 26, field.y + 5, "Type to search", ui::DIM);
-            } else {
-                c.text(field.x + 26, field.y + 5, &format!("{}_", self.search), ui::TEXT);
-            }
-            let items = self.menu_items();
-            if items.is_empty() {
-                c.text(14, mt + (ITEM_H - GLYPH_H) / 2, "Nothing found", ui::DIM);
-            }
-            for (row, &i) in items.iter().enumerate() {
-                let (label, args) = MENU[i];
-                let y = mt + row as i32 * ITEM_H;
-                let first_found = row == 0 && !self.search.is_empty();
-                if args.first() == Some(&"lock") && self.search.is_empty() {
-                    c.fill(8, y, MENU_W - 16, 1, 0x454545);
-                }
-                if first_found || (self.pointer.0 < MENU_W && self.pointer.1 >= y && self.pointer.1 < y + ITEM_H) {
-                    c.round(4, y + 1, MENU_W - 8, ITEM_H - 2, 4, ui::SELECT);
-                }
-                let kind = match args {
-                    ["term", "top"] => "tasks",
-                    ["term", "mc"] => "mc",
-                    ["chromium" | "chrome"] => "browser",
-                    [first, ..] => first,
-                    [] => "logout",
-                };
-                ui::icon(c, kind, 10, y + 4, 20);
-                c.text(40, y + (ITEM_H - GLYPH_H) / 2, label, 0xdadada);
-            }
+            self.draw_menu(c);
         }
         if let Some(p) = self.popup {
             self.draw_popup(c, p);
@@ -2480,6 +2375,7 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
         tear: None,
         held: false,
         menu: false,
+        start_menu: menu::Menu::default(),
         dirty: true,
         mods: 0,
         // Num Lock on, as on the text console.
@@ -2662,22 +2558,4 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
     }
     let _ = std::fs::remove_file(SOCKET);
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn menu_words_name_menu_entries() {
-        // A renamed entry would quietly lose its other words.
-        for (label, _) in panel::MENU_WORDS {
-            assert!(MENU.iter().any(|m| m.0 == label), "{} is not in the menu", label);
-        }
-        let labels: Vec<&str> = MENU.iter().map(|m| m.0).collect();
-        for (typed, wanted) in [("konsol", "Terminal"), ("berkas", "File explorer"), ("files", "File explorer"), ("pengaturan", "Settings"), ("terminal", "Terminal")] {
-            let first = panel::find_entries(&labels, typed).first().map(|&i| MENU[i].0);
-            assert_eq!(first, Some(wanted), "typed {}", typed);
-        }
-    }
 }

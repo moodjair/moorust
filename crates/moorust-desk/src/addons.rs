@@ -1,4 +1,4 @@
-//! Installing and removing the browser add-ons: `desk addon ...`, as root, which is what
+//! Installing and removing the add-ons: `desk addon ...`, as root, which is what
 //! Software runs. Chromium is a bundle from a file or an address. Google Chrome is Google's
 //! software and is never passed on by MooRust: it is downloaded from Google on this machine
 //! when asked for, and unpacked only if Google's signature on its package list holds.
@@ -17,8 +17,44 @@ const GOOGLE_KEY: &str = include_str!("../../../scripts/keys/google-linux.asc");
 const REPOSITORY: &str = "https://dl.google.com/linux/chrome/deb";
 const LIST: &str = "main/binary-amd64/Packages";
 
+/// An add-on Software offers.
+pub struct Addon {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub about: &'static str,
+    /// Shown, and accepted with a second click, before the first download.
+    pub terms: Option<&'static str>,
+}
+
+/// In the order Software lists them.
+pub fn all() -> Vec<Addon> {
+    let addon = |id, name, about, terms| Addon { id, name, about, terms };
+    let mut list = vec![
+        addon("chromium", "Chromium", "Web browser (Debian). From ~/Downloads or a USB stick", None),
+        addon("chrome", "Google Chrome", "Google's software and terms. Downloaded from dl.google.com", Some("google.com/chrome/terms")),
+    ];
+    for app in &crate::apps::APPS {
+        let terms = (app.id == "vscode").then_some("code.visualstudio.com/license");
+        list.push(addon(app.id, app.name, app.about, terms));
+    }
+    list.insert(4, addon("agy", "Antigravity CLI (agy)", "Google's command line, in the terminal: agy", Some("antigravity.google/terms")));
+    list.insert(5, addon("claude", "Claude Code", "Anthropic's command line, in the terminal: claude", Some("anthropic.com/legal/consumer-terms")));
+    list.insert(6, addon("devtools", "Python, Git, Node.js", "python3, pip, venv, git, node, npm for the terminal (Alpine)", None));
+    list
+}
+
 /// The version installed, if it is.
-pub fn version(browser: Browser) -> Option<String> {
+pub fn version(id: &str) -> Option<String> {
+    match id {
+        "chromium" => browser_version(Browser::Chromium),
+        "chrome" => browser_version(Browser::Chrome),
+        "agy" | "claude" => Path::new("/data/dev/bin").join(id).exists().then(String::new),
+        "devtools" => fs::read_to_string("/data/dev/lib/apk-installed").ok()?.lines().find_map(|l| l.strip_prefix("python3 ").map(|v| format!("Python {}", v))),
+        _ => crate::apps::version(id),
+    }
+}
+
+fn browser_version(browser: Browser) -> Option<String> {
     let file = match browser {
         Browser::Chromium => format!("{}/moorust-version", ROOT),
         Browser::Chrome => format!("{}/version", CHROME),
@@ -66,7 +102,7 @@ fn step(program: &str, args: &[&str]) -> Result<(), String> {
     }
 }
 
-fn fetch(url: &str, to: &str) -> Result<(), String> {
+pub(crate) fn fetch(url: &str, to: &str) -> Result<(), String> {
     step("/bin/wget", &["-q", "-O", to, url]).map_err(|_| format!("{} could not be downloaded", url))
 }
 
@@ -90,6 +126,8 @@ fn install_chromium(from: &str, staging: &str) -> Result<(), String> {
     if !Path::new(&new).join("usr/lib/chromium/chromium").exists() {
         return Err("this is not a Chromium bundle".into());
     }
+    // The programs' Debian lies over the old one.
+    crate::apps::unmount();
     replace(&new, ROOT)
 }
 
@@ -112,19 +150,19 @@ fn stable(list: &str) -> Option<(&str, &str, &str)> {
     plain.then_some((version, file, sum))
 }
 
-fn check_sum(file: &str, wanted: &str) -> Result<(), String> {
+pub(crate) fn check_sum(file: &str, wanted: &str) -> Result<(), String> {
     let out = Command::new("/bin/sha256sum").arg(file).output().map_err(|e| e.to_string())?;
     let sum = String::from_utf8_lossy(&out.stdout);
     if out.status.success() && wanted.len() == 64 && sum.split_whitespace().next() == Some(wanted) {
         Ok(())
     } else {
-        Err("the download does not match Google's checksum".into())
+        Err("the download does not match the publisher's checksum".into())
     }
 }
 
-/// Check Google's detached signature with `sqv`, which the Chromium add-on brings. It runs
+/// Check a publisher's detached signature with `sqv`, which the Chromium add-on brings. It runs
 /// inside the add-on, as nobody.
-fn check_signature(release: &str, signature: &str) -> Result<(), String> {
+pub(crate) fn check_signature(release: &str, signature: &str, key: &str) -> Result<(), String> {
     // A folder in the bundle that only root can write to.
     let folder = "/var/cache/addon-check";
     let outside = format!("{}{}", ROOT, folder);
@@ -132,7 +170,7 @@ fn check_signature(release: &str, signature: &str) -> Result<(), String> {
     fs::create_dir_all(&outside).map_err(|e| e.to_string())?;
     fs::copy(release, format!("{}/Release", outside)).map_err(|e| e.to_string())?;
     fs::copy(signature, format!("{}/Release.gpg", outside)).map_err(|e| e.to_string())?;
-    fs::write(format!("{}/key.asc", outside), GOOGLE_KEY).map_err(|e| e.to_string())?;
+    fs::write(format!("{}/key.asc", outside), key).map_err(|e| e.to_string())?;
     let mut sqv = Command::new("/usr/bin/sqv");
     sqv.args(["--keyring", "key.asc", "--signature-file", "Release.gpg", "Release"]).env_clear().stdout(Stdio::null()).stderr(Stdio::null());
     // SAFETY: only system calls between fork and exec, with constant strings.
@@ -154,7 +192,7 @@ fn check_signature(release: &str, signature: &str) -> Result<(), String> {
     let _ = fs::remove_dir_all(&outside);
     match status {
         Ok(s) if s.success() => Ok(()),
-        Ok(_) => Err("Google's signature does not hold: nothing was installed".into()),
+        Ok(_) => Err("the publisher's signature does not hold: nothing was installed".into()),
         Err(e) => Err(format!("sqv: {}", e)),
     }
 }
@@ -186,24 +224,32 @@ fn member(deb: &str, name: &str, folder: &str) -> Result<String, String> {
     Err(bad())
 }
 
-fn install_chrome(staging: &str) -> Result<(), String> {
-    if !Browser::Chromium.installed() {
-        return Err("install Chromium first: Chrome runs on its libraries".into());
-    }
+/// The version, place and checksum of Google's newest stable Chrome, from its signed list.
+fn latest_chrome(staging: &str) -> Result<(String, String, String), String> {
     let at = |name: &str| format!("{}/{}", staging, name);
-    let (release, signature, list, deb) = (at("Release"), at("Release.gpg"), at("Packages"), at("chrome.deb"));
-    println!("Asking Google for the current version...");
+    let (release, signature, list) = (at("Release"), at("Release.gpg"), at("Packages"));
     fetch(&format!("{}/dists/stable/Release", REPOSITORY), &release)?;
     fetch(&format!("{}/dists/stable/Release.gpg", REPOSITORY), &signature)?;
-    check_signature(&release, &signature)?;
+    check_signature(&release, &signature, GOOGLE_KEY)?;
     let signed = fs::read_to_string(&release).map_err(|e| e.to_string())?;
     fetch(&format!("{}/dists/stable/{}", REPOSITORY, LIST), &list)?;
     check_sum(&list, listed(&signed, LIST).ok_or("Google's list is not as expected")?)?;
     let packages = fs::read_to_string(&list).map_err(|e| e.to_string())?;
     let (version, file, sum) = stable(&packages).ok_or("Google's list has no stable Chrome")?;
+    Ok((version.to_string(), file.to_string(), sum.to_string()))
+}
+
+fn install_chrome(staging: &str) -> Result<(), String> {
+    if !Browser::Chromium.installed() {
+        return Err("install Chromium first: Chrome runs on its libraries".into());
+    }
+    let at = |name: &str| format!("{}/{}", staging, name);
+    let deb = at("chrome.deb");
+    println!("Asking Google for the current version...");
+    let (version, file, sum) = latest_chrome(staging)?;
     println!("Downloading Google Chrome {} from Google...", version);
     fetch(&format!("{}/{}", REPOSITORY, file), &deb)?;
-    check_sum(&deb, sum)?;
+    check_sum(&deb, &sum)?;
     println!("Unpacking...");
     let data = member(&deb, "data.tar", staging)?;
     let _ = fs::remove_file(&deb);
@@ -218,7 +264,64 @@ fn install_chrome(staging: &str) -> Result<(), String> {
     replace(&new, CHROME)
 }
 
-/// `desk addon install chromium FILE|URL`, `install chrome`, `remove chromium|chrome`.
+/// `moorust dev ...`, whose messages are only worth showing when it fails.
+fn developer(what: &str) -> Result<(), String> {
+    let out = Command::new("/bin/moorust").args(["dev", what]).stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let said = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
+    Err(said.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("moorust dev failed").to_string())
+}
+
+/// What the last check found: lines of an add-on's name and its newer version.
+const UPDATES: &str = "/data/addon-updates";
+
+pub fn updates() -> Vec<(String, String)> {
+    fs::read_to_string(UPDATES).unwrap_or_default().lines().filter_map(|l| l.split_once(' ').map(|(a, b)| (a.to_string(), b.to_string()))).collect()
+}
+
+fn note_updates(found: &[(String, String)]) -> Result<(), String> {
+    let text: String = found.iter().map(|(id, v)| format!("{} {}\n", id, v)).collect();
+    fs::write(UPDATES, text).map_err(|e| format!("{}: {}", UPDATES, e))
+}
+
+/// Ask every publisher for its newest version and note which add-ons are behind. The
+/// Chromium bundle comes from a file, so there is nobody to ask about it.
+fn check(staging: &str) -> Result<(), String> {
+    let (mut found, mut failed) = (Vec::new(), Vec::new());
+    if let Some(have) = version("chrome") {
+        match latest_chrome(staging) {
+            Ok((new, ..)) if new != have => found.push(("chrome".to_string(), new)),
+            Ok(_) => {}
+            Err(e) => failed.push(e),
+        }
+    }
+    match crate::apps::updates() {
+        Ok(apps) => found.extend(apps.into_iter().map(|(id, v)| (id.to_string(), v))),
+        Err(e) => failed.push(e),
+    }
+    if ["devtools", "claude", "agy"].iter().any(|id| version(id).is_some()) {
+        match Command::new("/bin/moorust").args(["dev", "check"]).stdin(Stdio::null()).output() {
+            Ok(out) if out.status.success() => found.extend(String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.strip_prefix("update ")?.split_once(' ').map(|(a, b)| (a.to_string(), b.to_string())))),
+            Ok(out) => failed.push(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+            Err(e) => failed.push(e.to_string()),
+        }
+    }
+    note_updates(&found)?;
+    for (id, v) in &found {
+        println!("{}: {} is available", id, v);
+    }
+    match failed.first() {
+        Some(e) => Err(format!("could not check everything: {}", e)),
+        None => {
+            println!("{} update(s)", found.len());
+            Ok(())
+        }
+    }
+}
+
+/// `desk addon install ID [FILE|URL]` and `desk addon remove ID`.
 pub fn command(args: &[String]) -> Result<(), String> {
     if !crate::admin::am_root() {
         return Err("this needs an administrator: sudo desk addon ...".into());
@@ -229,18 +332,36 @@ pub fn command(args: &[String]) -> Result<(), String> {
         let _ = fs::remove_dir_all(staging);
         fs::create_dir_all(staging).map_err(|e| format!("{}: {}", staging, e))
     };
+    if words == ["check"] {
+        let result = fresh().and_then(|()| check(staging));
+        let _ = fs::remove_dir_all(staging);
+        return result;
+    }
+    let name = words.get(1).and_then(|id| all().into_iter().find(|a| a.id == *id)).map_or("", |a| a.name);
     let result = match words[..] {
-        ["install", "chromium", from] => fresh().and_then(|()| install_chromium(from, staging)).map(|()| "Chromium is installed"),
-        ["install", "chrome"] => fresh().and_then(|()| install_chrome(staging)).map(|()| "Google Chrome is installed"),
-        ["remove", name @ ("chromium" | "chrome")] => {
-            let folder = if name == "chrome" { CHROME } else { ROOT };
-            // Settings and downloads are elsewhere and stay.
-            fs::remove_dir_all(folder).map_err(|e| format!("{}: {}", folder, e)).map(|()| "removed")
+        ["install", "chromium", from] => fresh().and_then(|()| install_chromium(from, staging)),
+        ["install", "chrome"] => fresh().and_then(|()| install_chrome(staging)),
+        ["install", "devtools"] => developer("install"),
+        ["install", tool @ ("claude" | "agy")] => developer(tool),
+        ["install", id] if crate::apps::find(id).is_some() => crate::apps::install(crate::apps::find(id).ok_or("")?),
+        // Settings, documents and downloads are elsewhere and stay.
+        ["remove", "chromium"] => {
+            crate::apps::unmount();
+            fs::remove_dir_all(ROOT).map_err(|e| format!("{}: {}", ROOT, e))
         }
-        _ => return Err("usage: desk addon install chromium FILE|URL | install chrome | remove chromium|chrome".into()),
+        ["remove", "chrome"] => fs::remove_dir_all(CHROME).map_err(|e| format!("{}: {}", CHROME, e)),
+        ["remove", "devtools"] => developer("remove"),
+        ["remove", tool @ ("claude" | "agy")] => fs::remove_file(format!("/data/dev/bin/{}", tool)).map_err(|e| format!("{}: {}", tool, e)),
+        ["remove", id] if crate::apps::find(id).is_some() => crate::apps::remove(crate::apps::find(id).ok_or("")?),
+        _ => return Err("usage: desk addon install chromium FILE|URL | install NAME | remove NAME\nNAME: chrome artcraft vscode agy claude devtools remmina vlc onlyoffice".into()),
     };
     let _ = fs::remove_dir_all(staging);
-    println!("{}", result?);
+    result?;
+    // Whatever was said about it is now out of date.
+    let mut left = updates();
+    left.retain(|(id, _)| id != words[1]);
+    note_updates(&left)?;
+    println!("{} is {}", name, if words[0] == "remove" { "removed" } else { "installed" });
     Ok(())
 }
 

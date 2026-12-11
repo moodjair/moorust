@@ -21,6 +21,7 @@ const USAGE: &str = "usage:
   moorust dev claude                 download Claude Code (the claude command)
   moorust dev agy                    download the Antigravity CLI (the agy command)
   moorust dev status                 what is installed
+  moorust dev check                  which of these have a newer version
   moorust dev remove                 delete /data/dev
 Packages come from Alpine Linux (latest-stable), checked against Alpine's signing key.";
 
@@ -98,10 +99,8 @@ fn base_has(dependency: &str) -> bool {
     }
 }
 
-fn install(extra: &[String]) -> Result<(), String> {
-    let root = root();
-    mkdirs(&root.join("lib"))?;
-    mkdirs(&root.join("bin"))?;
+/// What Alpine's signed index says is needed for the usual tools and the `extra` ones.
+fn plan(extra: &[String]) -> Result<Vec<apk::Package>, String> {
     let mut packages = Vec::new();
     for repo in ["main", "community"] {
         let base = format!("{}/{}/x86_64", mirror(), repo);
@@ -112,7 +111,14 @@ fn install(extra: &[String]) -> Result<(), String> {
     let index = apk::Index::new(packages);
     let mut wanted: Vec<&str> = DEFAULT.to_vec();
     wanted.extend(extra.iter().map(String::as_str));
-    let plan = index.resolve(&wanted, &base_has)?;
+    index.resolve(&wanted, &base_has)
+}
+
+fn install(extra: &[String]) -> Result<(), String> {
+    let root = root();
+    mkdirs(&root.join("lib"))?;
+    mkdirs(&root.join("bin"))?;
+    let plan = plan(extra)?;
     let have = installed();
     let todo: Vec<&apk::Package> = plan.iter().filter(|p| !have.iter().any(|(n, v)| *n == p.name && *v == p.version)).collect();
     let size: u64 = todo.iter().map(|p| p.size).sum();
@@ -316,16 +322,56 @@ fn avx2_warning() {
     }
 }
 
+const CLAUDE: &str = "https://downloads.claude.ai/claude-code-releases";
+const AGY: &str = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64_musl.json";
+
+fn latest_claude() -> Result<String, String> {
+    let version = String::from_utf8_lossy(&fetch(&format!("{}/latest", CLAUDE))?).trim().to_string();
+    if version.is_empty() || version.contains(['/', ' ', '<']) {
+        return Err(format!("unexpected version '{}'", version));
+    }
+    Ok(version)
+}
+
+/// Remember which version of a command line was downloaded.
+fn note_version(tool: &str, version: &str) -> Result<(), String> {
+    mkdirs(&root().join("lib"))?;
+    fs::write(root().join("lib").join(format!("{}-version", tool)), version).map_err(|e| e.to_string())
+}
+
+/// Prints "update devtools|claude|agy WHAT" for each installed one that has something newer.
+fn check() -> Result<(), String> {
+    let root = root();
+    let noted = |tool: &str| fs::read_to_string(root.join("lib").join(format!("{}-version", tool))).unwrap_or_default();
+    let have = installed();
+    if !have.is_empty() {
+        let newer = plan(&[])?.iter().filter(|p| !have.iter().any(|(n, v)| *n == p.name && *v == p.version)).count();
+        if newer > 0 {
+            println!("update devtools {} packages", newer);
+        }
+    }
+    if root.join("bin/claude").exists() {
+        let latest = latest_claude()?;
+        if latest != noted("claude") {
+            println!("update claude {}", latest);
+        }
+    }
+    if root.join("bin/agy").exists() {
+        let latest = json_value(&String::from_utf8_lossy(&fetch(AGY)?), "", "version").ok_or("the manifest has no version")?;
+        if latest != noted("agy") {
+            println!("update agy {}", latest);
+        }
+    }
+    Ok(())
+}
+
 fn claude() -> Result<(), String> {
     if !Path::new("/lib/ld-musl-x86_64.so.1").exists() {
         return Err("this system has no musl loader in /lib; update MooRust first".into());
     }
     avx2_warning();
-    let base = "https://downloads.claude.ai/claude-code-releases";
-    let version = String::from_utf8_lossy(&fetch(&format!("{}/latest", base))?).trim().to_string();
-    if version.is_empty() || version.contains(['/', ' ', '<']) {
-        return Err(format!("unexpected version '{}'", version));
-    }
+    let base = CLAUDE;
+    let version = latest_claude()?;
     let manifest = String::from_utf8_lossy(&fetch(&format!("{}/{}/manifest.json", base, version))?).into_owned();
     let sum = json_value(&manifest, "linux-x64-musl", "checksum").ok_or("the manifest has no linux-x64-musl checksum")?;
     let bin = root().join("bin");
@@ -334,6 +380,7 @@ fn claude() -> Result<(), String> {
     let dest = bin.join("claude");
     place::<Sha256>(&format!("{}/{}/linux-x64-musl/claude", base, version), &sum, &dest)?;
     fs::set_permissions(&dest, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+    note_version("claude", &version)?;
     println!("Claude Code {} installed as {} (checksum checked).", version, dest.display());
     println!("Start it with: claude   (open a new terminal first, or: . /etc/profile)");
     println!("It shows a link to log in: open it on a phone or another computer.");
@@ -341,8 +388,7 @@ fn claude() -> Result<(), String> {
 }
 
 fn agy() -> Result<(), String> {
-    let manifest_url = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64_musl.json";
-    let manifest = String::from_utf8_lossy(&fetch(manifest_url)?).into_owned();
+    let manifest = String::from_utf8_lossy(&fetch(AGY)?).into_owned();
     let url = json_value(&manifest, "", "url").ok_or("the manifest has no url")?;
     let sum = json_value(&manifest, "", "sha512").ok_or("the manifest has no sha512")?;
     let version = json_value(&manifest, "", "version").unwrap_or_default();
@@ -370,6 +416,7 @@ fn agy() -> Result<(), String> {
     })();
     let _ = fs::remove_file(&archive);
     result?;
+    note_version("agy", &version)?;
     println!("Antigravity CLI {} installed as {} (checksum checked).", version, bin.join("agy").display());
     println!("Start it with: agy   (it shows a link to log in: open it on another device)");
     Ok(())
@@ -381,6 +428,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         Some("claude") => claude(),
         Some("agy") => agy(),
         Some("status") => status(),
+        Some("check") => check(),
         Some("remove") => remove(),
         // Run at boot when /data/dev is there.
         Some("activate") => activate(),

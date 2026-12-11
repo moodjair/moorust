@@ -101,6 +101,7 @@ pub fn keep_settings(data: &str, enable_firewall: bool) -> Result<(), String> {
         "etc/sudo.users",
         "etc/uid.last",
         "etc/desk.conf",
+        "etc/desk-remote.conf",
         "etc/TZ",
         "root/.ssh",
     ] {

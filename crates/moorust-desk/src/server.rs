@@ -23,6 +23,7 @@ mod cursors;
 mod dnd;
 mod primary;
 mod proto;
+pub(crate) mod remote;
 mod touch;
 mod workspace;
 
@@ -267,6 +268,12 @@ struct State {
     osk: osk::Osk,
     /// A Bluetooth adapter, and whether it is on.
     bluetooth: Option<bool>,
+    /// A remote viewer is connected (the indicator is shown); the indicator was clicked;
+    /// the keys (by keysym) and buttons the viewer holds down.
+    remote_on: bool,
+    remote_kick: bool,
+    remote_keys: std::collections::HashMap<u32, u32>,
+    remote_buttons: Vec<u32>,
 }
 
 struct Quiet;
@@ -1029,6 +1036,10 @@ impl State {
     fn button(&mut self, code: u32, down: bool) {
         let (x, y) = self.pointer;
         self.dirty = true;
+        // The indicator of a remote viewer takes the click that disconnects it.
+        if code == 0x110 && self.remote_banner_click(x, y, down) {
+            return;
+        }
         // During drag and drop the release drops; behind the lock the drag is given up.
         if self.dragging() {
             if !self.greeting() {
@@ -1574,6 +1585,7 @@ impl State {
             self.greeter.draw(&mut Canvas { px: &mut c.px[..(w * free) as usize], w, h: free });
             self.draw_osk(c);
             self.draw_notes(c);
+            self.draw_remote(c);
             self.draw_pointer(c);
             return;
         }
@@ -1759,6 +1771,7 @@ impl State {
         self.draw_desk_label(c);
         self.draw_notes(c);
         self.draw_drag(c);
+        self.draw_remote(c);
         self.draw_pointer(c);
     }
 
@@ -2414,6 +2427,10 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
         warm: None,
         osk: osk::Osk::default(),
         bluetooth: panel::bluetooth(),
+        remote_on: false,
+        remote_kick: false,
+        remote_keys: Default::default(),
+        remote_buttons: Vec::new(),
     };
     // Typed at the console, it is the console's root. At boot, ask who is there, unless
     // there is only an open root account.
@@ -2438,6 +2455,7 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
     state.read_night_light();
     (state.link, state.signal) = panel::link();
     let mut events = Vec::new();
+    let mut remote = remote::Remote::new();
     while !state.quit {
         let mut fds: Vec<libc::pollfd> = [listener.as_raw_fd(), display.backend().poll_fd().as_raw_fd()]
             .into_iter()
@@ -2445,6 +2463,8 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
             .chain(devices.iter().map(|d| d.file.as_raw_fd()))
             .map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 })
             .collect();
+        // The remote screen's sockets go last: the indexes above stay as they are.
+        fds.extend(remote.fds());
         // SAFETY: a valid array of pollfd of the given length.
         unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, state.wait_ms()) };
         while let Ok((stream, _)) = listener.accept() {
@@ -2465,6 +2485,22 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
         for e in events.drain(..) {
             state.last_input = Instant::now();
             state.input(e);
+        }
+        // The remote screen: what a viewer did, as if done here. No clipboard is shared
+        // while the login screen or the lock is up.
+        if std::mem::take(&mut state.remote_kick) {
+            remote.disconnect();
+        }
+        let ctx = remote::Ctx {
+            screen: (screen.0 as usize, screen.1 as usize),
+            clip: if state.greeting() { None } else { state.clip_path().map(|(p, ..)| p.into()) },
+        };
+        for action in remote.pump(&ctx) {
+            state.remote_do(action);
+        }
+        if state.remote_on != remote.connected() {
+            state.remote_on = remote.connected();
+            state.dirty = true;
         }
         // Keyboard lights follow the locks (also on keyboards plugged in later).
         if lights != (state.locked, devices.len()) {
@@ -2538,6 +2574,7 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
             // Also turns the evening schedule on and off as the clock passes its hours.
             state.read_night_light();
         }
+        let drew = state.dirty;
         if state.dirty {
             state.dirty = false;
             let mut canvas = Canvas { px: &mut back, w: screen.0, h: screen.1 };
@@ -2550,8 +2587,12 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
             output.present(&back, state.warm);
             state.send_frames();
         }
+        if drew || remote.waiting() {
+            remote.frame(&back, (screen.0 as usize, screen.1 as usize));
+        }
         display.flush_clients().map_err(|e| e.to_string())?;
     }
+    remote.shutdown();
     for mut child in state.children {
         let _ = child.kill();
         let _ = child.wait();

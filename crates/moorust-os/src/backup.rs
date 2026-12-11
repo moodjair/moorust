@@ -11,7 +11,7 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 
 /// What is kept, below `/`.
-const KEPT: [&str; 16] = [
+const KEPT: [&str; 17] = [
     "etc/passwd",
     "etc/sudo.users",
     "etc/uid.last",
@@ -24,6 +24,7 @@ const KEPT: [&str; 16] = [
     "etc/ntp.conf",
     "etc/services",
     "etc/desk.conf",
+    "etc/desk-remote.conf",
     "etc/TZ",
     "etc/pkg.list",
     "root",

@@ -7,6 +7,7 @@ pub mod dialog;
 pub mod ipc;
 pub mod keys;
 pub mod print;
+pub mod rfb;
 pub mod ui;
 pub mod uri;
 // Shared with the shell so the terminal and the programs in it agree on how many

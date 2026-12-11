@@ -19,7 +19,7 @@ const W: i32 = 660;
 const H: i32 = 480;
 const SIDE: i32 = 130;
 const LEFT: i32 = SIDE + 16;
-const PAGES: [&str; 12] = ["About", "Time", "Screen", "Network", "Bluetooth", "Sound", "Users", "Timers", "Printers", "Update", "Backup", "Power"];
+const PAGES: [&str; 13] = ["About", "Time", "Screen", "Network", "Bluetooth", "Sound", "Users", "Timers", "Printers", "Update", "Backup", "Power", "Remote"];
 /// For everybody; each user's own choice is in `~/.desk.conf`.
 pub const CONFIG: &str = "/etc/desk.conf";
 pub const BACKGROUNDS: [(&str, u32); 5] = [("Mint", 0x1f2b24), ("Blue", 0x1d2b3a), ("Purple", 0x2c2140), ("Grey", 0x2a2a2a), ("Red", 0x3a1d22)];
@@ -91,6 +91,8 @@ enum Do {
     DefaultPrinter,
     RemovePrinter,
     AddPrinter,
+    /// The remote screen: on, off, disconnect, show the password, a new one.
+    Remote(&'static str),
 }
 
 /// Answers from the network, which take seconds, arrive from threads.
@@ -216,6 +218,8 @@ pub struct Settings {
     news: Option<(Sender<PrinterNews>, Receiver<PrinterNews>)>,
     waiting: usize,
     bt: crate::bluetooth::Page,
+    /// The remote screen's password, once asked for.
+    shown: String,
 }
 
 fn side(i: usize) -> Rect {
@@ -244,6 +248,7 @@ impl Settings {
         for f in &mut self.fields {
             f.clear();
         }
+        self.shown.clear();
         self.reload();
     }
 
@@ -308,6 +313,17 @@ impl Settings {
                     self.search_printers();
                 }
                 Vec::new()
+            }
+            "Remote" => {
+                // What the desktop says about it (no password in there).
+                let status = fs::read_to_string(crate::server::remote::STATUS).unwrap_or_default();
+                let get = |key: &str| status.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix('=')).unwrap_or("").to_string();
+                vec![match get("state").as_str() {
+                    "listening" => format!("On: waiting for a viewer at {}", get("address")),
+                    "connected" => "On: a viewer is connected".into(),
+                    "error" => format!("On, but not working: {}", get("error")),
+                    _ => "Off".into(),
+                }]
             }
             "Bluetooth" => {
                 self.bt.look();
@@ -521,6 +537,27 @@ impl Settings {
                 button(&mut out, LEFT, 100, 150, "Back up", Do::Backup, ui::ACCENT);
                 button(&mut out, LEFT + 160, 100, 150, "Restore", Do::Restore, colour(self.armed.as_deref() == Some("restore")));
             }
+            "Remote" => {
+                let on = self.lines.first().is_some_and(|l| l.starts_with("On"));
+                let host = fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+                text(&mut out, 16, format!("Remote screen: {}", self.lines.first().cloned().unwrap_or_default()));
+                text(&mut out, 44, "See and control this screen from another computer (VNC).".into());
+                text(&mut out, 64, "It listens on this computer only. On the other one, run:".into());
+                text(&mut out, 88, format!("  ssh -L 5900:127.0.0.1:5900 root@{}", host.trim()));
+                text(&mut out, 108, "then open a VNC viewer at localhost:5900.".into());
+                button(&mut out, LEFT, 140, 150, if on { "Turn off" } else { "Turn on" }, Do::Remote(if on { "off" } else { "on" }), if on { ui::ACCENT } else { ui::BUTTON });
+                if self.lines.first().is_some_and(|l| l.contains("viewer is connected")) {
+                    button(&mut out, LEFT + 160, 140, 180, "Disconnect viewer", Do::Remote("disconnect"), ui::WARN);
+                }
+                button(&mut out, LEFT, 180, 150, "Show password", Do::Remote("show"), ui::BUTTON);
+                button(&mut out, LEFT + 160, 180, 150, "New password", Do::Remote("newpass"), ui::BUTTON);
+                if !self.shown.is_empty() {
+                    text(&mut out, 216, format!("Password: {}", self.shown));
+                }
+                text(&mut out, 252, "The login screen and the lock stay: the viewer".into());
+                text(&mut out, 272, "sees them and types the account password there.".into());
+                text(&mut out, 292, "A red bar on this screen shows while someone watches.".into());
+            }
             _ => {
                 text(&mut out, 16, "Press a button twice to confirm.".into());
                 for (i, (label, what)) in [("Restart", "restart"), ("Shut down", "off")].into_iter().enumerate() {
@@ -529,7 +566,7 @@ impl Settings {
             }
         }
         // Changing the system takes an administrator's own password.
-        if !admin::am_root() && matches!(PAGES[self.page], "Time" | "Network" | "Bluetooth" | "Users" | "Timers" | "Printers") {
+        if !admin::am_root() && matches!(PAGES[self.page], "Time" | "Network" | "Bluetooth" | "Users" | "Timers" | "Printers" | "Remote") {
             field(&mut out, H - 72, "Your password", MINE, true);
         }
         out
@@ -832,6 +869,22 @@ impl Settings {
                 if let Some(note) = self.bt.act(act, &mine) {
                     self.message = note;
                 }
+            }
+            Do::Remote(what) => {
+                let args: &[&str] = match what {
+                    "show" => &["/bin/desk", "remote", "password"],
+                    "newpass" => &["/bin/desk", "remote", "password", "new"],
+                    other => &["/bin/desk", "remote", other],
+                };
+                let r = as_root(&mine, args, "");
+                if matches!(what, "show" | "newpass") {
+                    self.shown = r.clone().unwrap_or_default();
+                    self.message = r.err().unwrap_or_else(|| if what == "show" { "type it into the viewer".into() } else { "new password: viewers must use it".into() });
+                    return;
+                }
+                // The desktop notices the change within a second.
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                self.report(r.map(|_| String::new()), if what == "on" { "on: waiting for a viewer" } else { "done" });
             }
             Do::Power(how) => {
                 if self.armed.as_deref() != Some(how) {

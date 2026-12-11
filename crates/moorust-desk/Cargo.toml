@@ -23,3 +23,5 @@ symphonia = { version = "0.6", default-features = false, features = ["mp3", "ogg
 hayro = "0.10"
 # IPP to printers is HTTP (and HTTPS for ipps://).
 moorust-fetch = { path = "../moorust-fetch" }
+des = "0.8"
+miniz_oxide = { version = "0.8", default-features = false }

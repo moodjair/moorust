@@ -33,7 +33,7 @@ mod term;
 mod viewer;
 mod warnings;
 
-use moorust_desk::{app, canvas, clip, dialog, ipc, keys, ui};
+use moorust_desk::{app, canvas, clip, dialog, ipc, keys, rfb, ui};
 
 use std::process::Command;
 
@@ -57,6 +57,7 @@ fn run() -> Result<(), String> {
         // Run for the user by the desktop: things it does from the panel and the desktop menu.
         Some("set-setting") if args.len() == 3 => settings::save_setting(&args[1], &args[2]),
         Some("new-folder") => files::new_folder_in_home(),
+        Some("remote") => server::remote::command(&args[1..]),
         Some("open") => ipc::open_remote(&args[1..]),
         Some("save-png") => screenshot::save(&args[1..]),
         Some("network") => app::run(&mut network::Network::new()),
@@ -73,7 +74,7 @@ fn run() -> Result<(), String> {
         Some("addon") => addons::command(&args[1..]),
         Some("app") => apps::run(&args[1..]),
         Some("-h" | "--help") => {
-            println!("usage: desk [COMMAND...]   start the desktop, with a terminal window per COMMAND\n       desk files|edit|calc|settings|browser [PATH or URL]  open an application on it\n       desk chromium|chrome [URL]  open an add-on browser\n       desk addon install NAME | remove NAME  add-ons, as Software does\n       desk logs [NAME]  read the system logs (wifi, kernel, sshd, timers, a service...)\n       desk term [COMMAND]  open a terminal window on a running desktop\nLeave with the menu or Ctrl+Alt+Backspace.");
+            println!("usage: desk [COMMAND...]   start the desktop, with a terminal window per COMMAND\n       desk files|edit|calc|settings|browser [PATH or URL]  open an application on it\n       desk chromium|chrome [URL]  open an add-on browser\n       desk addon install NAME | remove NAME  add-ons, as Software does\n       desk logs [NAME]  read the system logs (wifi, kernel, sshd, timers, a service...)\n       desk term [COMMAND]  open a terminal window on a running desktop\n       desk remote on|off|status|password [new]|disconnect  the remote screen (VNC, through ssh -L)\nLeave with the menu or Ctrl+Alt+Backspace.");
             Ok(())
         }
         _ => {

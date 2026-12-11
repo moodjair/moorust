@@ -1636,9 +1636,11 @@ dependencies = [
 name = "moorust-desk"
 version = "0.1.0"
 dependencies = [
+ "des 0.8.1",
  "drm",
  "hayro",
  "libc",
+ "miniz_oxide 0.8.9",
  "moorust-fetch",
  "moorust-picture",
  "moorust-sound",

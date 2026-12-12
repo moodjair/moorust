@@ -100,7 +100,7 @@ fn base_has(dependency: &str) -> bool {
 }
 
 /// What Alpine's signed index says is needed for the usual tools and the `extra` ones.
-fn plan(extra: &[String]) -> Result<Vec<apk::Package>, String> {
+fn plan(base: &[&str], extra: &[String]) -> Result<Vec<apk::Package>, String> {
     let mut packages = Vec::new();
     for repo in ["main", "community"] {
         let base = format!("{}/{}/x86_64", mirror(), repo);
@@ -109,16 +109,30 @@ fn plan(extra: &[String]) -> Result<Vec<apk::Package>, String> {
         packages.extend(apk::parse_index(&text, &base));
     }
     let index = apk::Index::new(packages);
-    let mut wanted: Vec<&str> = DEFAULT.to_vec();
+    let mut wanted: Vec<&str> = base.to_vec();
     wanted.extend(extra.iter().map(String::as_str));
     index.resolve(&wanted, &base_has)
 }
 
 fn install(extra: &[String]) -> Result<(), String> {
+    install_packages(&DEFAULT, extra, 0)?;
+    println!("Ready. Open a new terminal (or run: . /etc/profile), then for example:");
+    println!("  python3 -m venv ~/venv && ~/venv/bin/pip install requests");
+    println!("  git --version; node --version");
+    println!("Claude Code: moorust dev claude.  Antigravity CLI: moorust dev agy");
+    Ok(())
+}
+
+/// Resolve `base` and `extra` against Alpine's signed index and unpack what is missing.
+/// `need` is the free space (bytes) the installed files are expected to take.
+fn install_packages(base: &[&str], extra: &[String], need: u64) -> Result<(), String> {
     let root = root();
     mkdirs(&root.join("lib"))?;
     mkdirs(&root.join("bin"))?;
-    let plan = plan(extra)?;
+    if need > 0 {
+        check_space(&root, need)?;
+    }
+    let plan = plan(base, extra)?;
     let have = installed();
     let todo: Vec<&apk::Package> = plan.iter().filter(|p| !have.iter().any(|(n, v)| *n == p.name && *v == p.version)).collect();
     let size: u64 = todo.iter().map(|p| p.size).sum();
@@ -136,12 +150,91 @@ fn install(extra: &[String]) -> Result<(), String> {
     }
     link_into_usr(&root)?;
     rewrite_shebangs(&root.join("usr/bin"));
-    activate()?;
-    println!("Ready. Open a new terminal (or run: . /etc/profile), then for example:");
-    println!("  python3 -m venv ~/venv && ~/venv/bin/pip install requests");
-    println!("  git --version; node --version");
-    println!("Claude Code: moorust dev claude.  Antigravity CLI: moorust dev agy");
-    Ok(())
+    activate()
+}
+
+/// Free bytes on the filesystem that holds `path`.
+fn free_bytes(path: &Path) -> Option<u64> {
+    let c = std::ffi::CString::new(path.to_str()?).ok()?;
+    // SAFETY: statvfs fills a zeroed struct through a valid pointer.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    (unsafe { libc::statvfs(c.as_ptr(), &mut st) } == 0).then(|| st.f_bavail as u64 * st.f_frsize as u64)
+}
+
+fn check_space(root: &Path, need: u64) -> Result<(), String> {
+    match free_bytes(root) {
+        Some(free) if free < need => {
+            Err(format!("{} needs {} MB free, only {} MB are available there (a data disk: moorust usb-data)", root.display(), need >> 20, free >> 20))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// A language toolchain from Alpine: what to install, how much room and memory it wants.
+struct Toolchain {
+    name: &'static str,
+    packages: &'static [&'static str],
+    /// Bytes on disk once unpacked, with some room to spare.
+    disk: u64,
+    /// RAM (kB, as /proc/meminfo says) below which it is refused; 0 for no check.
+    memory_kb: u64,
+    hint: &'static str,
+}
+
+const TOOLCHAINS: [Toolchain; 2] = [
+    Toolchain {
+        name: "go",
+        packages: &["go", "ca-certificates-bundle"],
+        disk: 700 << 20,
+        memory_kb: 0,
+        hint: "  mkdir hello && cd hello && go mod init hello\n  CGO_ENABLED=0 go build   (static: no gcc needed)",
+    },
+    Toolchain {
+        name: "rust",
+        packages: &["rust", "cargo", "gcc", "musl-dev", "binutils", "ca-certificates-bundle"],
+        disk: 2000 << 20,
+        // rustc itself wants about 1 GB while it compiles.
+        memory_kb: 1_900_000,
+        hint: "  cargo new hello && cd hello && cargo build   (set CARGO_HOME and the project on /data: ~ is RAM)",
+    },
+];
+
+fn toolchain_by_name(name: &str) -> Option<&'static Toolchain> {
+    TOOLCHAINS.iter().find(|t| t.name == name)
+}
+
+fn mem_total_kb() -> Option<u64> {
+    fs::read_to_string("/proc/meminfo").ok()?.lines().find_map(|l| l.strip_prefix("MemTotal:")?.split_whitespace().next()?.parse().ok())
+}
+
+fn toolchain(args: &[String]) -> Result<(), String> {
+    let usage = "usage: moorust toolchain install go|rust   |   moorust toolchain list";
+    match args.first().map(String::as_str) {
+        Some("list") | None => {
+            let have = installed();
+            for t in &TOOLCHAINS {
+                let version = have.iter().find(|(n, _)| n == t.packages[0]).map(|(_, v)| v.as_str());
+                println!("{:<6} {:<14} needs {} MB of disk{}", t.name, version.map_or("not installed".to_string(), |v| v.to_string()), t.disk >> 20,
+                    if t.memory_kb > 0 { format!(", {} GB RAM", t.memory_kb.div_ceil(1_000_000)) } else { String::new() });
+            }
+            Ok(())
+        }
+        Some("install") => {
+            let Some(t) = args.get(1).and_then(|n| toolchain_by_name(n)) else { return Err(usage.into()) };
+            if let Some(kb) = mem_total_kb().filter(|&kb| t.memory_kb > 0 && kb < t.memory_kb) {
+                return Err(format!("{} needs about {} GB of RAM to compile, this machine has {} MB", t.name, t.memory_kb.div_ceil(1_000_000), kb >> 10));
+            }
+            install_packages(t.packages, &[], t.disk)?;
+            println!("{} is ready. Open a new terminal (or run: . /etc/profile), then for example:", t.name);
+            println!("{}", t.hint);
+            Ok(())
+        }
+        _ => Err(usage.into()),
+    }
+}
+
+pub fn run_toolchain(args: &[String]) -> Result<(), String> {
+    toolchain(args)
 }
 
 /// Unpack a package's data tar into the tree, keeping links and modes.
@@ -280,7 +373,7 @@ fn status() -> Result<(), String> {
         return Ok(());
     }
     println!("{}: {} packages, {} MB, shown at /usr: {}", root.display(), have.len(), du(&root) >> 20, if overlay_on_usr() { "yes" } else { "no" });
-    for name in ["python3", "py3-pip", "git", "bash", "nodejs", "npm"] {
+    for name in ["python3", "py3-pip", "git", "bash", "nodejs", "npm", "go", "rust", "cargo"] {
         if let Some((_, v)) = have.iter().find(|(n, _)| n == name) {
             println!("  {:8} {}", name, v);
         }
@@ -345,7 +438,7 @@ fn check() -> Result<(), String> {
     let noted = |tool: &str| fs::read_to_string(root.join("lib").join(format!("{}-version", tool))).unwrap_or_default();
     let have = installed();
     if !have.is_empty() {
-        let newer = plan(&[])?.iter().filter(|p| !have.iter().any(|(n, v)| *n == p.name && *v == p.version)).count();
+        let newer = plan(&DEFAULT, &[])?.iter().filter(|p| !have.iter().any(|(n, v)| *n == p.name && *v == p.version)).count();
         if newer > 0 {
             println!("update devtools {} packages", newer);
         }
@@ -460,6 +553,28 @@ mod tests {
         assert_eq!(fs::read_link(root.join("usr/bin/bash")).unwrap(), root.join("bin/bash"));
         assert_eq!(fs::read_link(root.join("usr/bin/env")).unwrap(), Path::new("/bin/env"));
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn toolchains_are_known_and_sized() {
+        assert!(toolchain_by_name("go").is_some() && toolchain_by_name("rust").is_some() && toolchain_by_name("java").is_none());
+        for t in &TOOLCHAINS {
+            assert_eq!(t.packages.last(), Some(&"ca-certificates-bundle"));
+            assert!(t.disk >= 300 << 20);
+        }
+        // Go builds static programs and does not need the C toolchain, Rust does.
+        assert!(!toolchain_by_name("go").unwrap().packages.contains(&"gcc"));
+        assert!(toolchain_by_name("rust").unwrap().packages.contains(&"gcc"));
+        assert!(toolchain(&["install".into(), "java".into()]).is_err());
+    }
+
+    #[test]
+    fn too_little_room_is_refused_before_downloading() {
+        let dir = std::env::temp_dir();
+        assert!(free_bytes(&dir).is_some());
+        let err = check_space(&dir, u64::MAX).unwrap_err();
+        assert!(err.contains("MB free"), "{}", err);
+        assert!(check_space(&dir, 1).is_ok());
     }
 
     #[test]

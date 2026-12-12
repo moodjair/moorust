@@ -28,6 +28,7 @@ const USAGE: &str = "usage:
   moorust usb-data [DISK] [--yes]        live USB: use the free space for persistent data
   moorust pkg list|install|remove|info  extra programs (rg, fd, bat, ...)
   moorust dev install|claude|agy|status  Python, git, Node.js, Claude Code, Antigravity CLI
+  moorust toolchain install go|rust      Go or Rust (Alpine packages, checked) in /data/dev
   moorust backup FILE                    save accounts, settings and personal files (encrypted once a key exists)
   moorust restore FILE [--passphrase-stdin]   put them back
   moorust autobackup status|run|list|verify|restore|set   scheduled backups to a stick or folder
@@ -68,6 +69,7 @@ fn main() {
         },
         Some("pkg") => pkg::run(rest),
         Some("dev") => dev::run(rest),
+        Some("toolchain") => dev::run_toolchain(rest),
         Some("curl") => curl::run(rest),
         Some("disk") => diskmgr::run(rest),
         Some("swap") => moorust_health::swap::command(rest),

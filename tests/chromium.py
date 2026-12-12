@@ -163,8 +163,8 @@ def chromium():
         screen('software-installed')
         key('alt-f4', wait=2 * SLOW)
         vm.run('rm %s/Downloads/moorust-chromium.tar.gz' % home)
-        out = vm.run('ls /data')
-        check('no staging is left behind', 'addon' not in out, out)
+        out = vm.run('ls -A /data')
+        check('no staging is left behind', '.addon-new' not in out, out)
         key('meta_l', wait=1 * SLOW)
         screen('menu-with')
         key('esc')
@@ -186,8 +186,11 @@ def chromium():
         check('the page may start sound', reported('audio=started', 20), str(reports))
         time.sleep(5 * SLOW)
         # Downloads: an archive opened by address goes to the user's folder.
+        vm.run('echo unduhan-berhasil > /run/chromium/1000/hello.zip && chown 1000:1000 /run/chromium/1000/hello.zip')
         key('ctrl-l', wait=0.5 * SLOW)
-        type_text('%s/hello.zip\n' % host.replace('http://', ''), 6 * SLOW)
+        # From a file, not the test's web server: Chromium makes an HTTP download wait for a click
+        # on Keep in its own bubble ("Unconfirmed ... .crdownload"), which says nothing about us.
+        type_text('file:///tmp/hello.zip\n', 6 * SLOW)
         expect(vm, 'download into the user folder', 'cat %s/Downloads/hello.zip' % home, 'unduhan-berhasil', 60 * SLOW)
         out = vm.run('ls -ldn %s/Downloads' % home)
         check('the first launch made Downloads the user\'s', ' 1000 ' in out, out)

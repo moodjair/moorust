@@ -246,6 +246,50 @@ impl Server {
         a
     }
 
+    /// A PPD for a queue: libcups's `cupsGetPPD` (what Chromium reads the printer's paper,
+    /// colour and two-sided choices from) fetches `/printers/NAME.ppd`.
+    fn ppd(&self, name: &str) -> Option<String> {
+        let (name, real) = self.queue(name)?;
+        let info = real.as_deref().and_then(|u| self.info(&name, u));
+        let color = info.as_ref().is_none_or(|i| i.color());
+        let duplex = info.as_ref().is_some_and(|i| i.duplex());
+        let letter = info.as_ref().and_then(|i| i.media_default()).is_some_and(|m| m.starts_with("na_"));
+        let sizes = [("A4", 595, 842), ("Letter", 612, 792), ("Legal", 612, 1008), ("A5", 420, 595)];
+        let default = if letter { "Letter" } else { "A4" };
+        let mut p = String::new();
+        p.push_str("*PPD-Adobe: \"4.3\"\n*FormatVersion: \"4.3\"\n*FileVersion: \"1.0\"\n*LanguageVersion: English\n*LanguageEncoding: ISOLatin1\n*PCFileName: \"moorust.ppd\"\n*Manufacturer: \"MooRust\"\n*Product: \"(Queue)\"\n");
+        let model: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || " -_.".contains(*c)).collect();
+        p.push_str(&format!("*ModelName: \"{0}\"\n*ShortNickName: \"{0}\"\n*NickName: \"{0}\"\n", model));
+        p.push_str("*PSVersion: \"(3010.000) 0\"\n*LanguageLevel: \"3\"\n");
+        p.push_str(&format!("*ColorDevice: {}\n*DefaultColorSpace: {}\n", if color { "True" } else { "False" }, if color { "RGB" } else { "Gray" }));
+        p.push_str("*FileSystem: False\n*Throughput: \"1\"\n*LandscapeOrientation: Plus90\n*TTRasterizer: Type42\n*cupsVersion: 2.4\n*cupsFilter: \"application/vnd.cups-pdf 0 -\"\n");
+        p.push_str(&format!("*OpenUI *PageSize/Media Size: PickOne\n*OrderDependency: 10 AnySetup *PageSize\n*DefaultPageSize: {}\n", default));
+        for (n, w, h) in sizes {
+            p.push_str(&format!("*PageSize {0}/{0}: \"<</PageSize[{1} {2}]>>setpagedevice\"\n", n, w, h));
+        }
+        p.push_str("*CloseUI: *PageSize\n");
+        p.push_str(&format!("*OpenUI *PageRegion/Media Size: PickOne\n*OrderDependency: 10 AnySetup *PageRegion\n*DefaultPageRegion: {}\n", default));
+        for (n, w, h) in sizes {
+            p.push_str(&format!("*PageRegion {0}/{0}: \"<</PageSize[{1} {2}]>>setpagedevice\"\n", n, w, h));
+        }
+        p.push_str("*CloseUI: *PageRegion\n");
+        p.push_str(&format!("*DefaultImageableArea: {}\n", default));
+        for (n, w, h) in sizes {
+            p.push_str(&format!("*ImageableArea {0}/{0}: \"0 0 {1} {2}\"\n", n, w, h));
+        }
+        p.push_str(&format!("*DefaultPaperDimension: {}\n", default));
+        for (n, w, h) in sizes {
+            p.push_str(&format!("*PaperDimension {0}/{0}: \"{1} {2}\"\n", n, w, h));
+        }
+        if duplex {
+            p.push_str("*OpenUI *Duplex/2-Sided Printing: PickOne\n*OrderDependency: 10 AnySetup *Duplex\n*DefaultDuplex: None\n*Duplex None/Off: \"<</Duplex false>>setpagedevice\"\n*Duplex DuplexNoTumble/Long Edge: \"<</Duplex true/Tumble false>>setpagedevice\"\n*Duplex DuplexTumble/Short Edge: \"<</Duplex true/Tumble true>>setpagedevice\"\n*CloseUI: *Duplex\n");
+        }
+        if color {
+            p.push_str("*OpenUI *ColorModel/Color Mode: PickOne\n*OrderDependency: 10 AnySetup *ColorModel\n*DefaultColorModel: RGB\n*ColorModel Gray/Grayscale: \"<</cupsColorSpace 0>>setpagedevice\"\n*ColorModel RGB/Color: \"<</cupsColorSpace 1>>setpagedevice\"\n*CloseUI: *ColorModel\n");
+        }
+        Some(p)
+    }
+
     fn job_attributes(&self, id: i32, j: &JobRecord) -> Vec<Attribute> {
         vec![
             int("job-id", id),
@@ -431,11 +475,15 @@ fn choices(request: &Message) -> job::Choices {
     if let Some(n) = request.int("copies").filter(|n| (1..=999).contains(n)) {
         c.copies = n as u32;
     }
-    c.duplex = request.text("sides").is_some_and(|s| s.starts_with("two-sided"));
+    c.duplex = request.text("sides").is_some_and(|s| s.starts_with("two-sided")) || request.text("Duplex").is_some_and(|s| s.starts_with("Duplex"));
     c.color = match request.text("print-color-mode") {
         Some("monochrome") => Some(false),
         Some("color") => Some(true),
-        _ => None,
+        _ => match request.text("ColorModel") {
+            Some("Gray") => Some(false),
+            Some("RGB") => Some(true),
+            _ => None,
+        },
     };
     c.media = request.text("media").filter(|m| !m.is_empty()).map(String::from);
     if let Some(a) = request.get("page-ranges") {
@@ -545,6 +593,13 @@ fn connection(server: &Server, stream: UnixStream) {
                 Ok(m) => respond(out, "200 OK", "application/ipp", &server.handle(&m, &req.path).encode(), req.keep),
                 Err(_) => respond(out, "400 Bad Request", "text/plain", b"not IPP\n", false),
             },
+            "GET" | "HEAD" if req.path.starts_with("/printers/") && req.path.ends_with(".ppd") => {
+                let name = req.path["/printers/".len()..req.path.len() - 4].to_string();
+                match server.ppd(&name) {
+                    Some(p) => respond(out, "200 OK", "application/vnd.cups-ppd", if req.method == "GET" { p.as_bytes() } else { b"" }, req.keep),
+                    None => respond(out, "404 Not Found", "text/plain", b"no such printer\n", req.keep),
+                }
+            }
             "OPTIONS" => respond(out, "200 OK", "text/plain", b"", req.keep),
             _ => respond(out, "405 Method Not Allowed", "text/plain", b"IPP only\n", req.keep),
         };
@@ -745,6 +800,15 @@ mod tests {
         let c = choices(&r);
         assert_eq!((c.copies, c.duplex, c.color, c.pages.clone(), c.media.as_deref()), (3, true, Some(false), vec![(2, 4)], Some("iso_a4_210x297mm")));
         assert_eq!(choices(&request(ipp::PRINT_JOB, "x")), job::Choices::default());
+    }
+
+    #[test]
+    fn a_queue_has_a_ppd_with_paper_sizes() {
+        let _g = with_printers("");
+        let s = Server::new("/tmp");
+        let ppd = s.ppd(PDF_QUEUE).unwrap();
+        assert!(ppd.starts_with("*PPD-Adobe: \"4.3\"") && ppd.contains("*PageSize A4/A4") && ppd.contains("*ModelName: \"Save-as-PDF\""));
+        assert!(s.ppd("nothing").is_none());
     }
 
     #[test]

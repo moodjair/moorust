@@ -459,6 +459,7 @@ sudo desk addon install chromium moorust-chromium.tar.gz   # atau: sudo tar -xzf
 - Gambar dengan CPU lewat `wl_shm` (`--disable-gpu`; driver Mesa tidak disertakan).
 - Profil di `/data/chromium-profile/NAMA` dan `/data/chrome-profile/NAMA` (ikut `moorust backup`), unduhan di `~/Downloads` (sesi root: `/data/downloads`). Di dalamnya hanya folder Downloads milik user yang terlihat, jadi berkas yang akan diunggah harus ditaruh di situ.
 - RAM: sediakan setidaknya 2 GB bebas. Tanpa disk permanen, `/data` ada di RAM.
+- **Mencetak**: browser (dan OnlyOffice) memakai libcups, dan menemukan server CUPS buatan MooRust di soket `/run/cups/cups.sock` di dalam filesystem-nya (`CUPS_SERVER`; dijalankan oleh `desk` selama programnya hidup, sebagai user yang sama, kode di `crates/moorust-desk/src/print/cups.rs`). Setiap printer yang disimpan dengan `print add` (atau Printers di Settings) muncul sebagai antrean dengan nama yang sama; dokumen PDF dari dialog cetak diteruskan lewat jalur cetak MooRust sendiri (PDF apa adanya, atau digambar ulang bagi printer yang tidak membaca PDF). Antrean tambahan **Save-as-PDF** menyimpan dokumen ke Downloads (cadangan bila tidak ada printer). Hanya operasi IPP yang dipakai libcups yang ada; tanpa login, tanpa PPD, tanpa mengelola antrean. Printer yang hanya ditemukan di jaringan tapi belum disimpan tidak ditawarkan. Diuji dengan printer palsu (`tests/ipp_printer.py`), `lp` dan libcups asli; printer fisik belum dicoba.
 
 ### Program lain di Software
 

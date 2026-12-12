@@ -236,6 +236,12 @@ pub fn run(browser: Browser, url: Option<&str>) -> Result<(), String> {
     std::fs::write(at("/run/group"), groups).map_err(|e| e.to_string())?;
     mount(&at("/run/group"), &at("/etc/group"), "none", libc::MS_BIND)?;
 
+    // Printing: libcups finds a server at this socket, kept by a helper that ends with the
+    // browser. Without it the browser can still save a page as PDF itself.
+    if let Err(e) = moorust_desk::print::cups::start(&at(moorust_desk::print::cups::SOCKET_IN), uid, gid, &downloads) {
+        eprintln!("desk: {}: no printing: {}", command, e);
+    }
+
     // A root session's socket is closed to nobody: connect now and pass the connection on.
     let socket = std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| crate::session::SOCKET.into());
     let mut passed = None;
@@ -264,7 +270,7 @@ pub fn run(browser: Browser, url: Option<&str>) -> Result<(), String> {
     }
     first_settings();
     let mut c = Command::new(browser.program());
-    c.env_clear().env("HOME", HOME).env("USER", &name).env("LOGNAME", &name).env("PATH", "/usr/bin:/bin").env("LANG", "C.UTF-8").env("XDG_RUNTIME_DIR", "/tmp");
+    c.env_clear().env("HOME", HOME).env("USER", &name).env("LOGNAME", &name).env("PATH", "/usr/bin:/bin").env("LANG", "C.UTF-8").env("XDG_RUNTIME_DIR", "/tmp").env("CUPS_SERVER", moorust_desk::print::cups::SOCKET_IN);
     match passed {
         Some(fd) => c.env("WAYLAND_SOCKET", fd.to_string()),
         None => c.env("WAYLAND_DISPLAY", "/run/wayland-0"),

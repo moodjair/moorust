@@ -9,11 +9,13 @@
 //! - `ipp`: the IPP message format; `client`: sending it over HTTP
 //! - `job`: turning a file into something the printer takes
 //! - `pdfwrite`: text to PDF; `raster`: PWG and Apple raster
+//! - `cups`: a CUPS-compatible server for the programs in their own Debian
 //! - `conf`: `/etc/printers.conf`; `cli`: the `print` command
 
 pub mod cli;
 pub mod client;
 pub mod conf;
+pub mod cups;
 pub mod ipp;
 pub mod job;
 pub mod mdns;

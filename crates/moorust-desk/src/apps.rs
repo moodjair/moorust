@@ -110,7 +110,7 @@ pub const APPS: [App; 5] = [
         about: "Office documents, from onlyoffice.com (AGPL). About 1.8 GB",
         group: "Office",
         need: 2800,
-        packages: &["onlyoffice-desktopeditors", "xwayland", "openbox"],
+        packages: &["onlyoffice-desktopeditors", "xwayland", "openbox", "libcups2"],
         // Ascensio System, E09C A29F 6E17 8040 EF22 B409 8320 CA65 CB2D E8E5.
         source: Source::Repository { line: "https://download.onlyoffice.com/repo/debian squeeze main", key: include_str!("../../../scripts/keys/onlyoffice.asc") },
         program: "/usr/local/bin/moorust-x11",
@@ -567,10 +567,15 @@ pub fn run(args: &[String]) -> Result<(), String> {
     groups.push_str(&format!("audio:x:{}:\n", audio));
     fs::write(at("/run/group"), groups).map_err(|e| e.to_string())?;
     mount(&at("/run/group"), &at("/etc/group"), "none", libc::MS_BIND)?;
+    // Printing: the programs' libcups finds a server at this socket (see print/cups.rs).
+    let downloads = if session_uid == 0 { home.clone() } else { format!("{}/Downloads", home) };
     if session_uid != 0 {
-        if let Err(e) = crate::chromium::user_folder(&format!("{}/Downloads", home), uid, gid) {
+        if let Err(e) = crate::chromium::user_folder(&downloads, uid, gid) {
             eprintln!("desk: {}: {}", app.name, e);
         }
+    }
+    if let Err(e) = moorust_desk::print::cups::start(&at(moorust_desk::print::cups::SOCKET_IN), uid, gid, &downloads) {
+        eprintln!("desk: {}: no printing: {}", app.name, e);
     }
     let socket = std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| crate::session::SOCKET.into());
     let mut passed = None;
@@ -605,7 +610,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     let mut c = Command::new(line.first().ok_or("nothing to start")?);
     c.args(&line[1..]);
-    c.env_clear().env("HOME", &home).env("USER", &name).env("LOGNAME", &name).env("PATH", "/usr/local/bin:/usr/bin:/bin").env("LANG", "C.UTF-8").env("XDG_RUNTIME_DIR", "/tmp").env("XDG_SESSION_TYPE", "wayland");
+    c.env_clear().env("HOME", &home).env("USER", &name).env("LOGNAME", &name).env("PATH", "/usr/local/bin:/usr/bin:/bin").env("LANG", "C.UTF-8").env("XDG_RUNTIME_DIR", "/tmp").env("XDG_SESSION_TYPE", "wayland").env("CUPS_SERVER", moorust_desk::print::cups::SOCKET_IN);
     // There is no FUSE: AppImages unpack themselves instead.
     c.env("APPIMAGE_EXTRACT_AND_RUN", "1");
     c.envs(app.env.iter().copied());

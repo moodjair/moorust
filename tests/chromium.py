@@ -17,6 +17,7 @@ import time
 import urllib.parse
 
 from common import ROOT, check, finish
+from ipp_printer import Printer
 from desktop import INITRD, WORK, click, expect, heard_tone, key, machine, screen, type_text, until
 
 BUNDLE = ROOT + '/build/moorust-chromium.tar.gz'
@@ -113,6 +114,8 @@ def chromium():
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), functools.partial(Site, directory=web))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     host = 'http://10.0.2.2:%d' % server.server_port
+    # A network printer that prints nothing: the guest reaches it through the host's loopback.
+    printer = Printer()
 
     heard = WORK + '/heard.wav'
     vm = machine(INITRD, 'console=tty0 console=ttyS0', [
@@ -133,6 +136,7 @@ def chromium():
         type_text('rahasia123\n', 4)
         expect(vm, 'login opens a session', 'ls /run/user/1000', 'desk.sock')
         home = '/data/home/budi'
+        vm.run('print add fake ipp://10.0.2.2:%d/ipp/print && print default fake' % printer.port)
         key('meta_l', wait=1 * SLOW)
         screen('menu-without')
         key('esc')
@@ -188,6 +192,16 @@ def chromium():
         out = vm.run('ls -ldn %s/Downloads' % home)
         check('the first launch made Downloads the user\'s', ' 1000 ' in out, out)
         screen('download')
+        # Printing: the browser's print dialog finds the printer saved with `print add`
+        # through the CUPS server MooRust offers it, and the PDF reaches the printer.
+        key('ctrl-p', wait=20 * SLOW)
+        screen('print-preview')
+        key('ret', wait=15 * SLOW)
+        end = time.time() + 60 * SLOW
+        while not printer.jobs and time.time() < end:
+            time.sleep(1)
+        check('Chromium prints to the saved printer', printer.jobs and printer.jobs[0][2].startswith(b'%PDF'),
+              str(printer.requests) + vm.run('tail -20 /tmp/desk.log'))
         # The window's own menu is an xdg popup.
         key('alt-f', wait=3 * SLOW)
         screen('popup')
@@ -220,6 +234,7 @@ def chromium():
     finally:
         vm.kill()
         server.shutdown()
+        printer.close()
     check('its tone reaches the sound card', heard_tone(heard, 1000))
 
 

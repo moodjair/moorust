@@ -45,6 +45,7 @@ fn run() -> Result<(), String> {
     }
     match args.first().map(String::as_str) {
         Some("print") => moorust_desk::print::cli::run(&args[1..]),
+        Some("cups-bridge") => moorust_desk::print::cups::bridge(args.get(1).map_or(".", String::as_str), args.get(2).map(String::as_str)),
         Some("print-dialog") => printdlg::run(&args[1..]),
         Some("term") => term::run(args.get(1).map(String::as_str)),
         Some("files") => app::run(&mut files::Files::new(args.get(1).map(String::as_str))),

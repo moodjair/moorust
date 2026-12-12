@@ -68,7 +68,8 @@
     - `crates/moorust-sh/src/shell.rs` (3,179 LOC)
     - `crates/moorust-desk/src/server.rs` (2,676 LOC)
     - `crates/moorust-desk/src/files.rs` (2,113 LOC)
-  - [ ] Enable lightweight **automatic CI on push / PR** in `.github/workflows/ci.yml` (fast job: `cargo clippy`, `cargo test --workspace --target x86_64-unknown-linux-musl`, `cargo audit` / `deny`), keeping heavy full QEMU/ISO runs as `workflow_dispatch` or nightly.
+  - [ ] Enable lightweight **automatic CI on push / PR** in `.github/workflows/ci.yml` (fast job: `cargo clippy`, `cargo test --workspace --target x86_64-unknown-linux-musl`, `cargo-deny` for license & RUSTSEC advisory checks), keeping heavy full QEMU/ISO runs as `workflow_dispatch` or nightly.
+  - [ ] Add a **Binary & ISO Size Budget Guard** in CI (fail or warn if initramfs/ISO regresses significantly beyond the ~39 MB CLI / ~66 MB GUI footprint) and generate a release **SBOM** (`CycloneDX` / `SPDX`).
 
 ---
 
@@ -97,7 +98,10 @@
   - [ ] **Window management:** Edge snapping / half-screen & quarter-screen tiling (`Super+Left/Right/Up/Down`), visual `Alt+Tab` switcher overlay with window list/previews, minimize/maximize animations or crisp state transitions.
   - [ ] **Notification Center:** Toast popups with action buttons, notification history drawer in panel, and Do Not Disturb toggle (unifying `warnings.rs` health alerts, battery, USB mount, update available, backup status).
   - [ ] **Icon system:** Lightweight vector/pixel icon set for panel, launcher categories, file types, and status indicators (WiFi signal bars, battery percentage/charging, volume level, Bluetooth state, keyboard layout).
-  - [ ] **File Manager (`files.rs`) upgrades:** Trash / Recycle Bin (`~/.local/share/Trash`), image thumbnails via `moorust-picture`, archive extract/compress context menu, USB/external drive sidebar with safe-eject button, MIME file associations (`Open With...`).
+  - [ ] **File Manager (`files.rs`) & Removable Media upgrades:** Trash / Recycle Bin (`~/.local/share/Trash`), image thumbnails via `moorust-picture`, archive extract/compress context menu, **USB/SD automount** (exFAT/NTFS3/FAT32/ext4 with proper user ownership, toast notification, and safe-eject in sidebar), **Android MTP** file transfer support, and MIME file associations (`Open With...`).
+  - [ ] **Touchpad & Pointer Ergonomics (`input.rs` + Settings → Input):** Tap-to-click, natural scrolling, two-finger scroll & right-click, palm rejection, and mouse/touchpad speed & acceleration controls.
+  - [ ] **Video Calls & Browser Media Readiness:** Clean `/dev/video*` webcam permissions, microphone routing (including Bluetooth HFP), and **Wayland screen sharing** (`wlr-screencopy` / minimal `xdg-desktop-portal` bridge) so Google Meet, Zoom, and Discord work smoothly in Chromium/Chrome.
+  - [ ] **Desktop Accessibility (A11y):** Full keyboard navigation (`Tab`/`Shift+Tab`/`Enter`/`Space`/arrows) across all native `moorust-desk` apps & menus, independent **Large Text** toggle, and **Reduced Motion** option.
   - [ ] **Audio Mixing & Routing (`moorust-sound`):** Add a lightweight pure-Rust audio mixer/routing daemon (so multiple apps can play audio simultaneously without exclusive ALSA locking) with per-app volume and seamless output switching (Speakers / HDMI / USB DAC / Bluetooth A2DP + HFP mic).
   - [ ] **Polished Utilities:** Interactive region screenshot tool (`PrintScreen` / `Super+Shift+S` → save/copy to clipboard), Lock screen with clock + media/battery status, System Monitor GUI app (CPU/RAM/disk/network graphs + process kill).
 
@@ -111,6 +115,7 @@
   - [ ] **Display brightness:** Backlight control via `/sys/class/backlight/*` (keyboard brightness keys + panel slider + Settings → Power).
   - [ ] **Battery & Thermal:** Accurate multi-battery reporting, low-battery warning & safe auto-suspend/poweroff threshold, CPU governor / power profiles (`powersave` / `schedutil` / `performance` via `/sys/devices/system/cpu/cpu*/cpufreq`).
   - [ ] **Hardware Watchdog:** Open & pet `/dev/watchdog` during boot/runtime (when driver present) so A/B updates auto-reboot and roll back even if a new kernel/init hangs completely.
+  - [ ] **GRUB Rescue / Recovery Mode (`moorust.rescue`):** Add a dedicated safe-mode boot entry that skips `desk`/router/user services and opens a guided recovery shell (`fsck` on `/data`, reset broken network/firewall/desk configs, restore encrypted backup from USB, or force A/B slot rollback).
 
 ### 2. Storage & Security at Rest
 - **Tasks:**
@@ -134,6 +139,7 @@
   - [ ] Complete GNU/POSIX compatibility gap remediation driven by `tests/gnu_gaps.py` (coreutils flags, exit codes, UTF-8 handling, `sed`/`awk`/`grep`/`find`/`sort`/`tar` edge cases).
   - [ ] Add user-level timers/cron (non-root scheduled tasks), `moorust diag` (bundles sanitized hardware, dmesg, network, storage, service logs for bug reports), and expand built-in `man` pages.
   - [ ] Keyboard layout switcher shortcut (`Super+Space`) + extended XKB/dead-key support and groundwork for UI localization (i18n string table).
+  - [ ] **Headless First-Boot Provisioning (Cloud-Init / NoCloud-lite):** Support a declarative seed file (`moorust-init.conf` on a FAT boot/USB partition or NoCloud ISO for Proxmox/VPS/headless routers) to pre-configure hostname, SSH `authorized_keys`, static IP/WiFi, timezone, and firewall rules on first boot without needing a monitor or keyboard.
 
 ---
 
@@ -227,3 +233,9 @@
   - [ ] **Release Cadence & `CHANGELOG.md`:** Move past static `0.8.0` to disciplined SemVer releases (`v0.9.0-beta.1` → `v1.0.0`) with user-facing release notes, breaking changes, and known limitations.
   - [ ] **Open-Source Governance Files:** Add `SECURITY.md` (vulnerability disclosure policy), `CONTRIBUTING.md`, and `.github/ISSUE_TEMPLATE/` (Bug Report requesting `moorust diag` output, and Hardware Compatibility Report).
   - [ ] **Pre-Launch Verification Gate:** Before public announcement (HN / `r/linux` / DistroWatch), verify boot + install + networking + rollback across ≥3 physical `x86_64` machines and major hypervisors (QEMU, VirtualBox, VMware, Proxmox), and publish an honest breakdown of beta limits and Core Pure-Rust vs Add-on boundaries.
+
+---
+
+## Post-v1.0 / Future Architecture
+
+- [ ] **ARM64 (`aarch64-unknown-linux-musl`) Readiness:** Keep focus on `x86_64` through v1.0, while keeping architecture-specific code (seccomp BPF syscall/audit tables in `moorust-su`, GRUB EFI target, kernel fetch scripts) cleanly isolated behind `#[cfg(target_arch = "...")]` boundaries so future `aarch64` support (Raspberry Pi, ARM mini-routers, Apple Silicon VMs, cloud ARM servers) is straightforward.

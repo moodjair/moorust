@@ -40,7 +40,13 @@ const TIMER_WHEN: usize = 11;
 const TIMER_COMMAND: usize = 12;
 const PRINTER_NAME: usize = 13;
 const PRINTER_ADDRESS: usize = 14;
-const FIELDS: usize = 15;
+const AB_TARGET: usize = 15;
+const AB_TIME: usize = 16;
+const AB_KEEP: usize = 17;
+const UPD_SOURCE: usize = 18;
+const FIELDS: usize = 19;
+/// Written by `moorust update apply`: `phase percent text`.
+const UPDATE_PROGRESS: &str = "/run/moorust/update.progress";
 
 /// Change one `key=value` of the user's settings, keeping the others.
 pub fn save_setting(key: &str, value: &str) -> Result<(), String> {
@@ -74,8 +80,22 @@ enum Do {
     DeleteUser,
     ChangePassword,
     Update,
+    UpdateSave,
+    UpdateCheck,
+    UpdateInstall,
+    UpdateRestart,
     Backup,
     Restore,
+    AutoWhen(&'static str),
+    AutoSameDisk,
+    AutoUsb,
+    AutoSave,
+    AutoNow,
+    AutoRestore,
+    AutoMakeKey,
+    AutoShowKey,
+    AutoServerKey,
+    AutoTrust,
     Power(&'static str),
     PickTimer(String),
     TimerNow,
@@ -102,6 +122,10 @@ enum PrinterNews {
     Found(Result<Vec<print::mdns::Found>, String>),
     /// A short message and the lines to show under the list.
     Said(String, Vec<String>),
+    /// A message, and the page's own state to read again.
+    Reload(String),
+    /// The result of a check or an install, for the Update page.
+    Updated(String),
 }
 
 /// A name for a found printer that `print add` takes: "HP LaserJet M110w (1A2B)" -> "hp-laserjet-m110w".
@@ -222,6 +246,26 @@ pub struct Settings {
     bt: crate::bluetooth::Page,
     /// The remote screen's password, once asked for.
     shown: String,
+    /// The Backup page: the schedule chosen (off, daily, weekly) and whether a backup on
+    /// the same disk as the data is accepted.
+    auto_when: String,
+    auto_same: bool,
+    /// The Update page: what the last check found, and the install's progress file.
+    update_note: String,
+    progress: String,
+}
+
+/// `phase percent text` as two lines: a bar and the text.
+fn progress_lines(line: &str) -> Vec<String> {
+    let mut p = line.trim().splitn(3, ' ');
+    let (phase, percent, text) = (p.next().unwrap_or(""), p.next().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0).min(100), p.next().unwrap_or(""));
+    if phase.is_empty() {
+        return Vec::new();
+    }
+    match phase {
+        "done" | "failed" => vec![format!("{}: {}", if phase == "done" { "Ready" } else { "Failed" }, text)],
+        _ => vec![format!("{} [{}{}] {}%", phase, "#".repeat(percent / 5), "-".repeat(20 - percent / 5), percent), text.to_string()],
+    }
 }
 
 fn side(i: usize) -> Rect {
@@ -287,16 +331,38 @@ impl Settings {
                 }
                 output("/bin/ip", &["-br", "addr"]).lines().map(String::from).collect()
             }
-            "Update" => output("/bin/moorust", &["status"]).lines().map(String::from).collect(),
             "Web" => output("/bin/moorust-web", &["status"]).lines().map(String::from).collect(),
+            "Update" => {
+                if self.fields[UPD_SOURCE].is_empty() {
+                    let conf = fs::read_to_string("/etc/update.conf").unwrap_or_default();
+                    self.fields[UPD_SOURCE] = conf.lines().find_map(|l| l.strip_prefix("source=")).unwrap_or("off").trim().to_string();
+                }
+                self.progress = fs::read_to_string(UPDATE_PROGRESS).unwrap_or_default();
+                let read = |p: &str| fs::read_to_string(p).unwrap_or_default().trim().to_string();
+                let release = read("/usr/lib/moorust/release");
+                let value = |key: &str| release.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix('=')).unwrap_or("?").to_string();
+                let slot = read("/proc/cmdline").split_whitespace().find_map(|w| w.strip_prefix("moorust.slot=")).unwrap_or("?").to_string();
+                let last = read("/var/log/update.log").lines().last().unwrap_or("none yet").to_string();
+                vec![format!("Running {} (build {}), slot {}", value("version"), value("serial"), slot), format!("Last: {}", last)]
+            }
             "Backup" => {
+                if self.fields[AB_TARGET].is_empty() {
+                    let conf = fs::read_to_string("/etc/backup.conf").unwrap_or_default();
+                    let value = |key: &str| conf.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix('=')).map(|v| v.trim().to_string());
+                    self.fields[AB_TARGET] = value("target").unwrap_or_else(|| "usb".into());
+                    self.fields[AB_TIME] = value("time").unwrap_or_else(|| "02:00".into());
+                    self.fields[AB_KEEP] = value("keep").unwrap_or_else(|| "7".into());
+                    self.auto_when = value("schedule").unwrap_or_else(|| "off".into());
+                    self.auto_same = value("same-disk").as_deref() == Some("yes");
+                }
                 if self.fields[FILE].is_empty() {
                     // A plugged in stick is the natural place.
                     let mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
                     let place = mounts.lines().filter_map(|l| l.split_whitespace().nth(1)).find(|p| p.starts_with("/media/")).unwrap_or("/data");
                     self.fields[FILE] = format!("{}/moorust-backup.tar.gz", place);
                 }
-                Vec::new()
+                // Where it goes, how many there are, how the last one went.
+                output("/bin/moorust", &["autobackup", "status"]).lines().map(String::from).collect()
             }
             "Sound" => {
                 let to = moorust_sound::bluetooth::device().map_or_else(|| "the speakers".into(), |name| format!("{} (Bluetooth)", name));
@@ -524,21 +590,57 @@ impl Settings {
                 text(&mut out, 240, "WAV files: sound play FILE".into());
             }
             "Update" => {
-                for (i, l) in self.lines.iter().take(6).enumerate() {
-                    text(&mut out, 16 + i as i32 * 18, l.clone());
+                for (i, l) in self.lines.iter().take(2).enumerate() {
+                    text(&mut out, 8 + i as i32 * 18, l.clone());
                 }
-                text(&mut out, 140, "A signed bundle: a file path or a web address".into());
-                out.push((Rect { x: LEFT, y: 162, w: W - LEFT - 16, h: 24 }, Widget::Field(SOURCE, false)));
-                button(&mut out, LEFT, 194, 200, "Install and restart", Do::Update, ui::ACCENT);
-                text(&mut out, 228, "If the new version does not start,".into());
-                text(&mut out, 246, "the old one comes back by itself.".into());
+                text(&mut out, 52, "Update source: a web address, or usb".into());
+                out.push((Rect { x: LEFT, y: 70, w: W - LEFT - 16, h: 24 }, Widget::Field(UPD_SOURCE, false)));
+                button(&mut out, LEFT, 102, 70, "Save", Do::UpdateSave, ui::BUTTON);
+                button(&mut out, LEFT + 76, 102, 170, "Check for update", Do::UpdateCheck, ui::BUTTON);
+                button(&mut out, LEFT + 252, 102, 150, "Install update", Do::UpdateInstall, ui::ACCENT);
+                let shown = progress_lines(&self.progress);
+                text(&mut out, 138, self.update_note.clone());
+                for (i, l) in shown.iter().enumerate() {
+                    text(&mut out, 160 + i as i32 * 18, l.clone());
+                }
+                if self.progress.starts_with("done ") {
+                    button(&mut out, LEFT, 202, 200, "Restart now", Do::UpdateRestart, colour(self.armed.as_deref() == Some("update-restart")));
+                }
+                text(&mut out, 248, "Or install a signed file or web address:".into());
+                out.push((Rect { x: LEFT, y: 268, w: W - LEFT - 16, h: 24 }, Widget::Field(SOURCE, false)));
+                button(&mut out, LEFT, 300, 200, "Install and restart", Do::Update, ui::BUTTON);
+                text(&mut out, 336, "Only images signed with this system's key, and".into());
+                text(&mut out, 354, "never older ones. If the new version does not".into());
+                text(&mut out, 372, "start, the old one comes back by itself.".into());
             }
             "Backup" => {
-                text(&mut out, 16, "Accounts, settings and personal files, in one file.".into());
-                text(&mut out, 34, "Best kept on a stick or another computer.".into());
-                out.push((Rect { x: LEFT, y: 66, w: W - LEFT - 16, h: 24 }, Widget::Field(FILE, false)));
-                button(&mut out, LEFT, 100, 150, "Back up", Do::Backup, ui::ACCENT);
-                button(&mut out, LEFT + 160, 100, 150, "Restore", Do::Restore, colour(self.armed.as_deref() == Some("restore")));
+                text(&mut out, 8, "Automatic backup: accounts, settings, homes, browser profiles.".into());
+                field(&mut out, 28, "Save to", AB_TARGET, false);
+                button(&mut out, LEFT + 412, 28, 80, "A stick", Do::AutoUsb, ui::BUTTON);
+                text(&mut out, 62, "When".into());
+                for (i, (label, what)) in [("Off", "off"), ("Daily", "daily"), ("Weekly", "weekly")].into_iter().enumerate() {
+                    button(&mut out, LEFT + 156 + i as i32 * 84, 58, 78, label, Do::AutoWhen(what), if self.auto_when == what { ui::ACCENT } else { ui::BUTTON });
+                }
+                field(&mut out, 88, "Time (HH:MM)", AB_TIME, false);
+                field(&mut out, 118, "Keep the last", AB_KEEP, false);
+                let same = if self.auto_same { "Same disk allowed: yes" } else { "Same disk allowed: no" };
+                button(&mut out, LEFT, 148, 250, same, Do::AutoSameDisk, if self.auto_same { ui::WARN } else { ui::BUTTON });
+                button(&mut out, LEFT, 178, 90, "Save", Do::AutoSave, ui::ACCENT);
+                button(&mut out, LEFT + 96, 178, 120, "Back up now", Do::AutoNow, ui::BUTTON);
+                button(&mut out, LEFT + 222, 178, 150, "Restore latest", Do::AutoRestore, colour(self.armed.as_deref() == Some("auto-restore")));
+                for (i, l) in self.lines.iter().skip(3).take(4).enumerate() {
+                    text(&mut out, 210 + i as i32 * 17, l.clone());
+                }
+                text(&mut out, 280, "Backups are encrypted. LOSE THE KEY = LOSE THE BACKUPS.".into());
+                button(&mut out, LEFT, 298, 100, if self.armed.as_deref() == Some("make-key") { "Replace key" } else { "Make a key" }, Do::AutoMakeKey, colour(self.armed.as_deref() == Some("make-key")));
+                button(&mut out, LEFT + 106, 298, 100, "Show key", Do::AutoShowKey, ui::BUTTON);
+                button(&mut out, LEFT + 212, 298, 150, "Server SSH key", Do::AutoServerKey, ui::BUTTON);
+                button(&mut out, LEFT + 368, 298, 120, "Trust server", Do::AutoTrust, colour(self.armed.as_deref() == Some("trust")));
+                text(&mut out, 330, "Save to: usb, /folder, or sftp://user@host/folder".into());
+                out.push((Rect { x: LEFT, y: 350, w: W - LEFT - 16, h: 24 }, Widget::Field(FILE, false)));
+                button(&mut out, LEFT, 380, 150, "Back up", Do::Backup, ui::BUTTON);
+                button(&mut out, LEFT + 160, 380, 150, "Restore", Do::Restore, colour(self.armed.as_deref() == Some("restore")));
+                text(&mut out, 336 - 2, "".into());
             }
             "Remote" => {
                 let on = self.lines.first().is_some_and(|l| l.starts_with("On"));
@@ -579,7 +681,7 @@ impl Settings {
             }
         }
         // Changing the system takes an administrator's own password.
-        if !admin::am_root() && matches!(PAGES[self.page], "Time" | "Network" | "Bluetooth" | "Users" | "Timers" | "Printers" | "Remote" | "Web") {
+        if !admin::am_root() && matches!(PAGES[self.page], "Time" | "Network" | "Bluetooth" | "Users" | "Timers" | "Printers" | "Remote" | "Web" | "Backup" | "Update") {
             field(&mut out, H - 72, "Your password", MINE, true);
         }
         out
@@ -625,7 +727,7 @@ impl Settings {
 
     fn act(&mut self, what: Do) {
         let mine = self.fields[MINE].clone();
-        if !matches!(what, Do::DeleteUser | Do::Power(_) | Do::Restore | Do::TimerRemove | Do::RemovePrinter) {
+        if !matches!(what, Do::DeleteUser | Do::Power(_) | Do::Restore | Do::AutoRestore | Do::AutoMakeKey | Do::AutoTrust | Do::UpdateRestart | Do::TimerRemove | Do::RemovePrinter) {
             self.armed = None;
         }
         match what {
@@ -763,6 +865,123 @@ impl Settings {
                 }
                 self.armed = None;
                 self.in_terminal("restore", FILE);
+            }
+            Do::AutoWhen(when) => self.auto_when = when.into(),
+            Do::AutoSameDisk => self.auto_same = !self.auto_same,
+            Do::AutoUsb => self.fields[AB_TARGET] = "usb".into(),
+            Do::AutoSave => {
+                let f = |i: usize| self.fields[i].trim().to_string();
+                let (target, time, keep) = (format!("target={}", f(AB_TARGET)), format!("time={}", f(AB_TIME)), format!("keep={}", f(AB_KEEP)));
+                let (when, same) = (format!("schedule={}", self.auto_when), format!("same-disk={}", if self.auto_same { "yes" } else { "no" }));
+                let r = as_root(&mine, &["/bin/moorust", "autobackup", "set", &target, &when, &time, &keep, &same], "");
+                self.report(r.map(|_| String::new()), "backup settings saved");
+            }
+            Do::AutoNow => {
+                if mine.is_empty() && !admin::am_root() {
+                    self.message = "type your password below first".into();
+                    return;
+                }
+                self.message = "backing up...".into();
+                self.in_background(move || {
+                    let r = as_root(&mine, &["/bin/moorust", "autobackup", "run"], "");
+                    PrinterNews::Reload(match r {
+                        Ok(_) => "backup made and checked".into(),
+                        Err(e) => e.lines().last().unwrap_or("backup failed").to_string(),
+                    })
+                });
+            }
+            Do::AutoMakeKey => {
+                let replace = std::path::Path::new("/etc/backup.key").exists();
+                if replace && self.armed.as_deref() != Some("make-key") {
+                    self.armed = Some("make-key".into());
+                    self.message = "press again: backups made with the old key cannot be opened with the new one".into();
+                    return;
+                }
+                self.armed = None;
+                let mut args = vec!["/bin/moorust", "autobackup", "key", "generate"];
+                if replace {
+                    args.push("--replace");
+                }
+                match as_root(&mine, &args, "") {
+                    Ok(key) => self.message = format!("KEY {} : write it down, keep it elsewhere", key),
+                    Err(e) => self.message = e,
+                }
+            }
+            Do::AutoShowKey => {
+                self.message = match as_root(&mine, &["/bin/moorust", "autobackup", "key", "show"], "") {
+                    Ok(key) => format!("KEY {} : without it the backups cannot be opened", key),
+                    Err(e) => e,
+                };
+            }
+            Do::AutoServerKey => {
+                self.message = match as_root(&mine, &["/bin/moorust", "autobackup", "sftp-key"], "") {
+                    Ok(key) => format!("add to the server's authorized_keys: {}", key),
+                    Err(e) => e,
+                };
+            }
+            Do::AutoTrust => {
+                // First the fingerprint, to compare with the server's; the second press pins it.
+                let confirm = self.armed.as_deref() == Some("trust");
+                self.armed = None;
+                let r = as_root(&mine, &["/bin/moorust", "autobackup", "sftp-trust", if confirm { "--yes" } else { "--show" }], "");
+                self.message = match r {
+                    Ok(said) => said,
+                    Err(e) if e.contains("not trusted yet") || e.contains("not known") => {
+                        self.armed = Some("trust".into());
+                        format!("{} - compare it with the server's, then press Trust server again", e)
+                    }
+                    Err(e) => e,
+                };
+            }
+            Do::AutoRestore => {
+                if self.armed.as_deref() != Some("auto-restore") {
+                    self.armed = Some("auto-restore".into());
+                    self.message = "press again: files of the same name are replaced".into();
+                    return;
+                }
+                self.armed = None;
+                self.message = "restoring...".into();
+                self.in_background(move || {
+                    let r = as_root(&mine, &["/bin/moorust", "autobackup", "restore"], "");
+                    PrinterNews::Reload(match r {
+                        Ok(_) => "restored; restart to apply the settings".into(),
+                        Err(e) => e.lines().last().unwrap_or("restore failed").to_string(),
+                    })
+                });
+            }
+            Do::UpdateSave => {
+                let value = self.fields[UPD_SOURCE].trim().to_string();
+                let r = as_root(&mine, &["/bin/moorust", "update", "source", &value], "");
+                self.report(r.map(|_| String::new()), "update source saved");
+            }
+            Do::UpdateCheck | Do::UpdateInstall => {
+                if mine.is_empty() && !admin::am_root() {
+                    self.message = "type your password below first".into();
+                    return;
+                }
+                let install = what == Do::UpdateInstall;
+                self.message = if install { "installing...".into() } else { "checking...".into() };
+                self.update_note.clear();
+                if install {
+                    let _ = fs::remove_file(UPDATE_PROGRESS);
+                    self.progress.clear();
+                }
+                self.in_background(move || {
+                    let r = as_root(&mine, &["/bin/moorust", "update", if install { "apply" } else { "check" }], "");
+                    let said = match r {
+                        Ok(o) => o.lines().last().unwrap_or("done").to_string(),
+                        Err(e) => e.lines().last().unwrap_or("failed").to_string(),
+                    };
+                    PrinterNews::Updated(said)
+                });
+            }
+            Do::UpdateRestart => {
+                if self.armed.as_deref() != Some("update-restart") {
+                    self.armed = Some("update-restart".into());
+                    self.message = "press again to restart into the new version".into();
+                } else if let Err(e) = ipc::power("restart") {
+                    self.message = e;
+                }
             }
             Do::Update => self.in_terminal("update", SOURCE),
             Do::PickTimer(name) => self.timer = name,
@@ -1035,12 +1254,26 @@ impl App for Settings {
                 self.bt.refresh(&self.fields[MINE]);
             }
         }
+        // While an install runs, its progress file is what the page shows.
+        if self.waiting > 0 && PAGES[self.page] == "Update" {
+            let now = fs::read_to_string(UPDATE_PROGRESS).unwrap_or_default();
+            if now != self.progress {
+                (self.progress, changed) = (now, true);
+            }
+        }
         let Some((_, rx)) = &self.news else { return changed };
+        let mut again = None;
         while let Ok(news) = rx.try_recv() {
             (self.waiting, changed) = (self.waiting.saturating_sub(1), true);
             match news {
                 PrinterNews::Found(Ok(found)) => (self.found, self.searching) = (found, false),
                 PrinterNews::Found(Err(e)) => (self.message, self.searching) = (e, false),
+                PrinterNews::Reload(said) => again = Some(said),
+                PrinterNews::Updated(said) => {
+                    self.update_note = said;
+                    self.message.clear();
+                    again = Some(String::new());
+                }
                 PrinterNews::Said(said, lines) => {
                     self.message = said;
                     if !lines.is_empty() {
@@ -1048,6 +1281,10 @@ impl App for Settings {
                     }
                 }
             }
+        }
+        if let Some(said) = again {
+            self.reload();
+            self.message = said;
         }
         changed
     }
@@ -1090,5 +1327,20 @@ impl Settings {
         if let Err(e) = ipc::brightness(percent) {
             self.message = e;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::progress_lines;
+
+    #[test]
+    fn progress_is_shown_as_a_bar_and_a_result() {
+        assert!(progress_lines("").is_empty());
+        let l = progress_lines("downloading 50 50 of 100 MiB\n");
+        assert_eq!(l, ["downloading [##########----------] 50%", "50 of 100 MiB"]);
+        assert_eq!(progress_lines("downloading 999 x").len(), 2);
+        assert_eq!(progress_lines("done 100 1.0 is ready"), ["Ready: 1.0 is ready"]);
+        assert_eq!(progress_lines("failed 0 not signed"), ["Failed: not signed"]);
     }
 }

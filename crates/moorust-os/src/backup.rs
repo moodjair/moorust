@@ -2,16 +2,17 @@
 //! tar.gz. The system itself is not in it: that comes from the image.
 
 use std::fs;
-use std::io::{self, BufReader, BufWriter, Read, Seek};
+use std::io::{self, BufReader, BufWriter, Read};
 use std::os::unix::fs::{lchown, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
+use crate::crypt;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 
 /// What is kept, below `/`.
-const KEPT: [&str; 17] = [
+pub(crate) const KEPT: &[&str] = &[
     "etc/passwd",
     "etc/sudo.users",
     "etc/uid.last",
@@ -27,13 +28,22 @@ const KEPT: [&str; 17] = [
     "etc/desk-remote.conf",
     "etc/TZ",
     "etc/pkg.list",
+    "etc/backup.conf",
+    "etc/update.conf",
+    "etc/health.conf",
+    "etc/moorust",
+    "etc/bluetooth",
     "root",
     "data/home",
+    // Add-on profiles (logins, bookmarks, settings), never the add-on programs themselves.
+    "data/browser-profile",
+    "data/chromium-profile",
+    "data/chrome-profile",
 ];
 
 /// Only entries inside the kept places, with no way up or around.
 fn wanted(path: &Path) -> bool {
-    path.components().all(|c| matches!(c, Component::Normal(_))) && KEPT.iter().chain(&["data/browser-profile", "data/chromium-profile", "data/chrome-profile"]).any(|k| path.starts_with(k))
+    path.components().all(|c| matches!(c, Component::Normal(_))) && KEPT.iter().any(|k| path.starts_with(k))
 }
 
 /// Add a tree; links are stored as links and never followed.
@@ -56,7 +66,49 @@ fn add<W: io::Write>(tar: &mut tar::Builder<W>, root: &Path, relative: &Path, sk
     Ok(())
 }
 
-fn write_backup(root: &Path, out: &Path) -> io::Result<u64> {
+/// Where the archive goes: a plain file, or the same encrypted as it is written.
+enum Sink {
+    Plain(BufWriter<fs::File>),
+    Encrypted(crypt::Encrypt<BufWriter<fs::File>>),
+}
+
+impl io::Write for Sink {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        match self {
+            Sink::Plain(w) => w.write(data),
+            Sink::Encrypted(w) => w.write(data),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Sink::Plain(w) => w.flush(),
+            Sink::Encrypted(w) => w.flush(),
+        }
+    }
+}
+
+impl Sink {
+    fn finish(self) -> io::Result<()> {
+        let mut writer = match self {
+            Sink::Plain(w) => w,
+            Sink::Encrypted(w) => w.finish()?,
+        };
+        io::Write::flush(&mut writer)?;
+        writer.get_ref().sync_all()
+    }
+}
+
+pub(crate) fn write_backup(root: &Path, out: &Path) -> io::Result<u64> {
+    write_to(root, out, None)
+}
+
+/// The same, encrypted with a key made from `passphrase`: no plaintext file ever exists.
+pub(crate) fn write_encrypted(root: &Path, out: &Path, passphrase: &str) -> io::Result<u64> {
+    write_to(root, out, Some(passphrase))
+}
+
+fn write_to(root: &Path, out: &Path, passphrase: Option<&str>) -> io::Result<u64> {
     // Written aside and renamed, so that a good backup is never half overwritten.
     let part = out.with_extension("part");
     let _ = fs::remove_file(&part);
@@ -67,15 +119,17 @@ fn write_backup(root: &Path, out: &Path) -> io::Result<u64> {
     if let Ok(old) = fs::metadata(out) {
         skip.push((old.dev(), old.ino()));
     }
-    let mut tar = tar::Builder::new(GzEncoder::new(BufWriter::new(file), Compression::fast()));
+    let sink = match passphrase {
+        Some(p) => Sink::Encrypted(crypt::Encrypt::new(BufWriter::new(file), p)?),
+        None => Sink::Plain(BufWriter::new(file)),
+    };
+    let mut tar = tar::Builder::new(GzEncoder::new(sink, Compression::fast()));
     tar.follow_symlinks(false);
     let mut count = 0;
-    for path in KEPT.iter().chain(&["data/browser-profile", "data/chromium-profile", "data/chrome-profile"]) {
+    for path in KEPT {
         add(&mut tar, root, Path::new(path), &skip, &mut count)?;
     }
-    let mut writer = tar.into_inner()?.finish()?;
-    io::Write::flush(&mut writer)?;
-    writer.get_ref().sync_all()?;
+    tar.into_inner()?.finish()?.finish()?;
     fs::rename(&part, out)?;
     Ok(count)
 }
@@ -91,7 +145,7 @@ fn through_link(root: &Path, relative: &Path) -> bool {
 }
 
 /// Read all of a backup, to the checksum at its end, without writing anything.
-fn check_backup(from: impl Read) -> io::Result<()> {
+pub(crate) fn check_backup(from: impl Read) -> io::Result<()> {
     let mut archive = tar::Archive::new(GzDecoder::new(BufReader::new(from)));
     for entry in archive.entries()? {
         let mut entry = entry?;
@@ -107,12 +161,19 @@ fn check_backup(from: impl Read) -> io::Result<()> {
     Ok(())
 }
 
-fn read_backup(root: &Path, from: &Path) -> io::Result<u64> {
+pub(crate) fn read_backup(root: &Path, from: &Path) -> io::Result<u64> {
+    read_with(root, &|| Ok(Box::new(fs::File::open(from)?)))
+}
+
+/// An encrypted backup; a wrong passphrase changes nothing.
+pub(crate) fn read_encrypted(root: &Path, from: &Path, passphrase: &str) -> io::Result<u64> {
+    read_with(root, &|| Ok(Box::new(crypt::Decrypt::new(BufReader::new(fs::File::open(from)?), passphrase)?)))
+}
+
+fn read_with(root: &Path, open: &dyn Fn() -> io::Result<Box<dyn Read>>) -> io::Result<u64> {
     // Nothing is touched until the whole backup has been read once.
-    let mut file = fs::File::open(from)?;
-    check_backup(&file).map_err(|e| io::Error::new(e.kind(), format!("the backup is damaged, nothing was changed: {}", e)))?;
-    file.rewind()?;
-    let mut archive = tar::Archive::new(GzDecoder::new(BufReader::new(file)));
+    check_backup(open()?).map_err(|e| io::Error::new(e.kind(), format!("the backup is damaged, nothing was changed: {}", e)))?;
+    let mut archive = tar::Archive::new(GzDecoder::new(BufReader::new(open()?)));
     let mut count = 0;
     for entry in archive.entries()? {
         let mut entry = entry?;
@@ -154,16 +215,43 @@ fn read_backup(root: &Path, from: &Path) -> io::Result<u64> {
     Ok(count)
 }
 
+/// This machine's backup key, if one was made (Settings > Backup).
+fn machine_key() -> Option<String> {
+    fs::read_to_string("/etc/backup.key").ok().map(|t| t.trim().to_string()).filter(|t| t.chars().count() >= 8)
+}
+
 pub fn backup(args: &[String]) -> Result<(), String> {
-    let [out] = args else { return Err("usage: moorust backup FILE.tar.gz".into()) };
-    let count = write_backup(Path::new("/"), Path::new(out)).map_err(|e| format!("{}: {}", out, e))?;
-    println!("moorust: {} files saved in {} (it holds password hashes and keys: keep it safe)", count, out);
+    let [out] = args else { return Err("usage: moorust backup FILE".into()) };
+    let key = machine_key();
+    let count = match &key {
+        Some(k) => write_encrypted(Path::new("/"), Path::new(out), k),
+        None => write_backup(Path::new("/"), Path::new(out)),
+    }
+    .map_err(|e| format!("{}: {}", out, e))?;
+    match key {
+        Some(_) => println!("moorust: {} files saved in {}, encrypted with this machine's backup key (without that key the file cannot be opened)", count, out),
+        None => println!("moorust: {} files saved in {}. NOT ENCRYPTED: it holds password hashes, WiFi passwords and keys. Make a key first: moorust autobackup key generate", count, out),
+    }
     Ok(())
 }
 
 pub fn restore(args: &[String]) -> Result<(), String> {
-    let [from] = args else { return Err("usage: moorust restore FILE.tar.gz".into()) };
-    let count = read_backup(Path::new("/"), Path::new(from)).map_err(|e| format!("{}: {}", from, e))?;
+    let from = args.iter().find(|a| !a.starts_with("--")).ok_or("usage: moorust restore FILE [--passphrase-stdin]")?;
+    let mut magic = [0u8; 8];
+    let encrypted = fs::File::open(from).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && &magic == crypt::MAGIC;
+    let count = if encrypted {
+        let key = if args.iter().any(|a| a == "--passphrase-stdin") {
+            let mut line = String::new();
+            io::stdin().read_line(&mut line).map_err(|e| e.to_string())?;
+            line.trim_end_matches(['\r', '\n']).to_string()
+        } else {
+            machine_key().ok_or("this backup is encrypted: give its passphrase on standard input with --passphrase-stdin")?
+        };
+        read_encrypted(Path::new("/"), Path::new(from), &key)
+    } else {
+        read_backup(Path::new("/"), Path::new(from))
+    }
+    .map_err(|e| format!("{}: {}", from, e))?;
     println!("moorust: {} files restored; restart to apply the settings", count);
     Ok(())
 }

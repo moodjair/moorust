@@ -73,7 +73,7 @@ pub fn filter(labels: &[&str], query: &str) -> Vec<usize> {
 
 /// Other words people look for a menu entry by, by its label: English names it is also
 /// known by, and Indonesian ones, so that "konsol" finds the terminal and "berkas" the files.
-pub const MENU_WORDS: [(&str, &str); 24] = [
+pub const MENU_WORDS: [(&str, &str); 25] = [
     ("Web browser", "internet peramban web"),
     ("Chromium", "internet peramban web browser"),
     ("Google Chrome", "internet peramban web browser"),
@@ -96,6 +96,7 @@ pub const MENU_WORDS: [(&str, &str); 24] = [
     ("System logs", "journal log catatan sistem"),
     ("Settings", "preferences control panel pengaturan setelan"),
     ("System monitor", "top processes cpu memory pemantau"),
+    ("Install MooRust", "installer erase disk pasang instal"),
     ("Lock screen", "kunci layar"),
     ("Log out", "sign out keluar"),
 ];

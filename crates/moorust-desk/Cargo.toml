@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 libc = "0.2"
 moorust-users = { path = "../moorust-users" }
+moorust-health = { path = "../moorust-health" }
 moorust-picture = { path = "../moorust-picture" }
 drm = "0.14"
 wayland-server = "0.31"

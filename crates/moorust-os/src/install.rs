@@ -153,9 +153,41 @@ pub fn typed_name(device: &str) -> Result<bool, String> {
     Ok(line.trim() == name)
 }
 
+/// A computer name: lower-case letters, digits and hyphens, not starting or ending with one.
+pub fn valid_hostname(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// What the person installing chose for the new system (the guided installer's answers).
+#[derive(Default)]
+struct Identity {
+    hostname: Option<String>,
+    /// The first account and its password; it may use `sudo`.
+    user: Option<(String, String)>,
+}
+
+/// Write the answers into the new system's persistent settings, below `data`.
+fn apply_identity(data: &str, who: &Identity) -> Result<(), String> {
+    let etc = Path::new(data).join("overlay/etc");
+    fs::create_dir_all(&etc).map_err(|e| format!("{}: {}", etc.display(), e))?;
+    if let Some(name) = &who.hostname {
+        fs::write(etc.join("hostname"), format!("{}\n", name)).map_err(|e| format!("hostname: {}", e))?;
+    }
+    if let Some((name, password)) = &who.user {
+        moorust_users::provision(&etc, Path::new(data), name, password)?;
+        println!("[install] account {} (administrator)", name);
+    }
+    Ok(())
+}
+
 pub fn run(args: &[String]) -> Result<(), String> {
     let (mut device, mut from, mut serial, mut yes) = (None, None, false, false);
     let (mut data_disk, mut keep) = (None, false);
+    let (mut hostname, mut user, mut password_stdin) = (None, None, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -164,11 +196,53 @@ pub fn run(args: &[String]) -> Result<(), String> {
             "--keep-data" => keep = true,
             "--data" => data_disk = Some(it.next().filter(|d| d.starts_with("/dev/")).ok_or("--data needs a disk, like /dev/sdb")?.as_str()),
             "--from" => from = Some(it.next().ok_or("--from needs a path")?.as_str()),
+            "--hostname" => hostname = Some(it.next().ok_or("--hostname needs a name")?.clone()),
+            "--user" => user = Some(it.next().ok_or("--user needs a name")?.clone()),
+            "--password-stdin" => password_stdin = true,
             d if d.starts_with("/dev/") => device = Some(d),
             other => return Err(format!("unknown argument '{}'", other)),
         }
     }
     let device = device.ok_or("which disk? for example: moorust install /dev/sda")?;
+    // The answers of the guided installer are checked before anything else happens.
+    if let Some(h) = &hostname {
+        if !valid_hostname(h) {
+            return Err("a computer name has lower-case letters, digits and - (at most 32)".into());
+        }
+    }
+    if user.is_some() != password_stdin {
+        return Err("--user and --password-stdin go together (the password is the first line of standard input)".into());
+    }
+    if let Some(u) = &user {
+        if !moorust_users::valid_name(u) {
+            return Err("a user name is lower-case letters, digits, _ and -, starting with a letter".into());
+        }
+    }
+    if (hostname.is_some() || user.is_some()) && keep {
+        return Err("--hostname and --user make a new system; --keep-data keeps the old one".into());
+    }
+    if password_stdin && !yes {
+        return Err("--password-stdin needs --yes (standard input is not free to ask)".into());
+    }
+    let who = Identity {
+        hostname,
+        user: match user {
+            Some(name) => {
+                let mut line = String::new();
+                io::stdin().lock().read_line(&mut line).map_err(|e| e.to_string())?;
+                let password = line.trim_end_matches(['\r', '\n']).to_string();
+                // The live system's accounts are carried over: a clash would only show up after the erase.
+                if moorust_users::lookup(&name).is_some() {
+                    return Err(format!("the account name {} is already taken in this live system; choose another", name));
+                }
+                if password.chars().count() < moorust_users::MIN_PASSWORD {
+                    return Err(format!("the password needs {} characters or more", moorust_users::MIN_PASSWORD));
+                }
+                Some((name, password))
+            }
+            None => None,
+        },
+    };
     check_unused(device)?;
     if let Some(d) = data_disk {
         check_unused(d)?;
@@ -286,9 +360,35 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mounted = Mounted::new(&data, "/run/moorust/data", "ext4", 0)?;
     grow(&mounted.0, &data)?;
     keep_settings(&mounted.0, true)?;
+    apply_identity(&mounted.0, &who)?;
     drop(mounted);
 
     println!("[install] done. Remove the installation media, then: reboot");
     println!("[install] The firewall is on (SSH only). Open ports with: firewall allow 80");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computer_names() {
+        for good in ["moorust", "kantor-2", "a", "x1"] {
+            assert!(valid_hostname(good), "{}", good);
+        }
+        for bad in ["", "-a", "a-", "Kantor", "a b", "a_b", "a.b", &"x".repeat(33)] {
+            assert!(!valid_hostname(bad), "{}", bad);
+        }
+    }
+
+    #[test]
+    fn the_name_lands_in_the_new_systems_settings() {
+        let base = std::env::temp_dir().join(format!("install-identity-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        apply_identity(base.to_str().unwrap(), &Identity { hostname: Some("kantor".into()), user: None }).unwrap();
+        assert_eq!(fs::read_to_string(base.join("overlay/etc/hostname")).unwrap(), "kantor\n");
+        let _ = fs::remove_dir_all(&base);
+    }
 }

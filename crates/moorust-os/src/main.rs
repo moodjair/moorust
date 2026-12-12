@@ -9,6 +9,7 @@ mod disk;
 mod diskmgr;
 mod fsck;
 mod gpt;
+mod crypt;
 mod curl;
 mod install;
 mod pkg;
@@ -27,8 +28,8 @@ const USAGE: &str = "usage:
   moorust usb-data [DISK] [--yes]        live USB: use the free space for persistent data
   moorust pkg list|install|remove|info  extra programs (rg, fd, bat, ...)
   moorust dev install|claude|agy|status  Python, git, Node.js, Claude Code, Antigravity CLI
-  moorust backup FILE.tar.gz             save accounts, settings and personal files
-  moorust restore FILE.tar.gz            put them back
+  moorust backup FILE                    save accounts, settings and personal files (encrypted once a key exists)
+  moorust restore FILE [--passphrase-stdin]   put them back
   moorust autobackup status|run|list|verify|restore|set   scheduled backups to a stick or folder
   moorust disk format DEVICE ext4|fat32 [LABEL] --yes   ERASES a stick or partition
   moorust swap [status]                  swap in use, zram compression

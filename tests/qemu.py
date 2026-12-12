@@ -996,17 +996,37 @@ def install():
         server.shutdown()
         ssh('rm /usr/lib/moorust/update.pub /usr/lib/moorust/release /etc/update.conf')
 
-        # Scheduled backup to a stick-like target: refused on the same disk, accepted when said so.
+        # Scheduled, encrypted backups: no key, no backup; refused on the same disk unless accepted.
         r = ssh('moorust autobackup set target=/data/stick schedule=daily time=03:00 keep=2; mkdir -p /data/stick;'
                 ' moorust autobackup run; echo rc=$?')
+        check('a backup without a key is refused', 'no backup key' in r.stdout + r.stderr, r.stdout + r.stderr)
+        r = ssh('moorust autobackup key generate; ls -l /etc/backup.key')
+        check('a key is made, for root only', '-rw-------' in r.stdout and 'WRITE THIS DOWN' in r.stderr, r.stdout + r.stderr)
+        r = ssh('moorust autobackup run; echo rc=$?')
         check('a backup to the same disk is refused', 'same disk' in r.stdout + r.stderr and 'rc=0' not in r.stdout, r.stdout + r.stderr)
         r = ssh('moorust autobackup set same-disk=yes; for i in 1 2 3; do moorust autobackup run; sleep 1; done;'
-                ' ls /data/stick/MooRust-backups/*.tar.gz | wc -l; moorust autobackup verify;'
-                ' service timers | grep autobackup; cat /var/log/backup.log | tail -3')
-        check('backups are made, checked and rotated to 2', 'checked' in r.stdout and '\n2\n' in r.stdout and 'complete and readable' in r.stdout, r.stdout + r.stderr)
+                ' ls /data/stick/MooRust-backups/*.tar.gz.enc | wc -l; moorust autobackup verify;'
+                ' service timers | grep autobackup; tail -3 /var/log/backup.log;'
+                ' grep -c "ssh-ed25519\\|AAAA\\|passwd" /data/stick/MooRust-backups/*.enc | head -1')
+        check('backups are encrypted, checked and rotated to 2', 'encrypted and checked' in r.stdout and '\n2\n' in r.stdout and 'complete and readable' in r.stdout, r.stdout + r.stderr)
         check('the schedule is a timer and the log says it is the same disk', 'autobackup' in r.stdout and 'same disk' in r.stdout, r.stdout)
         r = ssh('echo changed > /etc/hostname; moorust autobackup restore; cat /etc/hostname')
         check('restore puts the saved files back', 'kantor-uji' in r.stdout, r.stdout + r.stderr)
+        r = ssh('cp /etc/backup.key /tmp/k; echo "salah-salah-salah" > /etc/backup.key; echo changed2 > /etc/hostname;'
+                ' moorust autobackup restore; cat /etc/hostname; cp /tmp/k /etc/backup.key')
+        check('a wrong key restores nothing', 'wrong passphrase' in r.stderr and 'changed2' in r.stdout, r.stdout + r.stderr)
+        # The same backup to an SFTP server (this machine's own sshd), with the host key pinned.
+        r = ssh('mkdir -p /data/sftpdest; moorust autobackup set target=sftp://root@127.0.0.1/data/sftpdest same-disk=no;'
+                ' moorust autobackup sftp-key > /tmp/pub; tail -1 /tmp/pub | cut -c1-12;'
+                ' cat /tmp/pub >> /root/.ssh/authorized_keys; moorust autobackup run; echo rc=$?')
+        check('an unknown server key is refused', 'not known' in r.stdout + r.stderr and 'rc=0' not in r.stdout, r.stdout + r.stderr)
+        r = ssh('moorust autobackup sftp-trust; echo rc=$?; moorust autobackup sftp-trust --yes; moorust autobackup run; echo rc=$?;'
+                ' moorust autobackup list | head -2; ls /data/sftpdest')
+        check('the host key is shown, then pinned', 'not trusted yet' in r.stderr and 'is now pinned' in r.stdout, r.stdout + r.stderr)
+        check('the backup reaches the server, encrypted', 'rc=0' in r.stdout and '.tar.gz.enc' in r.stdout and 'encrypted and checked' in r.stdout, r.stdout + r.stderr)
+        r = ssh('moorust autobackup verify; cp /etc/backup.d/.ssh/known_hosts /tmp/kh; echo "127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" > /etc/backup.d/.ssh/known_hosts;'
+                ' moorust autobackup run; echo rc=$?; cp /tmp/kh /etc/backup.d/.ssh/known_hosts')
+        check('a changed server key is refused', 'complete and readable' in r.stdout and 'rc=0' not in r.stdout, r.stdout + r.stderr)
         ssh('moorust autobackup set schedule=off')
 
         damaged = bytearray(bundle('x'))

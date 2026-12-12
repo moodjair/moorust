@@ -92,6 +92,10 @@ enum Do {
     AutoSave,
     AutoNow,
     AutoRestore,
+    AutoMakeKey,
+    AutoShowKey,
+    AutoServerKey,
+    AutoTrust,
     Power(&'static str),
     PickTimer(String),
     TimerNow,
@@ -606,13 +610,18 @@ impl Settings {
                 button(&mut out, LEFT + 96, 178, 120, "Back up now", Do::AutoNow, ui::BUTTON);
                 button(&mut out, LEFT + 222, 178, 150, "Restore latest", Do::AutoRestore, colour(self.armed.as_deref() == Some("auto-restore")));
                 for (i, l) in self.lines.iter().skip(3).take(4).enumerate() {
-                    text(&mut out, 212 + i as i32 * 18, l.clone());
+                    text(&mut out, 210 + i as i32 * 17, l.clone());
                 }
-                text(&mut out, 292, "A backup on the disk it protects is lost with it.".into());
-                text(&mut out, 316, "One file by hand (a stick or folder):".into());
-                out.push((Rect { x: LEFT, y: 336, w: W - LEFT - 16, h: 24 }, Widget::Field(FILE, false)));
-                button(&mut out, LEFT, 366, 150, "Back up", Do::Backup, ui::BUTTON);
-                button(&mut out, LEFT + 160, 366, 150, "Restore", Do::Restore, colour(self.armed.as_deref() == Some("restore")));
+                text(&mut out, 280, "Backups are encrypted. LOSE THE KEY = LOSE THE BACKUPS.".into());
+                button(&mut out, LEFT, 298, 100, if self.armed.as_deref() == Some("make-key") { "Replace key" } else { "Make a key" }, Do::AutoMakeKey, colour(self.armed.as_deref() == Some("make-key")));
+                button(&mut out, LEFT + 106, 298, 100, "Show key", Do::AutoShowKey, ui::BUTTON);
+                button(&mut out, LEFT + 212, 298, 150, "Server SSH key", Do::AutoServerKey, ui::BUTTON);
+                button(&mut out, LEFT + 368, 298, 120, "Trust server", Do::AutoTrust, colour(self.armed.as_deref() == Some("trust")));
+                text(&mut out, 330, "Save to: usb, /folder, or sftp://user@host/folder".into());
+                out.push((Rect { x: LEFT, y: 350, w: W - LEFT - 16, h: 24 }, Widget::Field(FILE, false)));
+                button(&mut out, LEFT, 380, 150, "Back up", Do::Backup, ui::BUTTON);
+                button(&mut out, LEFT + 160, 380, 150, "Restore", Do::Restore, colour(self.armed.as_deref() == Some("restore")));
+                text(&mut out, 336 - 2, "".into());
             }
             _ => {
                 text(&mut out, 16, "Press a button twice to confirm.".into());
@@ -668,7 +677,7 @@ impl Settings {
 
     fn act(&mut self, what: Do) {
         let mine = self.fields[MINE].clone();
-        if !matches!(what, Do::DeleteUser | Do::Power(_) | Do::Restore | Do::AutoRestore | Do::UpdateRestart | Do::TimerRemove | Do::RemovePrinter) {
+        if !matches!(what, Do::DeleteUser | Do::Power(_) | Do::Restore | Do::AutoRestore | Do::AutoMakeKey | Do::AutoTrust | Do::UpdateRestart | Do::TimerRemove | Do::RemovePrinter) {
             self.armed = None;
         }
         match what {
@@ -830,6 +839,49 @@ impl Settings {
                         Err(e) => e.lines().last().unwrap_or("backup failed").to_string(),
                     })
                 });
+            }
+            Do::AutoMakeKey => {
+                let replace = std::path::Path::new("/etc/backup.key").exists();
+                if replace && self.armed.as_deref() != Some("make-key") {
+                    self.armed = Some("make-key".into());
+                    self.message = "press again: backups made with the old key cannot be opened with the new one".into();
+                    return;
+                }
+                self.armed = None;
+                let mut args = vec!["/bin/moorust", "autobackup", "key", "generate"];
+                if replace {
+                    args.push("--replace");
+                }
+                match as_root(&mine, &args, "") {
+                    Ok(key) => self.message = format!("KEY {} : write it down, keep it elsewhere", key),
+                    Err(e) => self.message = e,
+                }
+            }
+            Do::AutoShowKey => {
+                self.message = match as_root(&mine, &["/bin/moorust", "autobackup", "key", "show"], "") {
+                    Ok(key) => format!("KEY {} : without it the backups cannot be opened", key),
+                    Err(e) => e,
+                };
+            }
+            Do::AutoServerKey => {
+                self.message = match as_root(&mine, &["/bin/moorust", "autobackup", "sftp-key"], "") {
+                    Ok(key) => format!("add to the server's authorized_keys: {}", key),
+                    Err(e) => e,
+                };
+            }
+            Do::AutoTrust => {
+                // First the fingerprint, to compare with the server's; the second press pins it.
+                let confirm = self.armed.as_deref() == Some("trust");
+                self.armed = None;
+                let r = as_root(&mine, &["/bin/moorust", "autobackup", "sftp-trust", if confirm { "--yes" } else { "--show" }], "");
+                self.message = match r {
+                    Ok(said) => said,
+                    Err(e) if e.contains("not trusted yet") || e.contains("not known") => {
+                        self.armed = Some("trust".into());
+                        format!("{} - compare it with the server's, then press Trust server again", e)
+                    }
+                    Err(e) => e,
+                };
             }
             Do::AutoRestore => {
                 if self.armed.as_deref() != Some("auto-restore") {

@@ -10,4 +10,6 @@ just 1.59.0 409044617b6f06517c1035e55ca38c8c856ff8b650e41bc2aa1ef82d5903a23e jus
 gping 1.21.0 cea59e22f6faf941f054cf0925433a2e3e4e6c42dc5c778b0265279a5056aeec gping https://github.com/orf/gping/releases/download/gping-v1.21.0/gping-Linux-musl-x86_64.tar.gz ping dengan grafik latensi\n\
 bat 0.27.0 350b244087c555d316f82c3c2ee45e3273b4dac2530890be892452eb8aa3d22c bat https://github.com/sharkdp/bat/releases/download/v0.27.0/bat-v0.27.0-x86_64-unknown-linux-musl.tar.gz cat dengan warna sintaks\n\
 eza 0.23.5 e06eebab74b73d6b7d51a796a353824b001bea82df077706382e100815d28904 eza https://github.com/eza-community/eza/releases/download/v0.23.5/eza_x86_64-unknown-linux-musl.tar.gz ls modern dengan tampilan pohon\n\
+procs 0.14.12 81964faf9d5cd0e9f399d5d0954fb6fe4d4d9f7d3cbec4507633df5a45b11713 procs https://github.com/dalance/procs/releases/download/v0.14.12/procs-v0.14.12-x86_64-linux.zip ps modern dengan warna dan pencarian\n\
+tokei 12.1.2 331e77046935d655dce8d97ebb943fcc7e9684586dadf3d197f3df5e760cd31b tokei https://github.com/XAMPPRocky/tokei/releases/download/v12.1.2/tokei-x86_64-unknown-linux-musl.tar.gz hitung baris kode per bahasa\n\
 ";

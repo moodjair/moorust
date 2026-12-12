@@ -391,7 +391,7 @@ Checked on initial setup:
 ## Program tambahan: `moorust pkg`
 Satu binary statis per program, diunduh dari rilis resminya dan **dicek SHA-256** yang tertanam (file yang berubah ditolak).
 `moorust pkg list` · `install NAME...` · `remove NAME` · `info NAME`. Terpasang di `/data/bin` (ada di PATH).
-Tambahan sendiri di `/etc/pkg.list`: `NAME VERSION SHA256 FILE-DI-ARSIP URL deskripsi`.
+Bawaan: rg, fd, dust, procs, tokei, hyperfine, zoxide, just, gping, bat, eza (arsip `.tar.gz` atau `.zip`). Tambahan sendiri di `/etc/pkg.list`: `NAME VERSION SHA256 FILE-DI-ARSIP URL deskripsi`.
 Built-in baru: `tar`, `gzip`, `gunzip`, `zcat`, `diff -u`, `patch`, `cksum`, `curl` (HTTPS).
 
 Arsip (semua Rust murni): `zip` (`-r -q -0..-9 -j -D -y -x`), `unzip` (`-l -v -t -p -o -n -q -j -d DIR`, menolak nama absolut / `..` / lewat symlink), `xz`/`unxz`/`xzcat`, `bzip2`/`bunzip2`/`bzcat`, `zstd`/`unzstd`/`zstdcat` (opsi `-d -c -k -f -z -t -1..-9`; kompresi zstd hanya level tercepat). `tar` mengenali gzip/xz/bzip2/zstd dari isi berkas saat `-x`/`-t`, dan saat `-c` memakai `-z`/`-J`/`-j`/`--zstd` atau akhiran nama (`.tar.xz`, `.tbz2`, ...).

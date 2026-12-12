@@ -121,6 +121,9 @@ fn download(url: &str, dest: &PathBuf) -> Result<String, String> {
 
 /// Pull one file out of a .tar.gz (or take the file as it is, for a plain binary).
 fn extract(archive: &PathBuf, e: &Entry, out: &PathBuf) -> Result<(), String> {
+    if e.url.ends_with(".zip") {
+        return extract_zip(archive, &e.member, out);
+    }
     let is_archive = e.url.ends_with(".tar.gz") || e.url.ends_with(".tgz");
     if !is_archive {
         fs::copy(archive, out).map_err(|e| e.to_string())?;
@@ -141,6 +144,22 @@ fn extract(archive: &PathBuf, e: &Entry, out: &PathBuf) -> Result<(), String> {
         }
     }
     Err(format!("'{}' is not in the archive", e.member))
+}
+
+/// Pull one file out of a .zip, matched by its last path component.
+fn extract_zip(archive: &PathBuf, member: &str, out: &PathBuf) -> Result<(), String> {
+    let file = fs::File::open(archive).map_err(|e| e.to_string())?;
+    let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("not a readable archive: {}", e))?;
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
+        if entry.is_dir() || entry.name().map_or(true, |n| n.rsplit('/').next() != Some(member)) {
+            continue;
+        }
+        let mut dest = fs::File::create(out).map_err(|e| format!("{}: {}", out.display(), e))?;
+        std::io::copy(&mut entry, &mut dest).map_err(|e| format!("{}: {}", out.display(), e))?;
+        return Ok(());
+    }
+    Err(format!("'{}' is not in the archive", member))
 }
 
 fn install_one(e: &Entry) -> Result<(), String> {
@@ -243,5 +262,96 @@ mod tests {
         assert!(parse_line("rg 1.0 short rg https://x").is_none());
         assert!(parse_line(&format!("../x 1 {} x https://x", sha)).is_none());
         assert!(INDEX.lines().filter_map(parse_line).count() >= 8, "the built-in index must parse");
+    }
+
+    #[test]
+    fn built_in_index_is_pinned_and_complete() {
+        let all: Vec<Entry> = INDEX.lines().filter_map(parse_line).collect();
+        // Every line of the index parsed (a typo would silently drop a program).
+        assert_eq!(all.len(), INDEX.lines().filter(|l| !l.trim().is_empty()).count());
+        for name in ["rg", "fd", "dust", "procs", "tokei", "hyperfine", "zoxide", "just", "gping"] {
+            assert!(all.iter().any(|e| e.name == name), "{} is missing", name);
+        }
+        for e in &all {
+            assert!(e.url.starts_with("https://"), "{}: not HTTPS", e.name);
+            assert!(e.url.ends_with(".tar.gz") || e.url.ends_with(".zip"), "{}: unsupported archive", e.name);
+        }
+        let mut sums: Vec<&str> = all.iter().map(|e| e.sha256.as_str()).collect();
+        sums.sort();
+        sums.dedup();
+        assert_eq!(sums.len(), all.len(), "two programs share a checksum");
+    }
+
+    #[test]
+    fn zip_member_is_found_by_file_name() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("moorust-pkg-zip-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("a.zip");
+        {
+            let mut z = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+            let opts = zip::write::SimpleFileOptions::default();
+            z.start_file("docs/README", opts).unwrap();
+            z.write_all(b"no").unwrap();
+            z.start_file("bin/tool", opts).unwrap();
+            z.write_all(b"binary").unwrap();
+            z.finish().unwrap();
+        }
+        let out = dir.join("out");
+        extract_zip(&archive, "tool", &out).unwrap();
+        assert_eq!(fs::read(&out).unwrap(), b"binary");
+        assert!(extract_zip(&archive, "missing", &out).unwrap_err().contains("not in the archive"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Serve one file over HTTP on a local port, once per connection.
+    fn serve(body: Vec<u8>) -> String {
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut request = [0u8; 2048];
+                let _ = stream.read(&mut request);
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+        format!("http://127.0.0.1:{}/tool.tar.gz", port)
+    }
+
+    #[test]
+    fn install_checks_the_pinned_sha256() {
+        let dir = std::env::temp_dir().join(format!("moorust-pkg-install-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(5);
+        header.set_mode(0o644);
+        header.set_cksum();
+        tar.append_data(&mut header, "tool-1.0/tool", &b"hello"[..]).unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&tar.into_inner().unwrap()).unwrap();
+        let archive = gz.finish().unwrap();
+        let sum = hex(&Sha256::digest(&archive));
+        let url = serve(archive);
+        std::env::set_var("MOORUST_PKG_DIR", &dir);
+        let good = parse_line(&format!("tool 1.0 {} tool {} test", sum, url)).unwrap();
+        install_one(&good).unwrap();
+        let bin = dir.join("bin/tool");
+        assert_eq!(fs::read(&bin).unwrap(), b"hello");
+        assert_eq!(fs::metadata(&bin).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(installed("tool").as_deref(), Some("1.0"));
+        // A different checksum refuses the same bytes and leaves nothing behind.
+        fs::remove_file(&bin).unwrap();
+        fs::remove_file(dir.join("pkg/tool")).unwrap();
+        let bad = parse_line(&format!("tool 1.0 {} tool {} test", "0".repeat(64), url)).unwrap();
+        let err = install_one(&bad).unwrap_err();
+        assert!(err.contains("does not match"), "{}", err);
+        assert!(!bin.exists() && installed("tool").is_none());
+        std::env::remove_var("MOORUST_PKG_DIR");
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

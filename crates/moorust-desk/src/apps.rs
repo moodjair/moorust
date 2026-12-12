@@ -567,6 +567,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
     groups.push_str(&format!("audio:x:{}:\n", audio));
     fs::write(at("/run/group"), groups).map_err(|e| e.to_string())?;
     mount(&at("/run/group"), &at("/etc/group"), "none", libc::MS_BIND)?;
+    if session_uid != 0 {
+        if let Err(e) = crate::chromium::user_folder(&format!("{}/Downloads", home), uid, gid) {
+            eprintln!("desk: {}: {}", app.name, e);
+        }
+    }
     let socket = std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| crate::session::SOCKET.into());
     let mut passed = None;
     if session_uid == 0 {

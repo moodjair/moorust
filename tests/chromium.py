@@ -136,7 +136,9 @@ def chromium():
         key('meta_l', wait=1 * SLOW)
         screen('menu-without')
         key('esc')
-        vm.run('mkdir -p %s/Downloads && wget -q -O %s/Downloads/moorust-chromium.tar.gz %s/chromium.tar.gz && chown -R budi %s/Downloads' % (home, home, host, home), 600)
+        # Downloads made by root, as `sudo mkdir` or an installer does: nobody chowns it here, and
+        # the first launch of a browser has to make it the user's or it cannot save into it.
+        vm.run('mkdir -p %s/Downloads && wget -q -O %s/Downloads/moorust-chromium.tar.gz %s/chromium.tar.gz' % (home, home, host), 600)
 
         # Both add-ons installed with Software; it is the first window, at (60, 60).
         from_menu('software', 8 * SLOW)
@@ -183,6 +185,8 @@ def chromium():
         key('ctrl-l', wait=0.5 * SLOW)
         type_text('%s/hello.zip\n' % host.replace('http://', ''), 6 * SLOW)
         expect(vm, 'download into the user folder', 'cat %s/Downloads/hello.zip' % home, 'unduhan-berhasil', 60 * SLOW)
+        out = vm.run('ls -ldn %s/Downloads' % home)
+        check('the first launch made Downloads the user\'s', ' 1000 ' in out, out)
         screen('download')
         # The window's own menu is an xdg popup.
         key('alt-f', wait=3 * SLOW)

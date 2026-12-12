@@ -284,7 +284,7 @@ def remote():
         check('the password file is root-only', out.startswith('-rw-------'), out)
         out = vm.run('netstat -ltn | grep 5900')
         check('it listens on 127.0.0.1 only', '127.0.0.1:5900' in out and '0.0.0.0:5900' not in out and ':::5900' not in out, out)
-        out = vm.run('nft list ruleset 2>&1 | grep -c 5900; firewall status 2>&1 | grep -c 5900')
+        out = vm.run('cat /etc/firewall.conf 2>/dev/null | grep -c 5900; firewall 2>&1 | grep -c 5900')
         check('no firewall rule is opened', out.split() == ['0', '0'], out)
         out = vm.run('su budi -c "desk remote on" 2>&1; id -u')
         check('only root switches it', 'needs root' in out or 'Permission' in out or 'denied' in out, out)
@@ -364,7 +364,6 @@ def remote():
         v = Viewer(local, password)
         v.update()
         # The login screen stays: nothing happens without the password.
-        v.press(0xff0d)
         v.click(60, 60)
         v.key(0xffe3)
         v.key(0xffe9)

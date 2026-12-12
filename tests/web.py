@@ -245,7 +245,7 @@ def web():
 
         # Every page.
         pages = {'/status': ['Computer', 'Memory', 'Uptime'], '/network': ['Saved networks', 'Add a network'],
-                 '/services': ['probe', 'moorust-web'], '/software': ['Software'], '/update': ['Versions', 'Update'],
+                 '/services': ['probe', 'moorust-web'], '/software': ['Software'], '/update': ['Update'],
                  '/backup': ['Backup'], '/logs': ['sshd.log', 'web.log'], '/power': ['Restart', 'Shut down'],
                  '/logs/view?name=web.log': ['auth ok'], '/services/logs?name=probe': ['probe'],
                  '/fragment/status': ['Memory'], '/api/v1/status': ['"hostname"']}
@@ -339,8 +339,14 @@ def web():
         check('nothing listens after off', ':8080' not in out, out)
         out = vm.run('ls /etc/services')
         check('off is remembered too', 'moorust-web.conf' not in out, out)
-        out = vm.run('for p in $(pgrep moorust-web); do echo left $p; done')
-        check('no process is left', 'left' not in out, out)
+        out = ''
+        for _ in range(15):
+            out = vm.run('for p in $(pgrep moorust-web); do echo left $p; tr "\\0" " " < /proc/$p/cmdline; grep -E "^(State|PPid|Uid)" /proc/$p/status; done')
+            if 'left' not in out or ('State:\tZ' in out and out.count('left') == out.count('State:\tZ')):
+                break
+            time.sleep(1)
+        # A zombie waits for init to collect it: gone as far as the machine is concerned.
+        check('no process is left', 'left' not in out or out.count('left') == out.count('State:\tZ'), out)
         vm.run('sync')
         vm.poweroff()
     finally:

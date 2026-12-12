@@ -408,7 +408,7 @@ Python, git, Node.js, Claude Code, dan Antigravity CLI, disimpan di `/data/dev` 
 Cara kerjanya: `/data/dev/usr` ditampilkan di `/usr` lewat overlay hanya-baca (dipasang oleh init saat boot), jadi path bawaan paket (`/usr/bin/python3`, `/usr/libexec/git-core`) benar, sementara sistem inti tetap Rust. Loader musl Alpine (`/lib/ld-musl-x86_64.so.1`) dan sertifikat CA (`/etc/ssl/certs/ca-certificates.crt`) ada di image dasar. PATH di `/etc/profile`: `/bin:/data/bin:/data/dev/bin:/usr/bin` (perintah MooRust menang); `SHELL=/usr/bin/bash` bila bash terpasang. `pip install` sistem tidak bisa (`/usr` hanya-baca): pakai `python3 -m venv` atau `pip install --user`.
 
 ## Jam dan zona waktu
-Jam disetel otomatis oleh SNTP (`ntp status`, `ntp sync`). Manual: `date -s '2026-12-09 14:30'`. Zona waktu: `timezone list`, `timezone Asia/Jakarta` (disimpan di `/etc/TZ`; nama tak dikenal boleh berupa aturan POSIX seperti `WIB-7`).
+Jam disetel otomatis oleh SNTP (`ntp status`, `ntp sync`; `ntpdate [-q] [SERVER...]` memakai klien yang sama (crate `moorust-ntp`) dan, tanpa nama server, daftar di `/etc/ntp.conf`). `/etc/TZ` dan `/etc/ntp.conf` ada di `/etc`, yang permanen bila ada disk data. Manual: `date -s '2026-12-09 14:30'`. Zona waktu: `timezone list`, `timezone Asia/Jakarta` (disimpan di `/etc/TZ`; nama tak dikenal boleh berupa aturan POSIX seperti `WIB-7`).
 
 ## Gambar di konsol
 `fbview GAMBAR.png|GAMBAR.jpg` menampilkan gambar di layar konsol (framebuffer, diskalakan agar muat); tombol apa saja untuk keluar. Di `mc`, F3 pada file PNG/JPEG memakai penampil yang sama. Hanya di konsol fisik/VGA, tidak lewat SSH.

@@ -1689,9 +1689,17 @@ dependencies = [
  "futures",
  "libc",
  "moorust-fetch",
+ "moorust-ntp",
  "rtnetlink",
  "socket2",
  "tokio",
+]
+
+[[package]]
+name = "moorust-ntp"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -1773,6 +1781,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "moorust-health",
+ "moorust-ntp",
 ]
 
 [[package]]

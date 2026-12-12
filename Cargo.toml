@@ -12,6 +12,7 @@ members = [
     "crates/moorust-os",
     "crates/moorust-wifi",
     "crates/moorust-fetch",
+    "crates/moorust-ntp",
     "crates/moorust-desk",
     "crates/moorust-users",
     "crates/moorust-health",

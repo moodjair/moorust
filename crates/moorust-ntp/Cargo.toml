@@ -1,0 +1,8 @@
+[package]
+name = "moorust-ntp"
+version = "0.1.0"
+edition = "2021"
+description = "The one SNTP client of MooRust: used by the time service (svc ntp) and by netctl ntpdate"
+
+[dependencies]
+libc = "0.2"

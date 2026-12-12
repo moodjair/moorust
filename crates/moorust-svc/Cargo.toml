@@ -11,3 +11,4 @@ path = "src/main.rs"
 [dependencies]
 libc = "0.2"
 moorust-health = { path = "../moorust-health" }
+moorust-ntp = { path = "../moorust-ntp" }

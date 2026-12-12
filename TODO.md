@@ -2,8 +2,8 @@
 
 > **Handoff Note for Claude Sonnet / Coding Agents:**
 > This backlog was compiled from a full audit of `origin/main` (`ae7371b`, 18 crates, ~104k LOC Rust, 612 unit tests).
-> Work through priorities from **P0 → P4**. Keep all core OS invariants intact (pure-Rust static `x86_64-unknown-linux-musl` for core userspace, direct kernel APIs, PID 1 safety, QEMU-verified tests before pushing).
-> **Note on local repo hygiene:** Sync local `/home/moolux/moorust` (`main`) with `origin/main` before committing new work from that checkout, and prune merged git worktrees once done.
+> Work through priorities from **P0 → P5**. Keep all core OS invariants intact (pure-Rust static `x86_64-unknown-linux-musl` for core userspace, direct kernel APIs, PID 1 safety, QEMU-verified tests before pushing).
+> **Note on repo hygiene:** Prune merged git worktrees once active branches finish.
 
 ---
 
@@ -180,3 +180,50 @@
     - Add `kernel/` config fragments + build script to optionally compile a hardened mainline LTS kernel directly (enabling `CONFIG_LOCK_DOWN_KERNEL`, `CONFIG_HARDENED_USERCOPY`, `CONFIG_INIT_ON_ALLOC_DEFAULT_ON`, trimmed unused subsystems) without depending solely on Alpine's packaging cadence.
   - [ ] **Bare-Metal Test Matrix:**
     - Verify Live USB + disk install + WiFi + audio + suspend + A/B rollback on at least 2–3 real `x86_64` machines (e.g., Intel laptop, AMD mini-PC, dual-NIC router box) and log hardware compatibility results in `docs/hardware.md`.
+
+---
+
+## P5 — Public Distribution & Launch Readiness
+
+> **Goal:** Make MooRust legally compliant, trustworthy to download, effortless to try in 5 minutes, and ready for public distribution (GitHub Releases, Reddit `r/linux`, Hacker News, DistroWatch).
+
+### 1. Licensing & Legal Compliance (Mandatory Before Publishing ISOs)
+- **Current gap:** No root `LICENSE` file exists yet, while published ISOs redistribute GPLv2 Linux kernel binaries, GPLv3 GRUB binaries, and redistributable firmware blobs.
+- **Tasks:**
+  - [ ] Add an explicit root `LICENSE` file for MooRust userspace (e.g., MIT / Apache-2.0 or GPLv3).
+  - [ ] Add `THIRD_PARTY_LICENSES.md` / `NOTICE` documenting licenses for bundled Linux kernel (GPLv2), GRUB (GPLv3), Alpine `linux-firmware-*`, embedded fonts, and Rust crate dependencies.
+  - [ ] Ensure every public ISO release includes GPL-compliant corresponding source references (exact pinned kernel/GRUB package versions + upstream source URLs or mirrored source tarballs).
+
+### 2. Release Pipeline, Trust Chain & VM/Cloud Images
+- **Tasks:**
+  - [ ] Create `.github/workflows/release.yml` triggered on version tags (`v*`) to build and publish official release artifacts on GitHub Releases:
+    - `moorust-X.Y.Z.iso` (GUI Desktop, LTS drivers)
+    - `moorust-cli-X.Y.Z.iso` (CLI/Server/Router, LTS drivers)
+    - `moorust-cli-X.Y.Z-vm.iso` (lean VM edition)
+    - Pre-built virtual disk images (`.qcow2` for QEMU/KVM/Proxmox, `.vmdk` / `.ova` for VirtualBox/VMware) so users can test-drive MooRust in 1 minute without flashing a USB stick.
+    - `SHA256SUMS` + detached cryptographic signature (`SHA256SUMS.sig` via Ed25519/minisign or GPG) with the public key published in the repo and website.
+  - [ ] **Production Update Key Management:**
+    - Separate development signing keys from the official production Ed25519 release key; back up the production key offline.
+    - Support **key rotation** in `moorust-os/src/updater.rs` (`/usr/lib/moorust/update.pub` accepting a list of trusted public keys so key rotation never strands installed systems).
+  - [ ] **Official Update & Package Hosting:**
+    - Host signed update manifests, bundles, and `moorust pkg` repository on a stable static CDN/domain (e.g., `dl.moorust.org` / Cloudflare R2 / GitHub Releases) with `stable` and `testing` channels.
+    - Pre-configure the official `stable` update URL as the default inside release ISOs so installed machines get one-click updates out of the box.
+
+### 3. First-Impression, Landing Page & Documentation Structure
+- **Current gap:** `README.md` is 54 KB with no screenshots/media, making it dense for first-time visitors.
+- **Tasks:**
+  - [ ] Split deep manuals out of `README.md` into `docs/` (`docs/install.md`, `docs/desktop.md`, `docs/router.md`, `docs/server.md`, `docs/wifi.md`, `docs/security.md`, `docs/hardware.md`).
+  - [ ] Turn `README.md` into a crisp landing page:
+    - Clear 1-sentence value proposition & comparison table (size, boot time, pure-Rust core, atomic A/B rollback).
+    - Screenshots & short demo GIFs (Desktop GUI, `mc`/`wifi` TUI, Web Admin UI, boot speed).
+    - 3-step Quick Start (Download → Verify checksum → Run in QEMU / VirtualBox / USB via Ventoy, Etcher, or Rufus).
+  - [ ] Publish a clean static website (GitHub Pages / Cloudflare Pages) with direct ISO/VM downloads, checksum verification commands, screenshots, Hardware Compatibility List (HCL), and Getting Started docs.
+
+### 4. First-Boot UX, OS Identity & Community Governance
+- **Tasks:**
+  - [ ] **Standard `/etc/os-release`:** Populate freedesktop-compliant `/etc/os-release` (`NAME`, `PRETTY_NAME`, `ID=moorust`, `VERSION_ID`, `HOME_URL`, `DOCUMENTATION_URL`, `BUG_REPORT_URL`).
+  - [ ] **First-Boot Welcome Wizard (OOBE):** On first live/installed desktop boot, guide new users through keyboard layout, WiFi, account creation, timezone, and "Install to Disk" vs "Try Live".
+  - [ ] **Installer Safety & Clarity:** Show clear disk/partition preview before erasing any drive (highlighting existing OS partitions to prevent accidental data loss), and evaluate future dual-boot / custom-partition support.
+  - [ ] **Release Cadence & `CHANGELOG.md`:** Move past static `0.8.0` to disciplined SemVer releases (`v0.9.0-beta.1` → `v1.0.0`) with user-facing release notes, breaking changes, and known limitations.
+  - [ ] **Open-Source Governance Files:** Add `SECURITY.md` (vulnerability disclosure policy), `CONTRIBUTING.md`, and `.github/ISSUE_TEMPLATE/` (Bug Report requesting `moorust diag` output, and Hardware Compatibility Report).
+  - [ ] **Pre-Launch Verification Gate:** Before public announcement (HN / `r/linux` / DistroWatch), verify boot + install + networking + rollback across ≥3 physical `x86_64` machines and major hypervisors (QEMU, VirtualBox, VMware, Proxmox), and publish an honest breakdown of beta limits and Core Pure-Rust vs Add-on boundaries.

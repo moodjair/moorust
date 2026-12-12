@@ -252,6 +252,7 @@ def storage():
         vm.run('echo catatan-tetap > /root/note; echo buang > /root/gone; echo kotak-saya > /etc/hostname')
         vm.run('netctl set-ip eth0 10.0.2.77/24 10.0.2.2; netctl set-dns 10.0.2.3')
         vm.run('rm /root/gone')
+        vm.run('timezone Asia/Jakarta >/dev/null; printf "server 10.0.2.2:1234\\n" > /etc/ntp.conf')
         key = vm.run('sha256sum /etc/ssh/ssh_host_ed25519_key')
         check('poweroff', vm.poweroff())
     finally:
@@ -266,6 +267,8 @@ def storage():
         check('file survives', vm.run('cat /root/note') == 'catatan-tetap')
         check('deleted file stays deleted', 'gone' not in vm.run('ls /root'))
         check('hostname survives', vm.run('hostname') == 'kotak-saya')
+        out = vm.run('cat /etc/TZ; cat /etc/ntp.conf; date +%Z')
+        check('time zone and ntp.conf survive', 'Asia/Jakarta' in out and 'server 10.0.2.2:1234' in out and out.split()[-1] == 'WIB', out)
         out = vm.run('ifconfig eth0')
         check('static address is applied at boot', 'inet 10.0.2.77' in out, out)
         check('SSH host key is unchanged', vm.run('sha256sum /etc/ssh/ssh_host_ed25519_key') == key)

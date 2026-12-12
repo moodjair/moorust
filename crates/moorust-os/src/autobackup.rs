@@ -409,7 +409,12 @@ impl SftpTarget {
         if out.status.success() {
             Ok(said)
         } else {
-            let why = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("the server did not accept the session");
+            let print = err.lines().find(|l| l.contains("fingerprint is")).map(|l| l.trim().to_string());
+            let why = if err.contains("Unknown server key") || err.contains("authenticity of host") {
+                format!("the host key of {} is not known{}", self.server.host, print.map_or(String::new(), |p| format!(": {}", p)))
+            } else {
+                err.lines().find(|l| l.contains("HAS CHANGED")).or_else(|| err.lines().rev().find(|l| !l.trim().is_empty())).unwrap_or("the server did not accept the session").to_string()
+            };
             Err(format!("sftp to {}@{}: {}", self.server.user, self.server.host, why))
         }
     }
@@ -696,7 +701,7 @@ fn ensure_identity(ctx: &Ctx) -> Result<(), String> {
     if key.exists() {
         return Ok(());
     }
-    let ok = Command::new("/bin/ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-f"]).arg(&key).stdin(Stdio::null()).status().is_ok_and(|s| s.success());
+    let ok = Command::new("/bin/ssh-keygen").arg(&key).stdout(Stdio::null()).stdin(Stdio::null()).status().is_ok_and(|s| s.success());
     if ok { Ok(()) } else { Err("could not make the SSH key for the backup server".into()) }
 }
 

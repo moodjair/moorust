@@ -8,6 +8,7 @@ import functools
 import hashlib
 import http.server
 import io
+import json
 import os
 import re
 import shutil
@@ -860,6 +861,18 @@ def booted(vm, timeout=240):
     return 'Perintah yang sering' in ANSI.sub('', out)
 
 
+def identity_on(image):
+    """The new system's settings on the data partition of a disk image, read without root."""
+    layout = json.loads(subprocess.run(['/usr/sbin/sfdisk', '-J', image], check=True, capture_output=True, text=True).stdout)
+    start = layout['partitiontable']['partitions'][2]['start'] * 512
+    out = ''
+    for path in ['/overlay/etc/hostname', '/overlay/etc/passwd', '/overlay/etc/sudo.users', '/overlay/etc/ssh/password.budi']:
+        out += subprocess.run(['/usr/sbin/debugfs', '-R', 'cat ' + path, '%s?offset=%d' % (image, start)],
+                              capture_output=True, text=True).stdout
+    out += subprocess.run(['/usr/sbin/debugfs', '-R', 'ls -l /home', '%s?offset=%d' % (image, start)], capture_output=True, text=True).stdout
+    return out
+
+
 def install():
     """Install from the ISO, boot the disk, update it, and survive bad updates."""
     iso_image = iso_path('virt')
@@ -870,12 +883,15 @@ def install():
     disk = WORK + '/installed.img'
     with open(disk, 'wb') as f:
         f.truncate(40 << 30)  # sparse: the data filesystem must grow from 64 MiB to this
+    second = WORK + '/second.img'
+    with open(second, 'wb') as f:
+        f.truncate(8 << 30)
     drive = ['-drive', 'file=%s,format=raw,if=virtio' % disk]
     key = WORK + '/osid'
     subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', key], check=True)
     public = open(key + '.pub').read().strip()
 
-    vm = VM(boot=['-cdrom', iso_image], extra=drive)
+    vm = VM(boot=['-cdrom', iso_image], extra=drive + ['-drive', 'file=%s,format=raw,if=virtio' % second])
     try:
         if not check('live system boots from the ISO', serial_entry(vm), vm.term.screen()):
             return
@@ -884,11 +900,21 @@ def install():
         check('asks before erasing', 'ERASED' in out, out)
         out = vm.send('tidak\r', 20)
         check('anything else cancels', 'nothing was changed' in out, out)
-        out = vm.run("echo 'rahasia-123' | moorust install /dev/vda --serial --yes --hostname kantor-uji --user budi --password-stdin", 240)
+        out = vm.run('moorust install /dev/vda --serial --yes --hostname kantor-uji', 240)
         if not check('installs', '[install] done' in out, out):
             return
-        check('installs with the first account', '[install] account budi' in out, out)
+        # The guided installer's answers, on a second blank disk (a first account makes the
+        # installed console ask for a login, so this one is read from the host afterwards).
+        out = vm.run('moorust install /dev/vdb --yes --hostname kantor-dua --user Budi --password-stdin < /dev/null', 60)
+        check('a bad user name is refused before the disk is touched', 'user name' in out and 'ERASED' not in out, out)
+        out = vm.run("echo pendek | moorust install /dev/vdb --yes --user budi --password-stdin", 60)
+        check('a short password is refused', 'characters or more' in out, out)
+        out = vm.run("echo 'rahasia-123' | moorust install /dev/vdb --yes --hostname kantor-dua --user budi --password-stdin", 240)
+        check('installs with the first account', '[install] account budi' in out and '[install] done' in out, out)
         vm.poweroff()
+        who = identity_on(second)
+        check('the second disk has the name, the account and a hashed password',
+              'kantor-dua' in who and 'budi:x:1000:1000' in who and '/data/home/budi' in who and '$argon2' in who and 'rahasia' not in who, who)
     finally:
         vm.kill()
 
@@ -924,11 +950,8 @@ def install():
     try:
         if not check('installed disk boots with BIOS', booted(vm), vm.term.screen()):
             return
-        out = vm.run('hostname; cat /etc/hostname; cat /etc/sudo.users; grep budi /etc/passwd; ls -ld /data/home/budi;'
-                     ' ls /etc/ssh/password.budi; cat /etc/ssh/password.budi | head -c 7')
-        check('computer name and first account are on the installed disk',
-              'kantor-uji' in out and 'budi' in out and 'drwx------' in out and '$argon2' in out
-              and '/data/home/budi' in out, out)
+        out = vm.run('hostname; cat /etc/hostname')
+        check('the computer name was set by the installer', out.split() == ['kantor-uji', 'kantor-uji'], out)
         out = vm.run('moorust status; firewall status; df -k /data | grep -o "[0-9]\\{8,\\}" | head -1')
         check('slot a, firewall on', 'running slot : a' in out and '22/tcp' in out, out)
         check('data filesystem fills the disk', int(out.split()[-1]) > 30_000_000, out)

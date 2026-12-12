@@ -429,6 +429,7 @@ Compositor Wayland sendiri (`crates/moorust-desk`, Rust, tanpa libwayland/xkbcom
 
 - Panel: Menu (atau tombol Super), pintasan File/Browser/Terminal, daftar jendela, jam. Ikon desktop (klik ganda). Notifikasi di kanan atas.
 - Jendela: geser, perbesar, kecilkan, tutup (Alt+F4), Alt+Tab; digeser ke tepi kiri/kanan = setengah layar, ke tepi atas = penuh.
+- Jendela yang dibuka lebih besar dari layar (VS Code, OnlyOffice di layar kecil) diminta mengecil sebesar ruang yang ada (layar dikurangi panel dan bilah judul) dan digeser agar tepi kanannya terlihat; ukuran yang dikembalikan sesudah "maximize" juga dibatasi. Ukuran tetap bisa diubah dengan tangan. Bilah judul hanya satu: desktop menawarkan `xdg-decoration` dan protokol server-decoration KDE (yang dicari GTK 3: Remmina, dialog Save File Chromium), jadi aplikasi tidak menggambar bilah sendiri.
 - Ruang kerja (workspace) 4 buah: Ctrl+Alt+Kiri/Kanan pindah, dengan Shift jendela aktif ikut, Super+1..4 langsung; kotak-kotak di panel untuk klik. Daftar jendela panel dan Alt+Tab hanya ruang kerja saat ini.
 - Riwayat clipboard: Super+V menampilkan 20 teks terakhir yang disalin (hanya di memori, dilewati bila ditandai kata sandi, dihapus saat log out); pilih satu lalu Ctrl+V. "Clear history" mengosongkan.
 - Seret dan lepas berkas: dari Files ke folder/tempat di sisi/jendela Files lain/peramban (text/uri-list); lepas = salin, dengan Shift = pindah, ke Trash = buang.
@@ -490,6 +491,7 @@ sudo desk addon install chromium moorust-chromium.tar.gz   # atau: sudo tar -xzf
 - Gambar dengan CPU lewat `wl_shm` (`--disable-gpu`; driver Mesa tidak disertakan).
 - Profil di `/data/chromium-profile/NAMA` dan `/data/chrome-profile/NAMA` (ikut `moorust backup`), unduhan di `~/Downloads` (sesi root: `/data/downloads`). Di dalamnya hanya folder Downloads milik user yang terlihat, jadi berkas yang akan diunggah harus ditaruh di situ.
 - RAM: sediakan setidaknya 2 GB bebas. Tanpa disk permanen, `/data` ada di RAM.
+- **Mencetak**: browser (dan OnlyOffice) memakai libcups, dan menemukan server CUPS buatan MooRust di soket `/run/cups/cups.sock` di dalam filesystem-nya (`CUPS_SERVER`; dijalankan oleh `desk` selama programnya hidup, sebagai user yang sama, kode di `crates/moorust-desk/src/print/cups.rs`). Setiap printer yang disimpan dengan `print add` (atau Printers di Settings) muncul sebagai antrean dengan nama yang sama; dokumen PDF dari dialog cetak diteruskan lewat jalur cetak MooRust sendiri (PDF apa adanya, atau digambar ulang bagi printer yang tidak membaca PDF). Antrean tambahan **Save-as-PDF** menyimpan dokumen ke Downloads (cadangan bila tidak ada printer). Hanya operasi IPP yang dipakai libcups yang ada; tanpa login, tanpa PPD, tanpa mengelola antrean. Printer yang hanya ditemukan di jaringan tapi belum disimpan tidak ditawarkan. Diuji dengan printer palsu (`tests/ipp_printer.py`), `lp` dan libcups asli; printer fisik belum dicoba.
 
 ### Program lain di Software
 
@@ -501,7 +503,7 @@ tanda tangan atau checksum-nya:
 - **ArtCraft Launcher**, **VS Code**, **Remmina**, **VLC**, **OnlyOffice**: dipasang ke Debian
   tersendiri di `/data/apps` (overlay di atas bundel Chromium, jadi Chromium harus ada dulu).
 
-VLC dan OnlyOffice hanya bisa tampil lewat X11, jadi berjalan di Xwayland (satu jendela). Program
+VLC dan OnlyOffice hanya bisa tampil lewat X11, jadi berjalan di Xwayland (satu jendela). Window manager di dalamnya (openbox) tidak menggambar bingkai dan memenuhkan jendela program ke seluruh layar Xwayland, jadi tidak ada bingkai hitam atau bilah judul kedua; judul jendela diambil dari nama program (`MOORUST_TITLE`), bukan "Xwayland on :10". Program
 yang dipasang oleh ArtCraft Launcher muncul di grup Office pada menu mulai.
 
 Dari baris perintah: `sudo desk addon install|remove NAMA`. Tombol **Check for updates** (atau

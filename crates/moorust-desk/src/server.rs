@@ -16,6 +16,7 @@ use wayland_server::protocol::{
 use wayland_server::{Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, New, Resource};
 
 mod history;
+mod kdedeco;
 mod menu;
 mod osk;
 mod cliphist;
@@ -411,6 +412,33 @@ impl State {
         win.xdg.configure(serial);
     }
 
+    /// The room for a window's content: the screen less the panel and the title bar.
+    fn room(&self) -> (i32, i32) {
+        (self.screen.0, self.screen.1 - PANEL_H - TITLE_H)
+    }
+
+    /// What a window is given back after being maximized: never larger than the screen.
+    fn remembered(&self, x: i32, y: i32, w: i32, h: i32) -> (i32, i32, i32, i32) {
+        let (w, h) = touch::fit((w, h), self.room()).unwrap_or((w, h));
+        let (x, y) = touch::placed((x, y), (w, h), self.screen, TITLE_H, PANEL_H);
+        (x, y, w, h)
+    }
+
+    /// A window that opens wider or taller than the screen is asked for a size that fits
+    /// and put where its right edge shows. It can still be resized afterwards.
+    fn fit_new(&mut self, i: usize) {
+        let size = Self::size_of(&self.windows[i].surface);
+        let mut size = size;
+        if let Some(fit) = touch::fit(size, self.room()) {
+            if !self.windows[i].fixed {
+                self.ask_size(i, fit.0, fit.1);
+            }
+            size = fit;
+        }
+        let w = &mut self.windows[i];
+        (w.x, w.y) = touch::placed((w.x, w.y), size, self.screen, TITLE_H, PANEL_H);
+    }
+
     fn toggle_maximized(&mut self, i: usize) {
         if self.windows[i].fixed {
             return;
@@ -419,6 +447,7 @@ impl State {
         self.settle = None;
         let (ww, wh) = Self::size_of(&self.windows[i].surface);
         let screen = self.screen;
+        let remembered = self.remembered(self.windows[i].x, self.windows[i].y, ww, wh);
         let w = &mut self.windows[i];
         let (width, height) = match w.restore.take() {
             Some((x, y, width, height)) => {
@@ -426,7 +455,7 @@ impl State {
                 (width, height)
             }
             None => {
-                w.restore = Some((w.x, w.y, ww, wh));
+                w.restore = Some(remembered);
                 (w.x, w.y) = (0, TITLE_H);
                 (screen.0, screen.1 - PANEL_H - TITLE_H)
             }
@@ -446,8 +475,9 @@ impl State {
         }
         let (ww, wh) = Self::size_of(&self.windows[i].surface);
         let (width, height) = (self.screen.0 / 2, self.screen.1 - PANEL_H - TITLE_H);
+        let remembered = self.remembered(self.windows[i].x, self.windows[i].y, ww, wh);
         let w = &mut self.windows[i];
-        w.restore.get_or_insert((w.x, w.y, ww, wh));
+        w.restore.get_or_insert(remembered);
         (w.x, w.y) = (if side == 0 { 0 } else { width }, TITLE_H);
         self.ask_size(i, width, height);
     }
@@ -2150,6 +2180,7 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for State {
                             // It shows up where the user is now, even if they switched
                             // while it was starting.
                             state.windows[i].desk = state.ext.desks.current;
+                            state.fit_new(i);
                             state.raise(i);
                         }
                     }
@@ -2296,19 +2327,30 @@ impl Dispatch<xdg_surface::XdgSurface, wl_surface::WlSurface> for State {
 }
 
 impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
-    fn request(state: &mut Self, _: &Client, toplevel: &xdg_toplevel::XdgToplevel, request: xdg_toplevel::Request, _: &(), _: &DisplayHandle, _: &mut DataInit<'_, Self>) {
+    fn request(state: &mut Self, client: &Client, toplevel: &xdg_toplevel::XdgToplevel, request: xdg_toplevel::Request, _: &(), dh: &DisplayHandle, _: &mut DataInit<'_, Self>) {
         match request {
             xdg_toplevel::Request::SetTitle { title } => {
                 if let Some(w) = state.windows.iter_mut().find(|w| &w.toplevel == toplevel) {
-                    w.title = title;
+                    let environ = client.get_credentials(dh).ok().and_then(|c| std::fs::read(format!("/proc/{}/environ", c.pid)).ok()).unwrap_or_default();
+                    w.title = x11_title(title, &environ);
                     state.dirty = true;
                 }
             }
             xdg_toplevel::Request::Move { .. } => state.client_move(toplevel, None),
             xdg_toplevel::Request::Resize { edges, .. } => state.client_move(toplevel, Some(u32::from(edges) as u8 & 15)),
-            xdg_toplevel::Request::SetMaximized | xdg_toplevel::Request::UnsetMaximized | xdg_toplevel::Request::SetFullscreen { .. } | xdg_toplevel::Request::UnsetFullscreen => {
+            xdg_toplevel::Request::SetMaximized | xdg_toplevel::Request::SetFullscreen { .. } => {
                 if let Some(i) = state.windows.iter().position(|w| &w.toplevel == toplevel) {
-                    state.toggle_maximized(i);
+                    // Asking for what it already is changes nothing (it would be undone).
+                    if state.windows[i].restore.is_none() {
+                        state.toggle_maximized(i);
+                    }
+                }
+            }
+            xdg_toplevel::Request::UnsetMaximized | xdg_toplevel::Request::UnsetFullscreen => {
+                if let Some(i) = state.windows.iter().position(|w| &w.toplevel == toplevel) {
+                    if state.windows[i].restore.is_some() {
+                        state.toggle_maximized(i);
+                    }
                 }
             }
             xdg_toplevel::Request::SetMinimized => {
@@ -2339,6 +2381,15 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
         state.held = false;
         state.dirty = true;
     }
+}
+
+/// The title Xwayland gives the one window it shows ("Xwayland on :10") says nothing: the
+/// script that starts it names the program in MOORUST_TITLE, and that is the title.
+fn x11_title(title: String, environ: &[u8]) -> String {
+    if !title.starts_with("Xwayland on ") {
+        return title;
+    }
+    environ.split(|&b| b == 0).find_map(|v| v.strip_prefix(b"MOORUST_TITLE=")).map(|t| String::from_utf8_lossy(t).into_owned()).filter(|t| !t.is_empty()).unwrap_or_else(|| "X11 program".into())
 }
 
 pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
@@ -2599,4 +2650,27 @@ pub fn run(autostart: &[String], boot: bool) -> Result<(), String> {
     }
     let _ = std::fs::remove_file(SOCKET);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xwayland_window_is_named_after_its_program() {
+        let env = b"HOME=/root\0MOORUST_TITLE=VLC media player\0PATH=/bin\0";
+        assert_eq!(x11_title("Xwayland on :10".into(), env), "VLC media player");
+        assert_eq!(x11_title("Xwayland on :10".into(), b"HOME=/\0"), "X11 program");
+        assert_eq!(x11_title("Notes".into(), env), "Notes");
+    }
+
+    #[test]
+    fn a_wide_window_opens_within_the_screen() {
+        // The Xwayland screen of OnlyOffice and VLC is 1200x700; the screen here 1024x768.
+        let room = (1024, 768 - PANEL_H - TITLE_H);
+        let size = touch::fit((1200, 700), room).unwrap();
+        assert_eq!(size, (1024, 700));
+        let (x, y) = touch::placed((60, 60), size, (1024, 768), TITLE_H, PANEL_H);
+        assert!(x + size.0 <= 1024 && y + size.1 <= 768 - PANEL_H);
+    }
 }

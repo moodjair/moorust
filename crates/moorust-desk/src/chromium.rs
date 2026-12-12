@@ -93,7 +93,7 @@ pcm.!default {
 
 /// Run `f` with the user's rights on files, so that nothing they put in their own folders
 /// makes root create or change something elsewhere.
-fn as_user<T>(uid: u32, gid: u32, f: impl FnOnce() -> T) -> T {
+pub(crate) fn as_user<T>(uid: u32, gid: u32, f: impl FnOnce() -> T) -> T {
     // SAFETY: only changes which account file system calls are checked against.
     unsafe {
         libc::setfsgid(gid);
@@ -108,7 +108,22 @@ fn as_user<T>(uid: u32, gid: u32, f: impl FnOnce() -> T) -> T {
     result
 }
 
-fn dir(path: &str) -> Result<(), String> {
+/// The user's own folder (Downloads): made if it is missing, and theirs even when something
+/// else made it first (a root shell, an installer). The browser asks where to save instead of
+/// saving when it cannot write to its folder, and what it was told to open is lost.
+pub(crate) fn user_folder(path: &str, uid: u32, gid: u32) -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    as_user(uid, gid, || dir(path))?;
+    // Not following a link: the user could point it anywhere.
+    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {}", path, e))?;
+    if meta.is_dir() && (meta.uid() != uid || meta.mode() & 0o700 != 0o700) {
+        own(path, uid, gid)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(meta.mode() & 0o7777 | 0o700)).map_err(|e| format!("{}: {}", path, e))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn dir(path: &str) -> Result<(), String> {
     std::fs::create_dir_all(path).map_err(|e| format!("{}: {}", path, e))
 }
 
@@ -136,7 +151,7 @@ pub fn run(browser: Browser, url: Option<&str>) -> Result<(), String> {
         "/data/downloads".to_string()
     } else {
         let downloads = format!("{}/Downloads", std::env::var("HOME").map_err(|_| "no HOME".to_string())?);
-        as_user(uid, gid, || dir(&downloads))?;
+        user_folder(&downloads, uid, gid)?;
         downloads
     };
     // Settings, cookies and the cache stay outside the bundle, so that an update keeps them.
@@ -221,6 +236,12 @@ pub fn run(browser: Browser, url: Option<&str>) -> Result<(), String> {
     std::fs::write(at("/run/group"), groups).map_err(|e| e.to_string())?;
     mount(&at("/run/group"), &at("/etc/group"), "none", libc::MS_BIND)?;
 
+    // Printing: libcups finds a server at this socket, kept by a helper that ends with the
+    // browser. Without it the browser can still save a page as PDF itself.
+    if let Err(e) = moorust_desk::print::cups::start(&at(moorust_desk::print::cups::SOCKET_IN), uid, gid, &downloads) {
+        eprintln!("desk: {}: no printing: {}", command, e);
+    }
+
     // A root session's socket is closed to nobody: connect now and pass the connection on.
     let socket = std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| crate::session::SOCKET.into());
     let mut passed = None;
@@ -249,7 +270,7 @@ pub fn run(browser: Browser, url: Option<&str>) -> Result<(), String> {
     }
     first_settings();
     let mut c = Command::new(browser.program());
-    c.env_clear().env("HOME", HOME).env("USER", &name).env("LOGNAME", &name).env("PATH", "/usr/bin:/bin").env("LANG", "C.UTF-8").env("XDG_RUNTIME_DIR", "/tmp");
+    c.env_clear().env("HOME", HOME).env("USER", &name).env("LOGNAME", &name).env("PATH", "/usr/bin:/bin").env("LANG", "C.UTF-8").env("XDG_RUNTIME_DIR", "/tmp").env("CUPS_SERVER", moorust_desk::print::cups::SOCKET_IN);
     match passed {
         Some(fd) => c.env("WAYLAND_SOCKET", fd.to_string()),
         None => c.env("WAYLAND_DISPLAY", "/run/wayland-0"),

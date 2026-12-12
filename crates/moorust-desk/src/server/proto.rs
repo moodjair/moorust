@@ -595,6 +595,7 @@ pub fn globals(dh: &DisplayHandle) {
     dh.create_global::<State, zxdg_decoration_manager_v1::ZxdgDecorationManagerV1, _>(1, ());
     dh.create_global::<State, wp_cursor_shape_manager_v1::WpCursorShapeManagerV1, _>(1, ());
     super::primary::global(dh);
+    super::kdedeco::global(dh);
 }
 
 impl Dispatch<wl_subcompositor::WlSubcompositor, ()> for State {

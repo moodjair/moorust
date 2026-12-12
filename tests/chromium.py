@@ -17,6 +17,7 @@ import time
 import urllib.parse
 
 from common import ROOT, check, finish
+from ipp_printer import Printer
 from desktop import INITRD, WORK, click, expect, heard_tone, key, machine, screen, type_text, until
 
 BUNDLE = ROOT + '/build/moorust-chromium.tar.gz'
@@ -113,6 +114,8 @@ def chromium():
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), functools.partial(Site, directory=web))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     host = 'http://10.0.2.2:%d' % server.server_port
+    # A network printer that prints nothing: the guest reaches it through the host's loopback.
+    printer = Printer()
 
     heard = WORK + '/heard.wav'
     vm = machine(INITRD, 'console=tty0 console=ttyS0', [
@@ -133,10 +136,13 @@ def chromium():
         type_text('rahasia123\n', 4)
         expect(vm, 'login opens a session', 'ls /run/user/1000', 'desk.sock')
         home = '/data/home/budi'
+        vm.run('print add fake ipp://10.0.2.2:%d/ipp/print && print default fake' % printer.port)
         key('meta_l', wait=1 * SLOW)
         screen('menu-without')
         key('esc')
-        vm.run('mkdir -p %s/Downloads && wget -q -O %s/Downloads/moorust-chromium.tar.gz %s/chromium.tar.gz && chown -R budi %s/Downloads' % (home, home, host, home), 600)
+        # Downloads made by root, as `sudo mkdir` or an installer does: nobody chowns it here, and
+        # the first launch of a browser has to make it the user's or it cannot save into it.
+        vm.run('mkdir -p %s/Downloads && wget -q -O %s/Downloads/moorust-chromium.tar.gz %s/chromium.tar.gz' % (home, home, host), 600)
 
         # Both add-ons installed with Software; it is the first window, at (60, 60).
         from_menu('software', 8 * SLOW)
@@ -157,8 +163,8 @@ def chromium():
         screen('software-installed')
         key('alt-f4', wait=2 * SLOW)
         vm.run('rm %s/Downloads/moorust-chromium.tar.gz' % home)
-        out = vm.run('ls /data')
-        check('no staging is left behind', 'addon' not in out, out)
+        out = vm.run('ls -A /data')
+        check('no staging is left behind', '.addon-new' not in out, out)
         key('meta_l', wait=1 * SLOW)
         screen('menu-with')
         key('esc')
@@ -180,10 +186,25 @@ def chromium():
         check('the page may start sound', reported('audio=started', 20), str(reports))
         time.sleep(5 * SLOW)
         # Downloads: an archive opened by address goes to the user's folder.
+        vm.run('echo unduhan-berhasil > /run/chromium/1000/hello.zip && chown 1000:1000 /run/chromium/1000/hello.zip')
         key('ctrl-l', wait=0.5 * SLOW)
-        type_text('%s/hello.zip\n' % host.replace('http://', ''), 6 * SLOW)
+        # From a file, not the test's web server: Chromium makes an HTTP download wait for a click
+        # on Keep in its own bubble ("Unconfirmed ... .crdownload"), which says nothing about us.
+        type_text('file:///tmp/hello.zip\n', 6 * SLOW)
         expect(vm, 'download into the user folder', 'cat %s/Downloads/hello.zip' % home, 'unduhan-berhasil', 60 * SLOW)
+        out = vm.run('ls -ldn %s/Downloads' % home)
+        check('the first launch made Downloads the user\'s', ' 1000 ' in out, out)
         screen('download')
+        # Printing: the browser's print dialog finds the printer saved with `print add`
+        # through the CUPS server MooRust offers it, and the PDF reaches the printer.
+        key('ctrl-p', wait=20 * SLOW)
+        screen('print-preview')
+        key('ret', wait=15 * SLOW)
+        end = time.time() + 60 * SLOW
+        while not printer.jobs and time.time() < end:
+            time.sleep(1)
+        check('Chromium prints to the saved printer', printer.jobs and printer.jobs[0][2].startswith(b'%PDF'),
+              str(printer.requests) + vm.run('tail -20 /tmp/desk.log'))
         # The window's own menu is an xdg popup.
         key('alt-f', wait=3 * SLOW)
         screen('popup')
@@ -216,6 +237,7 @@ def chromium():
     finally:
         vm.kill()
         server.shutdown()
+        printer.close()
     check('its tone reaches the sound card', heard_tone(heard, 1000))
 
 

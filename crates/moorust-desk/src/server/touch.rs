@@ -102,6 +102,24 @@ pub fn resized(edges: u8, start: (i32, i32, i32, i32), dx: i32, dy: i32, min: (i
     (w, h)
 }
 
+/// The content size to ask for when an application opens (or restores) wider or taller than
+/// the room there is: `avail` is the size of the content area (the screen less the panel
+/// and the title bar). `None` when it fits.
+pub fn fit(size: (i32, i32), avail: (i32, i32)) -> Option<(i32, i32)> {
+    let (w, h) = (size.0.min(avail.0.max(1)), size.1.min(avail.1.max(1)));
+    ((w, h) != size).then_some((w, h))
+}
+
+/// A window's place with its whole width and height on the screen where it fits, else
+/// with its top left corner on the screen: so the right edge is never out of reach.
+/// `size` is the content size, `screen` the full screen, `bar` the title bar's height and
+/// `panel` the panel's.
+pub fn placed(at: (i32, i32), size: (i32, i32), screen: (i32, i32), bar: i32, panel: i32) -> (i32, i32) {
+    let x = at.0.clamp(0, (screen.0 - size.0).max(0));
+    let y = at.1.clamp(bar, (screen.1 - panel - size.1).max(bar));
+    (x, y)
+}
+
 /// Where a window resized from `edges` goes once it has the size `now`: the opposite
 /// edges stay where they were.
 pub fn anchored(edges: u8, start: (i32, i32, i32, i32), now: (i32, i32)) -> (i32, i32) {
@@ -173,6 +191,25 @@ mod tests {
     use super::*;
 
     const F: Frame = Frame { x: 100, y: 100, w: 400, h: 300, title: 26 };
+
+    #[test]
+    fn a_wide_window_is_cut_down_to_the_room() {
+        assert_eq!(fit((1200, 700), (1024, 708)), Some((1024, 700)));
+        assert_eq!(fit((1500, 900), (1024, 708)), Some((1024, 708)));
+        assert_eq!(fit((800, 600), (1024, 708)), None);
+        assert_eq!(fit((1024, 708), (1024, 708)), None);
+    }
+
+    #[test]
+    fn a_window_is_kept_where_all_of_it_shows() {
+        // 1200 wide at x=60 on a 1024 screen: pushed left until the right edge shows.
+        assert_eq!(placed((60, 60), (1000, 500), (1024, 768), 26, 34), (24, 60));
+        // Too wide even then: the left edge (and the title bar's buttons) stay reachable.
+        assert_eq!(placed((60, 60), (1200, 500), (1024, 768), 26, 34), (0, 60));
+        // Tall: the title bar stays below the top of the screen.
+        assert_eq!(placed((60, 5), (500, 900), (1024, 768), 26, 34), (60, 26));
+        assert_eq!(placed((60, 400), (500, 600), (1024, 768), 26, 34), (60, 134));
+    }
 
     #[test]
     fn edges_and_corners() {

@@ -110,6 +110,31 @@ wifi prefer "Name"        join a saved network now (it is tried first from then 
   The TLS cryptography (`rustls-rustcrypto`) is an alpha release without an audit. With a
   LAN cable also connected, traffic keeps using the cable.
 
+## MooRust Web (admin panel in a browser)
+
+Like LuCI on OpenWrt: Status, Network (WiFi), Services, Software, Update, Backup, Logs and Power in a page that works on a phone. **Off by default**, and it listens on `127.0.0.1` only: you reach it with an SSH tunnel.
+
+```bash
+sudo moorust-web on        # also: Settings -> Web on the desktop; remembered across reboots
+moorust-web status         # shows the address and the tunnel command
+sudo moorust-web off
+# on your own computer:
+ssh -L 8080:127.0.0.1:8080 USER@ADDRESS-OF-THE-MACHINE      # then open http://127.0.0.1:8080
+```
+
+Log in with an administrator account (the same accounts and passwords as `sudo`). The port can be changed with `port=NNNN` (1024 or more) in `/etc/moorust/web.conf`.
+
+- **Two processes.** `moorust-web serve` (a service, `/etc/services/moorust-web`) starts a *helper* with root's rights and a *front* that speaks HTTP. The front runs as the number 65100 in an empty jail (`/run/web/jail`), without any rights (`no_new_privs`); it parses HTTP and keeps the sessions. It asks the helper for things over a Unix socket, and the helper only knows the fixed list of actions in `crates/moorust-web/src/proto.rs` (never a command line), checks every argument again, runs the system's own tools (`service`, `wifi`, `desk addon`, `moorust`) without a shell, and writes `/var/log/web.log`. A new action means a new line in that list and its test.
+- **Login.** Argon2 passwords of `moorust-users`, administrators only. Failed tries are limited per account, per address and for everybody together, with a wait that doubles (in the front and again in the helper). Session cookie: 256 random bits, `HttpOnly`, `SameSite=Strict`, 30 minutes idle (12 hours at most), a new id at login. Every form carries a CSRF token; `Origin` and `Host` are checked (a name that is not 127.0.0.1/localhost is refused). Answers carry CSP (`default-src 'self'`), `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`. No script from outside; one small script of ours refreshes Status and job output.
+- **Dangerous actions** (restart, shut down, remove a WiFi network, remove software) ask for your password again.
+- **HTTP parser.** Strict: lines 8 KB, head 16 KB, 32 headers, body 1 MB, 16 connections, 15 s for a whole request; one request per connection; repeated or odd `Content-Length`, any `Transfer-Encoding` (chunked), folded headers, bare line feeds and control characters are refused.
+- **WiFi.** Saved networks are listed (names and type only) and removed; a network is added by typing its password in the form (it travels to `wifi connect NAME --password-stdin` on standard input, never on a command line). WPA2-Enterprise stays with the `wifi` command.
+- **Software** works on the desktop edition (`desk addon list|install|remove|check`); jobs run in the background and the page follows the output. Chromium comes from a file: install it in Settings.
+- **Update and Backup** pages only show the state for now.
+- **TLS** is not used (loopback, behind SSH). The code is ready for it: `server::serve_connection` takes any stream and `Front::secure` adds `Secure` to the cookie.
+- The SSH server accepts `ssh -L` to loopback addresses only.
+- Tests: `cargo test -p moorust-web` (parser with hostile input, sessions, CSRF, rate limits, the action whitelist, the commands the helper runs) and `python3 tests/web.py` (QEMU: on, tunnel, login, every page, refusals, the log, off; needs `cargo build --release -p moorust-web -p moorust-sshd` and an image).
+
 ## Running a server
 
 Attach a persistent disk (below): programs go in `/data`, logs in `/var/log`.

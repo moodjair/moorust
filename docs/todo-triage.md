@@ -89,6 +89,7 @@ l.42 server RAM (shared 33 GiB), l.45 GitHub token, l.46 VRAM/RAM monitoring.
 - **GUI redesign items (l.89, 96, 115).** Already realised by `moorust-desk`; any redesign should start from a written design, not code.
 - **procs and other zip-packaged tools.** `pkg` now reads `.zip`; new tools only need a checksum line in `pkg_index.rs`.
 
-## Unverified
+## Verification and what is unverified
 
-See the final report: the QEMU storage/server tests and a real `toolchain install` compile in a VM were run only if stated there.
+- `cargo test --workspace` (without moorust-desk and moorust-web, not touched) passed; `tests/qemu.py storage server` passed with 0 failures (includes the new TZ/ntp.conf reboot check and `ntp sync` through the merged client).
+- Unverified: `moorust toolchain install go|rust` was run on the host against Alpine's real index (18 packages resolved, 394 MB unpacked, Go's `go` binary present) but not mounted or used to compile hello inside a MooRust VM; `pkg install procs` against GitHub was not run on a VM (checksums were computed from real downloads; the install path is covered by a local-HTTP unit test).

@@ -51,6 +51,9 @@ cp "$BIN_DIR/svc" "$ROOTFS_DIR/bin/svc"
 cp "$BIN_DIR/box" "$ROOTFS_DIR/bin/box"
 cp "$BIN_DIR/moorust" "$ROOTFS_DIR/bin/moorust"
 cp "$BIN_DIR/wifi" "$ROOTFS_DIR/bin/wifi"
+# MooRust Web (off until `moorust-web on`): the admin panel in a browser, on 127.0.0.1 only.
+cp "$BIN_DIR/moorust-web" "$ROOTFS_DIR/bin/moorust-web"
+chmod 0755 "$ROOTFS_DIR/bin/moorust-web"
 
 chmod 0755 "$ROOTFS_DIR/init" "$ROOTFS_DIR/bin/sh" "$ROOTFS_DIR/bin/netctl" "$ROOTFS_DIR/bin/sshd" "$ROOTFS_DIR/bin/svc" \
     "$ROOTFS_DIR/bin/box" "$ROOTFS_DIR/bin/moorust" "$ROOTFS_DIR/bin/wifi"

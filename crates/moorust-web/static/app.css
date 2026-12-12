@@ -1,0 +1,31 @@
+:root{--bg:#f4f6f5;--fg:#1c2421;--card:#fff;--line:#d5dcd8;--accent:#2f7d5b;--warn:#b3402a;--mute:#66736d}
+@media (prefers-color-scheme:dark){:root{--bg:#161b19;--fg:#e4ebe7;--card:#1f2623;--line:#34403b;--accent:#4aa882;--warn:#e0725c;--mute:#93a39b}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.45 system-ui,sans-serif}
+header{background:var(--card);border-bottom:1px solid var(--line);padding:.5rem 1rem;display:flex;flex-wrap:wrap;gap:.5rem 1rem;align-items:center}
+header b{color:var(--accent)}
+nav{display:flex;flex-wrap:wrap;gap:.25rem;flex:1}
+nav a{padding:.45rem .7rem;border-radius:.4rem;color:var(--fg);text-decoration:none}
+nav a.on{background:var(--accent);color:#fff}
+main{max-width:60rem;margin:0 auto;padding:1rem}
+h1{font-size:1.4rem;margin:.2rem 0 1rem}
+h2{font-size:1.1rem;margin:1.2rem 0 .5rem}
+.card{background:var(--card);border:1px solid var(--line);border-radius:.6rem;padding:.8rem 1rem;margin:0 0 1rem;overflow-x:auto}
+table{border-collapse:collapse;width:100%}
+td,th{text-align:left;padding:.35rem .5rem;border-bottom:1px solid var(--line);vertical-align:middle}
+.mute{color:var(--mute)}
+pre{background:var(--card);border:1px solid var(--line);border-radius:.6rem;padding:.7rem;overflow:auto;max-height:28rem;font:13px/1.4 ui-monospace,monospace;white-space:pre-wrap;word-break:break-word}
+input,select,button{font:inherit;padding:.5rem .7rem;border-radius:.4rem;border:1px solid var(--line);background:var(--card);color:var(--fg);max-width:100%}
+button,.btn{background:var(--accent);color:#fff;border-color:var(--accent);cursor:pointer;text-decoration:none;display:inline-block}
+button.warn{background:var(--warn);border-color:var(--warn)}
+button.plain{background:var(--card);color:var(--fg);border-color:var(--line)}
+form.inline{display:inline-flex;flex-wrap:wrap;gap:.4rem;align-items:center;margin:.15rem 0}
+form.row{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center}
+.flash{padding:.6rem .9rem;border-radius:.5rem;margin:0 0 1rem;border:1px solid var(--accent)}
+.flash.err{border-color:var(--warn);color:var(--warn)}
+.bar{height:.7rem;background:var(--line);border-radius:.4rem;overflow:hidden;min-width:8rem}
+.bar i{display:block;height:100%;background:var(--accent)}
+.bar i.hot{background:var(--warn)}
+.login{max-width:22rem;margin:3rem auto}
+.login input{width:100%;margin:.3rem 0 .8rem}
+@media (max-width:30rem){main{padding:.6rem}td,th{padding:.3rem .25rem}}

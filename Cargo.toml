@@ -19,6 +19,7 @@ members = [
     "crates/moorust-picture",
     "crates/moorust-sound",
     "crates/moorust-bt",
+    "crates/moorust-web",
 ]
 
 [profile.release]

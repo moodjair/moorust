@@ -1,0 +1,13 @@
+[package]
+name = "moorust-web"
+version = "0.1.0"
+edition = "2021"
+description = "MooRust Web: the admin panel in a browser (loopback only, reached through an SSH tunnel)"
+
+[[bin]]
+name = "moorust-web"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+moorust-users = { path = "../moorust-users" }

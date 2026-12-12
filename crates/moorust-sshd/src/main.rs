@@ -46,6 +46,9 @@ const INPUT_SOFT: usize = 4 * 1024 * 1024;
 const INPUT_HARD: usize = 48 * 1024 * 1024;
 /// Open channels per connection (each starts with its own window).
 const MAX_CHANNELS: usize = 16;
+/// Forwarded connections (`ssh -L`) open at once, for the whole server.
+const MAX_FORWARDS: usize = 16;
+static FORWARDS: AtomicUsize = AtomicUsize::new(0);
 
 /// Where sshd listens and finds its files. The defaults are the real system; the options
 /// exist so the tests can run a private sshd as an ordinary user on 127.0.0.1 (only whoever
@@ -697,6 +700,48 @@ impl russh::server::Handler for SshHandler {
                 reply.accept().await;
             }
             None => reply.reject(russh::ChannelOpenFailure::ResourceShortage).await,
+        }
+        Ok(())
+    }
+
+    /// `ssh -L`: a connection to a port of this computer's own loopback (the remote screen
+    /// is reached this way). Nothing else is forwarded: never to other addresses, so that
+    /// this computer is not a way into the network behind it.
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        channel: Channel<Msg>,
+        host_to_connect: &str,
+        port_to_connect: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let loopback = matches!(host_to_connect, "127.0.0.1" | "localhost" | "::1");
+        let port = u16::try_from(port_to_connect).ok().filter(|&p| p != 0);
+        let (true, Some(port)) = (loopback, port) else {
+            reply.reject(russh::ChannelOpenFailure::AdministrativelyProhibited).await;
+            return Ok(());
+        };
+        if FORWARDS.fetch_add(1, Ordering::SeqCst) >= MAX_FORWARDS {
+            FORWARDS.fetch_sub(1, Ordering::SeqCst);
+            reply.reject(russh::ChannelOpenFailure::ResourceShortage).await;
+            return Ok(());
+        }
+        let connect = tokio::net::TcpStream::connect(("127.0.0.1", port));
+        match tokio::time::timeout(std::time::Duration::from_secs(5), connect).await {
+            Ok(Ok(mut socket)) => {
+                reply.accept().await;
+                tokio::spawn(async move {
+                    let mut stream = channel.into_stream();
+                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut socket).await;
+                    FORWARDS.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+            _ => {
+                FORWARDS.fetch_sub(1, Ordering::SeqCst);
+                reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
+            }
         }
         Ok(())
     }

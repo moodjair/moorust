@@ -323,6 +323,14 @@ fn check(staging: &str) -> Result<(), String> {
 
 /// `desk addon install ID [FILE|URL]` and `desk addon remove ID`.
 pub fn command(args: &[String]) -> Result<(), String> {
+    // One add-on per line, tab separated: id, installed (1 or 0), version, name. For MooRust Web.
+    if args == ["list"] {
+        for a in all() {
+            let v = version(a.id);
+            println!("{}\t{}\t{}\t{}", a.id, u8::from(v.is_some()), v.unwrap_or_default().replace(['\t', '\n'], " "), a.name);
+        }
+        return Ok(());
+    }
     if !crate::admin::am_root() {
         return Err("this needs an administrator: sudo desk addon ...".into());
     }
@@ -353,7 +361,7 @@ pub fn command(args: &[String]) -> Result<(), String> {
         ["remove", "devtools"] => developer("remove"),
         ["remove", tool @ ("claude" | "agy")] => fs::remove_file(format!("/data/dev/bin/{}", tool)).map_err(|e| format!("{}: {}", tool, e)),
         ["remove", id] if crate::apps::find(id).is_some() => crate::apps::remove(crate::apps::find(id).ok_or("")?),
-        _ => return Err("usage: desk addon install chromium FILE|URL | install NAME | remove NAME\nNAME: chrome artcraft vscode agy claude devtools remmina vlc onlyoffice".into()),
+        _ => return Err("usage: desk addon list | check | install chromium FILE|URL | install NAME | remove NAME\nNAME: chrome artcraft vscode agy claude devtools remmina vlc onlyoffice".into()),
     };
     let _ = fs::remove_dir_all(staging);
     result?;

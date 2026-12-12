@@ -27,6 +27,7 @@ const USAGE: &str = "usage:
   wifi                          interactive screen
   wifi scan | status
   wifi connect NAME             WPA2: asks for the password
+  wifi connect NAME --password-stdin   reads the password from standard input (for programs)
   wifi connect NAME --identity USER --domain DOMAIN [--ca FILE]    WPA2 Enterprise
   wifi connect NAME --identity USER --pin SHA256
   wifi forget NAME
@@ -176,11 +177,26 @@ pub fn sae_password(password: &str) -> Result<String, String> {
     Ok(password.to_string())
 }
 
+fn password(prompt: &str, from_stdin: bool) -> Result<String, String> {
+    if !from_stdin {
+        return tui::read_password(prompt);
+    }
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut std::io::stdin().lock(), &mut line).map_err(|e| e.to_string())?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_string())
+}
+
 fn connect(args: &[String]) -> Result<(), String> {
     let ssid = args.first().ok_or(USAGE)?;
     let (mut identity, mut domain, mut ca, mut pin) = (None, None, None, None);
     let mut it = args[1..].iter();
+    // For MooRust Web: the password comes on standard input (one line), not from a terminal.
+    let mut from_stdin = false;
     while let Some(a) = it.next() {
+        if a == "--password-stdin" {
+            from_stdin = true;
+            continue;
+        }
         let value = it.next().ok_or(USAGE)?.clone();
         match a.as_str() {
             "--identity" => identity = Some(value),
@@ -198,7 +214,7 @@ fn connect(args: &[String]) -> Result<(), String> {
         .ok_or_else(|| format!("'{}' is not in range", ssid))?;
     let login = match network.security {
         ie::Security::Open => Login::Open,
-        ie::Security::Personal => personal(&tui::read_password("Password: ")?, ssid)?,
+        ie::Security::Personal => personal(&password("Password: ", from_stdin)?, ssid)?,
         ie::Security::Enterprise => {
             let identity = identity.ok_or("this network needs --identity")?;
             let trust = match (pin, domain) {
@@ -206,9 +222,9 @@ fn connect(args: &[String]) -> Result<(), String> {
                 (None, Some(domain)) => Trust::Authority { ca, domain },
                 (None, None) => return Err("give --domain (and --ca) or --pin to check the server".into()),
             };
-            enterprise(&identity, &tui::read_password("Password: ")?, trust)
+            enterprise(&identity, &password("Password: ", from_stdin)?, trust)
         }
-        ie::Security::Sae => Login::Sae(sae_password(&tui::read_password("Password: ")?)?),
+        ie::Security::Sae => Login::Sae(sae_password(&password("Password: ", from_stdin)?)?),
         ie::Security::Unsupported => return Err("this kind of security (WEP, old WPA or WPA3-Enterprise) is not supported".into()),
     };
     println!("wifi: connecting to {}...", ssid);

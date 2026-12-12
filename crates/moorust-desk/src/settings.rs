@@ -19,7 +19,7 @@ const W: i32 = 660;
 const H: i32 = 480;
 const SIDE: i32 = 130;
 const LEFT: i32 = SIDE + 16;
-const PAGES: [&str; 12] = ["About", "Time", "Screen", "Network", "Bluetooth", "Sound", "Users", "Timers", "Printers", "Update", "Backup", "Power"];
+const PAGES: [&str; 13] = ["About", "Time", "Screen", "Network", "Bluetooth", "Sound", "Users", "Timers", "Printers", "Update", "Backup", "Web", "Power"];
 /// For everybody; each user's own choice is in `~/.desk.conf`.
 pub const CONFIG: &str = "/etc/desk.conf";
 pub const BACKGROUNDS: [(&str, u32); 5] = [("Mint", 0x1f2b24), ("Blue", 0x1d2b3a), ("Purple", 0x2c2140), ("Grey", 0x2a2a2a), ("Red", 0x3a1d22)];
@@ -91,6 +91,8 @@ enum Do {
     DefaultPrinter,
     RemovePrinter,
     AddPrinter,
+    /// MooRust Web on or off (true = on).
+    Web(bool),
 }
 
 /// Answers from the network, which take seconds, arrive from threads.
@@ -281,6 +283,7 @@ impl Settings {
                 output("/bin/ip", &["-br", "addr"]).lines().map(String::from).collect()
             }
             "Update" => output("/bin/moorust", &["status"]).lines().map(String::from).collect(),
+            "Web" => output("/bin/moorust-web", &["status"]).lines().map(String::from).collect(),
             "Backup" => {
                 if self.fields[FILE].is_empty() {
                     // A plugged in stick is the natural place.
@@ -521,6 +524,16 @@ impl Settings {
                 button(&mut out, LEFT, 100, 150, "Back up", Do::Backup, ui::ACCENT);
                 button(&mut out, LEFT + 160, 100, 150, "Restore", Do::Restore, colour(self.armed.as_deref() == Some("restore")));
             }
+            "Web" => {
+                // The admin panel in a browser: off until switched on; only this computer's
+                // own address, reached through an SSH tunnel.
+                let on = self.lines.first().is_some_and(|l| l.contains(": on"));
+                for (i, l) in self.lines.iter().take(8).enumerate() {
+                    text(&mut out, 16 + i as i32 * 20, l.clone());
+                }
+                let (label, what) = if on { ("Turn off", false) } else { ("Turn on", true) };
+                button(&mut out, LEFT, 200, 180, label, Do::Web(what), if on { ui::BUTTON } else { ui::ACCENT });
+            }
             _ => {
                 text(&mut out, 16, "Press a button twice to confirm.".into());
                 for (i, (label, what)) in [("Restart", "restart"), ("Shut down", "off")].into_iter().enumerate() {
@@ -529,7 +542,7 @@ impl Settings {
             }
         }
         // Changing the system takes an administrator's own password.
-        if !admin::am_root() && matches!(PAGES[self.page], "Time" | "Network" | "Bluetooth" | "Users" | "Timers" | "Printers") {
+        if !admin::am_root() && matches!(PAGES[self.page], "Time" | "Network" | "Bluetooth" | "Users" | "Timers" | "Printers" | "Web") {
             field(&mut out, H - 72, "Your password", MINE, true);
         }
         out
@@ -832,6 +845,10 @@ impl Settings {
                 if let Some(note) = self.bt.act(act, &mine) {
                     self.message = note;
                 }
+            }
+            Do::Web(on) => {
+                let r = as_root(&mine, &["/bin/moorust-web", if on { "on" } else { "off" }], "");
+                self.report(r, if on { "MooRust Web is on" } else { "MooRust Web is off" });
             }
             Do::Power(how) => {
                 if self.armed.as_deref() != Some(how) {

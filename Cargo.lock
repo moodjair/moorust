@@ -1773,6 +1773,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "moorust-web"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "moorust-users",
+]
+
+[[package]]
 name = "moorust-wifi"
 version = "0.1.0"
 dependencies = [

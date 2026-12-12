@@ -7,6 +7,18 @@
 
 ---
 
+## Release Milestones (Execution Cut-Line)
+
+Do not block early public releases on long-horizon items. Ship iteratively:
+
+| Milestone | Scope (Must-Have) | Goal |
+|---|---|---|
+| **`v0.9.0-beta.1`** *(Public Preview)* | All **P0** security/correctness fixes (`sae.rs`, `crypt.rs`, `/bin/sound`, `.unwrap()` audit, TLS strategy), `LICENSE` + GPL compliance, `kernel.lock` + expanded LTS drivers, GRUB Rescue mode, `/etc/os-release`, concise `README.md` + screenshots, GitHub Releases (`ISO` + `.qcow2` + `SHA256SUMS.sig`), Ventoy & ≥2 physical PC tests. | Safe, legal, verifiable public beta ready for early adopters & hardware feedback. |
+| **`v1.0.0`** *(First Stable)* | Runtime Theme engine + Wallpaper + TTF/HiDPI fonts + Multi-monitor + Audio mixer + Touchpad/USB automount + Video-call media readiness, Power management (suspend/backlight/watchdog), Signed remote `moorust pkg` v2 repo, Decoupled Debian base runtime, IPv6 + WireGuard, Headless provisioning, OOBE wizard, CI push checks + size guard + `cargo-fuzz` + `ARCHITECTURE.md` refresh. | Polished daily-driver desktop, server, and router OS ready for broad announcement (`r/linux`, HN, DistroWatch). |
+| **`v1.1+` / Post-v1.0** | GPU/DMABUF compositing, LUKS2 `/data` encryption, rootless/seccomp `box` + OCI pull, UKI/Shim Secure Boot, custom hardened kernel option, Android MTP, dual-boot installer, `aarch64` (ARM64) port. | Advanced security, hardware acceleration, and ecosystem expansion. |
+
+---
+
 ## P0 — Security, Cryptography & Correctness (Fix First)
 
 ### 1. Replace / Audit Unaudited TLS Crypto Provider (`rustls-rustcrypto`)
@@ -206,8 +218,9 @@
     - `moorust-X.Y.Z.iso` (GUI Desktop, LTS drivers)
     - `moorust-cli-X.Y.Z.iso` (CLI/Server/Router, LTS drivers)
     - `moorust-cli-X.Y.Z-vm.iso` (lean VM edition)
-    - Pre-built virtual disk images (`.qcow2` for QEMU/KVM/Proxmox, `.vmdk` / `.ova` for VirtualBox/VMware) so users can test-drive MooRust in 1 minute without flashing a USB stick.
+    - Pre-built virtual disk images (`.qcow2` for QEMU/KVM/Proxmox, `.vmdk` / `.ova` for VirtualBox/VMware) so users can test-drive MooRust in 1 minute without flashing a USB stick, with **safe `/data` auto-grow** (`moorust disk grow` / first-boot resize when a VM disk is enlarged).
     - `SHA256SUMS` + detached cryptographic signature (`SHA256SUMS.sig` via Ed25519/minisign or GPG) with the public key published in the repo and website.
+  - [ ] **Ventoy Boot Compatibility:** Verify hybrid BIOS/UEFI ISOs boot cleanly when copied directly onto a Ventoy USB drive (not just `dd`/Etcher).
   - [ ] **Production Update Key Management:**
     - Separate development signing keys from the official production Ed25519 release key; back up the production key offline.
     - Support **key rotation** in `moorust-os/src/updater.rs` (`/usr/lib/moorust/update.pub` accepting a list of trusted public keys so key rotation never strands installed systems).
